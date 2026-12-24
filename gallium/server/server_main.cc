@@ -1,0 +1,407 @@
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include "base/check.h"
+#include "base/command_line.h"
+#include "base/environment.h"
+#include "base/files/scoped_file.h"
+#include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
+#include "base/json/json_reader.h"
+#include "base/json/json_writer.h"
+#include "base/logging.h"
+#include "base/memory/raw_ptr.h"
+#include "base/posix/eintr_wrapper.h"
+#include "base/process/process.h"
+#include "base/strings/string_number_conversions.h"
+#include "base/synchronization/lock.h"
+#include "base/task/thread_pool.h"
+#include "base/threading/scoped_blocking_call.h"
+#include "base/values.h"
+#include "content/public/app/content_main.h"
+#include "content/public/browser/browser_thread.h"
+#include "content/public/browser/render_process_host.h"
+#include "gallium/server/tabs.h"
+// Linked by content/public/common; :switches itself is content-private.
+#include "content/public/common/content_switches.h"  // nogncheck
+#include "gallium/protocol/session.h"
+#include "gallium/server/export.h"
+#include "gallium/server/export.mojom.h"
+#include "headless/lib/browser/headless_browser_context_impl.h"
+#include "headless/lib/browser/headless_browser_impl.h"
+#include "headless/lib/browser/headless_content_browser_client.h"
+#include "headless/lib/headless_content_main_delegate.h"
+#include "headless/lib/renderer/headless_content_renderer_client.h"
+#include "headless/public/headless_browser_context.h"
+#include "mojo/public/cpp/bindings/receiver_set.h"
+// Public deps of //net; :sockaddr_util only allows net and Mojo direct deps.
+#include "net/base/sockaddr_storage.h"     // nogncheck
+#include "net/base/sockaddr_util_posix.h"  // nogncheck
+#include "url/gurl.h"
+
+namespace gallium {
+namespace {
+
+constexpr int kMaxClients = 32;
+std::atomic<int> g_clients{0};
+constexpr base::TaskTraits kSocketTasks = {
+    base::MayBlock(), base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN};
+
+class SocketStream final : public SessionStream {
+ public:
+  explicit SocketStream(int fd) : fd_(fd) {}
+
+  size_t Read(base::span<char> buffer) override {
+    base::ScopedBlockingCall blocking(FROM_HERE,
+                                      base::BlockingType::WILL_BLOCK);
+    ssize_t count = HANDLE_EINTR(recv(fd_, buffer.data(), buffer.size(), 0));
+    return count > 0 ? static_cast<size_t>(count) : 0;
+  }
+
+  bool Write(std::string_view bytes) override {
+    base::ScopedBlockingCall blocking(FROM_HERE,
+                                      base::BlockingType::WILL_BLOCK);
+    while (!bytes.empty()) {
+      ssize_t count =
+          HANDLE_EINTR(send(fd_, bytes.data(), bytes.size(), MSG_NOSIGNAL));
+      if (count <= 0) {
+        return false;
+      }
+      bytes.remove_prefix(count);
+    }
+    return true;
+  }
+
+ private:
+  const int fd_;
+};
+
+// Compare against what this socket actually sent, never the previous capture.
+// `order` is authoritative: absent layers and unreferenced assets retire now.
+std::string Update(const Frame& frame,
+                   int commit,
+                   const Frame* previous,
+                   int base_id,
+                   int view) {
+  base::DictValue message;
+  message.Set("view", view);
+  message.Set("commit", commit);
+  const auto& state = frame.state;
+  if (state.contains("error")) {
+    message.Set("error", "unsupported");
+    return *base::WriteJson(message);
+  }
+  message.Set("base", base_id);
+  message.Set("width", *state.FindInt("width"));
+  message.Set("height", *state.FindInt("height"));
+  const base::DictValue empty;
+  const auto& old = previous ? previous->state : empty;
+  const auto* order = state.FindList("order");
+  if (!previous || *old.FindList("order") != *order) {
+    message.Set("order", order->Clone());
+  }
+  base::ListValue layers;
+  std::string geometry, paint;
+  for (auto [key, value] : *state.FindDict("layers")) {
+    const auto& layer = value.GetDict();
+    const auto* prior =
+        previous ? old.FindDict("layers")->FindDict(key) : nullptr;
+    base::DictValue change;
+    for (const char* field : {"geometry", "ops"}) {
+      if (!prior || *prior->Find(field) != *layer.Find(field)) {
+        change.Set(field, layer.Find(field)->Clone());
+        (std::string_view(field) == "ops" ? paint : geometry)
+            .append(key)
+            .append(",");
+      }
+    }
+    if (!change.empty()) {
+      change.Set("id", *layer.FindInt("id"));
+      layers.Append(std::move(change));
+    }
+  }
+  base::DictValue assets;
+  for (auto [key, value] : *state.FindDict("assets")) {
+    if (!previous || !old.FindDict("assets")->contains(key)) {
+      assets.Set(key, value.Clone());
+    }
+  }
+  LOG(INFO) << "gallium update commit=" << commit << " source=" << frame.source
+            << " base=" << base_id << " order=" << message.contains("order")
+            << " geometry=" << geometry << " paint=" << paint
+            << " assets=" << assets.size();
+  message.Set("layers", std::move(layers));
+  message.Set("assets", std::move(assets));
+  return base::WriteJson(message).value_or("");
+}
+
+bool ValidFrame(const base::DictValue& state) {
+  const auto* layers = state.FindDict("layers");
+  if (!ValidViewport(state) || !layers || layers->size() > 129 ||
+      !state.FindList("order") || !state.FindDict("assets")) {
+    return false;
+  }
+  for (auto [key, value] : *layers) {
+    const auto* layer = value.GetIfDict();
+    if (!layer || !layer->FindInt("id") || !layer->FindList("geometry") ||
+        !layer->FindList("ops") ||
+        key != base::NumberToString(*layer->FindInt("id"))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void Stream(int socket, SessionServer& server) {
+  auto client = std::make_shared<Attachment>(server);
+  auto ui = content::GetUIThreadTaskRunner();
+  if (!client->event.is_valid() ||
+      !ui->PostTask(FROM_HERE, base::BindOnce(&Attach, client))) {
+    return;
+  }
+  pollfd fds[] = {{socket, POLLIN, 0}, {client->event.get(), POLLIN, 0}};
+  std::shared_ptr<const Frame> previous;
+  int base_id = 0;
+  while (HANDLE_EINTR(poll(fds, 2, -1)) > 0 && !client->closed) {
+    if (fds[0].revents) {
+      auto json = server.ReadCommand();
+      if (!json || ++client->queued > 128) {
+        break;
+      }
+      auto command = base::JSONReader::ReadDict(*json, base::JSON_PARSE_RFC, 3);
+      if (!command ||
+          !ui->PostTask(FROM_HERE, base::BindOnce(&Dispatch, client,
+                                                  std::move(*command)))) {
+        break;
+      }
+    }
+    if (!fds[1].revents) {
+      continue;
+    }
+    eventfd_t updates;
+    Outbox next;
+    {
+      base::AutoLock lock(client->lock);
+      if (HANDLE_EINTR(eventfd_read(client->event.get(), &updates)) < 0) {
+        break;
+      }
+      next = std::exchange(client->pending, {});
+    }
+    if ((!next.state.empty() && !server.SendSnapshot(next.state)) ||
+        (!next.clipboard.empty() && !server.SendSnapshot(next.clipboard))) {
+      break;
+    }
+    if (next.destroyed) {
+      break;
+    }
+    if (next.reset || (previous && next.frame &&
+                       (previous->state.FindInt("width") !=
+                            next.frame->state.FindInt("width") ||
+                        previous->state.FindInt("height") !=
+                            next.frame->state.FindInt("height")))) {
+      previous.reset();
+      base_id = 0;
+    }
+    if (!next.frame) {
+      continue;
+    }
+    auto json =
+        Update(*next.frame, next.commit, previous.get(), base_id, next.view);
+    if (!server.SendSnapshot(json)) {
+      break;
+    }
+    LOG(INFO) << "gallium wire commit=" << next.commit << " base=" << base_id
+              << " updates=" << updates << " bytes=" << json.size()
+              << " unsupported=" << next.frame->state.contains("error")
+              << " view=" << next.view;
+    if (next.frame->state.contains("error")) {
+      previous.reset();
+      base_id = 0;
+    } else {
+      previous = std::move(next.frame);
+      base_id = next.commit;
+    }
+  }
+  client->closed = true;
+  ui->PostTask(FROM_HERE, base::BindOnce(&Detach, client));
+}
+
+class BrowserClient final : public headless::HeadlessContentBrowserClient,
+                            public mojom::PageExport {
+ public:
+  explicit BrowserClient(headless::HeadlessBrowserImpl* browser)
+      : HeadlessContentBrowserClient(browser) {}
+
+  void BindHostReceiverForRenderer(
+      content::RenderProcessHost* host,
+      mojo::GenericPendingReceiver receiver) override {
+    if (auto page = receiver.As<mojom::PageExport>()) {
+      receivers_.Add(this, std::move(page), host->GetID());
+    }
+  }
+
+  void Snapshot(const base::UnguessableToken& surface,
+                int32_t commit,
+                const std::string& json,
+                SnapshotCallback receipt) override {
+    base::ScopedClosureRunner received(std::move(receipt));
+    static_assert(kSnapshotLimit == kMaxSnapshotBytes);
+    if (commit < 0 || json.empty() || json.size() > kMaxSnapshotBytes) {
+      return;
+    }
+    auto state = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC, 12);
+    if (!state || !ValidFrame(*state)) {
+      state = base::DictValue().Set("error", "unsupported");
+    }
+    Publish(receivers_.current_context(), surface,
+            std::make_shared<const Frame>(commit, std::move(*state)));
+  }
+
+ private:
+  mojo::ReceiverSet<mojom::PageExport, content::ChildProcessId> receivers_;
+};
+
+class RendererClient final : public headless::HeadlessContentRendererClient {
+ public:
+  void RenderThreadStarted() override { StartExport(); }
+};
+
+class MainDelegate final : public headless::HeadlessContentMainDelegate {
+ public:
+  explicit MainDelegate(std::unique_ptr<headless::HeadlessBrowserImpl> browser)
+      : MainDelegate(browser.get(), std::move(browser)) {}
+
+  content::ContentBrowserClient* CreateContentBrowserClient() override {
+    browser_client_ = std::make_unique<BrowserClient>(browser_);
+    return browser_client_.get();
+  }
+  content::ContentRendererClient* CreateContentRendererClient() override {
+    renderer_client_ = std::make_unique<RendererClient>();
+    return renderer_client_.get();
+  }
+
+ private:
+  MainDelegate(headless::HeadlessBrowserImpl* ptr,
+               std::unique_ptr<headless::HeadlessBrowserImpl>&& browser)
+      : HeadlessContentMainDelegate(std::move(browser)), browser_(ptr) {}
+  const raw_ptr<headless::HeadlessBrowserImpl> browser_;
+  std::unique_ptr<BrowserClient> browser_client_;
+  std::unique_ptr<RendererClient> renderer_client_;
+};
+
+void Serve(base::ScopedFD client) {
+  SocketStream stream(client.get());
+  SessionServer server(stream, SessionBuildId());
+  while (server.ServeOne(Directory()) == SessionStatus::kOk) {
+    if (!server.selected().empty()) {
+      Stream(client.get(), server);
+      Directory().Release(server.reconnect_id(), server.generation());
+      break;
+    }
+  }
+  --g_clients;
+}
+
+base::ScopedFD UnixSocket(int type) {
+  base::ScopedFD descriptor(socket(AF_UNIX, type | SOCK_CLOEXEC, 0));
+  PCHECK(descriptor.is_valid());
+  return descriptor;
+}
+
+void NotifyReady() {
+  std::string path = base::Environment().GetVar("NOTIFY_SOCKET").value_or("");
+  bool abstract = path.starts_with('@');
+  net::SockaddrStorage address;
+  CHECK(net::FillUnixAddress(std::string_view(path).substr(abstract ? 1 : 0),
+                             abstract, &address));
+  auto notify = UnixSocket(SOCK_DGRAM);
+  constexpr std::string_view ready = "READY=1";
+  PCHECK(sendto(notify.get(), ready.data(), ready.size(), 0, address.addr(),
+                address.addr_len) == static_cast<ssize_t>(ready.size()));
+}
+
+void CheckPrivateDirectory(const std::string& path) {
+  struct stat info;
+  PCHECK(lstat(path.c_str(), &info) == 0);
+  CHECK(S_ISDIR(info.st_mode) && info.st_uid == getuid() &&
+        !(info.st_mode & 0077));
+}
+
+void Listen() {
+  std::string runtime = "/run/user/" + base::NumberToString(getuid());
+  CheckPrivateDirectory(runtime);
+  CheckPrivateDirectory(runtime + "/gallium");
+  std::string path = runtime + "/gallium/server.sock";
+  net::SockaddrStorage address;
+  CHECK(net::FillUnixAddress(path, false, &address));
+  auto listener = UnixSocket(SOCK_STREAM);
+  // RuntimeDirectory belongs to the unit. Never unlink another listener.
+  PCHECK(bind(listener.get(), address.addr(), address.addr_len) == 0);
+  PCHECK(chmod(path.c_str(), 0600) == 0);
+  PCHECK(listen(listener.get(), kMaxClients) == 0);
+  NotifyReady();
+
+  for (;;) {
+    base::ScopedBlockingCall blocking(FROM_HERE,
+                                      base::BlockingType::WILL_BLOCK);
+    base::ScopedFD client(
+        HANDLE_EINTR(accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC)));
+    PCHECK(client.is_valid());
+    if (g_clients.load() >= kMaxClients) {
+      continue;
+    }
+    ++g_clients;
+    if (!base::ThreadPool::PostTask(
+            FROM_HERE, kSocketTasks,
+            base::BindOnce(&Serve, std::move(client)))) {
+      return;
+    }
+  }
+}
+
+void OnBrowserStart(headless::HeadlessBrowser* browser) {
+  auto* context = browser->CreateBrowserContext();
+  CHECK(context);
+  auto* profile = headless::HeadlessBrowserContextImpl::From(context);
+  CHECK(!profile->IsOffTheRecord()) << "Gallium requires --user-data-dir";
+  LOG(INFO) << "gallium shared profile=" << profile->GetPath();
+  browser->SetDefaultBrowserContext(context);
+  StartTabs(context);
+  base::ThreadPool::PostTask(FROM_HERE, kSocketTasks, base::BindOnce(&Listen));
+}
+
+}  // namespace
+}  // namespace gallium
+
+int main(int argc, const char** argv) {
+  base::CommandLine::Init(argc, argv);
+  const bool child =
+      base::CommandLine::ForCurrentProcess()->HasSwitch(switches::kProcessType);
+  std::unique_ptr<headless::HeadlessBrowserImpl> browser;
+  if (!child) {
+    browser = std::make_unique<headless::HeadlessBrowserImpl>(
+        base::BindOnce(&gallium::OnBrowserStart));
+  }
+  gallium::MainDelegate delegate(std::move(browser));
+  content::ContentMainParams params(&delegate);
+  params.argc = argc;
+  params.argv = argv;
+  int result = content::ContentMain(std::move(params));
+  if (child) {
+    base::Process::TerminateCurrentProcessImmediately(result);
+  }
+  return result;
+}

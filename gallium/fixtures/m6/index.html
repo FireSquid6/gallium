@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>M6</title>
+<link rel="icon" href="data:,">
+<style>
+  @font-face { font-family: Signal; font-weight: 700; src: url(tinos-bold.ttf); }
+  body { margin: 0; background: #102238; color: white; font: 700 24px/44px Signal; }
+  h1, div { margin: 0; padding: 0 24px; font: inherit; }
+  h1 { background: #16b6ac; color: #102238; }
+  h1.second { background: #ffb435; }
+  button { display: block; margin: 12px 24px; width: 200px; padding: 0;
+    appearance: none; border: none; border-radius: 0; background: white;
+    color: #102238; font: inherit; cursor: pointer; }
+  button:focus { outline: none; background: #ffb435; }
+  #pad { line-height: 72px; background: #ceccff; color: #102238; user-select: none; }
+</style>
+<h1><span id="route"></span> - Viewport: <span id="size"></span></h1>
+<button>Clicks: 0</button>
+<div id="keys"></div>
+<div id="pointer"></div>
+<div id="counts"></div>
+<div id="pad">Drag here</div>
+<script>
+  const second = location.pathname === '/index.html';
+  document.querySelector('h1').classList.toggle('second', second);
+  const size = document.getElementById('size');
+  function resize() {
+    size.textContent = `${window.innerWidth} x ${window.innerHeight}`;
+  }
+  window.onresize = resize;
+  resize();
+
+  const button = document.querySelector('button');
+  let clicks = 0;
+  button.onclick = () => button.textContent = `Clicks: ${++clicks}`;
+
+  const held = new Set();
+  let downs = 0;
+  let ups = 0;
+  function showKeys() {
+    document.getElementById('keys').textContent =
+        `Keys: ${[...held].join(' ') || 'CLEAR'} - down ${downs} up ${ups}`;
+  }
+  window.onkeydown = event => {
+    if (event.repeat) return;
+    held.add(event.code);
+    downs++;
+    showKeys();
+  };
+  window.onkeyup = event => {
+    held.delete(event.code);
+    ups++;
+    showKeys();
+  };
+  showKeys();
+
+  const pad = document.getElementById('pad');
+  let presses = 0;
+  let releases = 0;
+  let cancels = 0;
+  let moves = 0;
+  function showPointer(state, drag) {
+    document.getElementById('pointer').textContent = `Left: ${state} - Drag: ${drag}`;
+    document.getElementById('counts').textContent =
+        `Down ${presses} up ${releases} cancel ${cancels} move ${moves}`;
+  }
+  window.onpointerdown = event => {
+    if (event.button !== 0) return;
+    presses++;
+    if (event.target === pad) pad.setPointerCapture(event.pointerId);
+    showPointer('HELD', event.target === pad ? 'ARMED' : 'CLEAR');
+  };
+  window.onpointermove = event => {
+    if (!(event.buttons & 1) || !pad.hasPointerCapture(event.pointerId)) return;
+    moves++;
+    showPointer('HELD', `ACTIVE at ${event.clientX}, ${event.clientY}`);
+  };
+  window.onpointerup = () => {
+    releases++;
+    showPointer('CLEAR', 'CLEAR');
+  };
+  window.onpointercancel = () => {
+    cancels++;
+    showPointer('CLEAR', 'CLEAR');
+  };
+  showPointer('CLEAR', 'CLEAR');
+  document.title = second ? 'M6 B' : 'M6 A';
+  document.getElementById('route').textContent = document.title;
+</script>
+</html>

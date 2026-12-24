@@ -50,6 +50,7 @@
 #include "cc/trees/effect_node.h"
 #include "cc/trees/layer_tree_frame_sink.h"
 #include "cc/trees/layer_tree_host_delegate.h"
+#include "cc/trees/layer_tree_export.h"
 #include "cc/trees/layer_tree_host_impl.h"
 #include "cc/trees/mutator_host.h"
 #include "cc/trees/occlusion_tracker.h"
@@ -2031,7 +2032,7 @@ bool LayerTreeImpl::UpdateDrawProperties(
 
   // Resourceless draw do not need tiles and should not affect existing tile
   // priorities.
-  if (!is_in_resourceless_software_draw_mode()) {
+  if (!GetLayerTreeExport() && !is_in_resourceless_software_draw_mode()) {
     needs_update_tiles_ = true;
     bool tile_priorities_may_be_updated = true;
     if (update_tiles) {

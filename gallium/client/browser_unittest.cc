@@ -1,0 +1,258 @@
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "gallium/client/browser.h"
+
+#include "base/json/json_reader.h"
+#include "base/strings/strcat.h"
+#include "base/test/bind.h"
+#include "base/test/task_environment.h"
+#include "testing/gtest/include/gtest/gtest.h"
+
+namespace gallium {
+namespace {
+
+constexpr std::string_view kFirst =
+    R"({"view":1,"commit":1,"base":0,"width":800,"height":600,
+        "order":[],"layers":[],"assets":{}})";
+
+std::string State(std::string_view view,
+                  std::string_view claim = "13",
+                  std::string_view control = "true") {
+  return base::StrCat({R"({"kind":"state","view":)", view,
+                       R"(,"title":"A","url":"http://localhost/","back":false,
+                       "forward":true,"loading":false,"control":)",
+                       control, R"(,"claim":)", claim,
+                       R"(,"tabs":[{"view":1,"title":"A","claimed":true},
+                       {"view":2,"title":"B","claimed":true}]})"});
+}
+
+TEST(BrowserTest, StateMustPrecedeRenderAndTabSwitchDropsBaseline) {
+  BrowserStream stream;
+  auto first = kFirst;
+  EXPECT_EQ(std::get<PageResult>(stream.Apply(first)).error(),
+            PageError::kInvalid);
+  auto state = std::get<BrowserState>(stream.Apply(State("1")));
+  EXPECT_TRUE(state.forward);
+  EXPECT_EQ(state.tabs.size(), 2u);
+  EXPECT_TRUE(std::get<PageResult>(stream.Apply(first)).has_value());
+  stream.Apply(State("1"));
+  EXPECT_TRUE(std::get<PageResult>(
+                  stream.Apply(
+                      R"({"view":1,"commit":2,"base":1,"width":800,"height":600,
+                  "layers":[],"assets":{}})"))
+                  .has_value());
+  stream.Apply(State("2"));
+  EXPECT_EQ(std::get<PageResult>(stream.Apply(first)).error(),
+            PageError::kInvalid);
+  EXPECT_EQ(std::get<PageResult>(
+                stream.Apply(
+                    R"({"view":2,"commit":3,"base":2,"width":800,"height":600,
+                  "layers":[],"assets":{}})"))
+                .error(),
+            PageError::kNeedReset);
+  stream.Apply(State("1"));
+  EXPECT_TRUE(std::get<PageResult>(stream.Apply(first)).has_value());
+}
+
+TEST(BrowserTest, EmptySessionDropsPageAndAllowsOnlySessionCommands) {
+  BrowserStream stream;
+  stream.Apply(State("1"));
+  auto page = kFirst;
+  ASSERT_TRUE(std::get<PageResult>(stream.Apply(page)).has_value());
+  auto empty = std::get<BrowserState>(stream.Apply(
+      R"({"kind":"state","view":0,"tabs":[],"url":"","title":"","back":false,
+          "forward":false,"loading":false,"control":false,"claim":0})"));
+  EXPECT_TRUE(empty.tabs.empty());
+  EXPECT_EQ(std::get<PageResult>(stream.Apply(page)).error(),
+            PageError::kInvalid);
+  EXPECT_EQ(std::get<PageResult>(stream.Apply(R"({"view":0})")).error(),
+            PageError::kInvalid);
+  for (auto op : {"closeTab", "selectTab", "reset", "reload", "takeover"}) {
+    EXPECT_FALSE(EncodeCommand(empty, op));
+  }
+  for (auto op : {"newTab", "destroySession"}) {
+    auto command = EncodeCommand(empty, op);
+    ASSERT_TRUE(command);
+    auto decoded = base::JSONReader::ReadDict(*command, base::JSON_PARSE_RFC);
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(decoded->FindInt("view"), 0);
+    EXPECT_EQ(*decoded->FindString("op"), op);
+  }
+  stream.Apply(State("1"));
+  EXPECT_TRUE(std::get<PageResult>(stream.Apply(page)).has_value());
+}
+
+TEST(BrowserTest, RemovedSelectionKeepsTabListWithoutAuthorityOrRender) {
+  BrowserStream stream;
+  stream.Apply(State("1"));
+  ASSERT_TRUE(std::get<PageResult>(stream.Apply(kFirst)).has_value());
+  auto missing = std::get<BrowserState>(stream.Apply(
+      R"({"kind":"state","view":0,"url":"","title":"","back":false,
+          "forward":false,"loading":false,"control":false,"claim":0,
+          "tabs":[{"view":2,"title":"B","claimed":true}]})"));
+  ASSERT_EQ(missing.tabs.size(), 1u);
+  EXPECT_EQ(missing.tabs.front().title, "B");
+  EXPECT_EQ(std::get<PageResult>(stream.Apply(kFirst)).error(),
+            PageError::kInvalid);
+  for (auto op : {"mouse", "key", "paste", "resize", "takeover", "reset"}) {
+    EXPECT_FALSE(EncodeCommand(missing, op));
+  }
+  auto command =
+      EncodeCommand(missing, "selectTab", base::DictValue().Set("target", 2));
+  ASSERT_TRUE(command);
+  auto decoded = base::JSONReader::ReadDict(*command, base::JSON_PARSE_RFC);
+  ASSERT_TRUE(decoded);
+  EXPECT_EQ(decoded->FindInt("view"), 0);
+  EXPECT_EQ(decoded->FindInt("target"), 2);
+  EXPECT_FALSE(decoded->contains("claim"));
+}
+
+TEST(BrowserTest, ReconnectBackoffIsCappedResettableAndCancellable) {
+  base::test::TaskEnvironment tasks(
+      base::test::TaskEnvironment::TimeSource::MOCK_TIME);
+  ReconnectTimer timer;
+  int attempts = 0;
+  auto retry = base::BindLambdaForTesting([&] { ++attempts; });
+  for (int seconds : {1, 2, 4, 8, 16, 30, 30}) {
+    const int before = attempts;
+    timer.Schedule(retry);
+    tasks.FastForwardBy(base::Seconds(seconds) - base::Milliseconds(1));
+    EXPECT_EQ(attempts, before);
+    tasks.FastForwardBy(base::Milliseconds(1));
+    EXPECT_EQ(attempts, before + 1);
+  }
+  timer.Schedule(retry);
+  timer.Reset();
+  tasks.FastForwardBy(base::Minutes(1));
+  EXPECT_EQ(attempts, 7);
+  timer.Schedule(retry);
+  tasks.FastForwardBy(base::Seconds(1));
+  EXPECT_EQ(attempts, 8);
+}
+
+TEST(BrowserTest, DestructionIsDistinctFromConnectionLossAndClearsView) {
+  BrowserStream stream;
+  stream.Apply(State("1"));
+  EXPECT_TRUE(std::holds_alternative<SessionDestroyed>(
+      stream.Apply(R"({"kind":"sessionDestroyed"})")));
+  EXPECT_EQ(std::get<PageResult>(stream.Apply(R"({"view":1})")).error(),
+            PageError::kInvalid);
+}
+
+TEST(BrowserTest, ValidatesSelectedViewAndClipboardIntent) {
+  BrowserStream stream;
+  for (auto view : {"0", "3", "false"}) {
+    EXPECT_EQ(std::get<PageResult>(stream.Apply(State(view))).error(),
+              PageError::kInvalid);
+  }
+  stream.Apply(State("1"));
+  EXPECT_EQ(
+      std::get<PageResult>(
+          stream.Apply(R"({"kind":"clipboard","view":1,"text":"unsolicited"})"))
+          .error(),
+      PageError::kInvalid);
+  auto reply = std::get<ClipboardText>(
+      stream.Apply(R"({"kind":"clipboard","view":1,"intent":4,"text":"λ"})"));
+  EXPECT_EQ(reply.intent, 4);
+  EXPECT_EQ(reply.text, "λ");
+}
+
+TEST(BrowserTest, ValidatesClaimAndScopesCommandsToCurrentController) {
+  BrowserStream stream;
+  for (const auto& invalid : {State("1", "0"), State("1", "-1"),
+                              State("1", "true"), State("1", "1", "false")}) {
+    EXPECT_EQ(std::get<PageResult>(stream.Apply(invalid)).error(),
+              PageError::kInvalid);
+  }
+  auto observer =
+      std::get<BrowserState>(stream.Apply(State("1", "0", "false")));
+  auto controller = std::get<BrowserState>(stream.Apply(State("1", "14")));
+  for (std::string_view op :
+       {"closeTab", "reload", "back", "forward", "mouse", "wheel", "key",
+        "copy", "cut", "resize", "paste", "navigate"}) {
+    base::DictValue fields;
+    if (op == "resize") {
+      fields.Set("width", 1);
+      fields.Set("height", 2048);
+    } else if (op == "paste") {
+      fields.Set("text", "hello");
+    } else if (op == "navigate") {
+      fields.Set("url", "http://localhost/");
+    }
+    EXPECT_FALSE(EncodeCommand(observer, op, fields.Clone()));
+    auto command = EncodeCommand(controller, op, fields.Clone());
+    ASSERT_TRUE(command);
+    auto decoded = base::JSONReader::ReadDict(*command, base::JSON_PARSE_RFC);
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(decoded->FindInt("view"), 1);
+    EXPECT_EQ(decoded->FindInt("claim"), 14);
+  }
+  for (std::string_view op :
+       {"takeover", "reset", "selectTab", "newTab", "destroySession"}) {
+    base::DictValue fields;
+    if (op == "selectTab") {
+      fields.Set("target", 2);
+    }
+    auto command = EncodeCommand(observer, op, std::move(fields));
+    ASSERT_TRUE(command);
+    auto decoded = base::JSONReader::ReadDict(*command, base::JSON_PARSE_RFC);
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(decoded->FindInt("view"), 1);
+    EXPECT_FALSE(decoded->contains("claim"));
+  }
+  for (int bad : {0, 2049}) {
+    EXPECT_FALSE(
+        EncodeCommand(controller, "resize",
+                      base::DictValue().Set("width", bad).Set("height", 100)));
+  }
+}
+
+TEST(BrowserTest, CommandsRespectControlViewAndTextLimits) {
+  BrowserState state;
+  EXPECT_FALSE(EncodeCommand(state, "reset"));
+  state.view = 7;
+  EXPECT_FALSE(EncodeCommand(state, "reload"));
+  EXPECT_FALSE(EncodeCommand(state, "closeTab"));
+  EXPECT_TRUE(EncodeCommand(state, "newTab"));
+  EXPECT_TRUE(EncodeCommand(state, "destroySession"));
+  EXPECT_TRUE(
+      EncodeCommand(state, "selectTab", base::DictValue().Set("target", 2)));
+  state.claim = 42;
+  EXPECT_TRUE(EncodeCommand(state, "closeTab"));
+  auto command = EncodeCommand(
+      state, "navigate", base::DictValue().Set("url", "http://localhost/"));
+  ASSERT_TRUE(command);
+  auto decoded = base::JSONReader::ReadDict(*command, base::JSON_PARSE_RFC);
+  ASSERT_TRUE(decoded);
+  EXPECT_EQ(decoded->FindInt("view"), 7);
+  EXPECT_EQ(*decoded->FindString("url"), "http://localhost/");
+  EXPECT_FALSE(EncodeCommand(
+      state, "navigate",
+      base::DictValue().Set("url", std::string(kUrlLimit + 1, 'x'))));
+  EXPECT_FALSE(EncodeCommand(
+      state, "paste",
+      base::DictValue().Set("text", std::string(kClipboardLimit + 1, 'x'))));
+  EXPECT_FALSE(EncodeCommand(
+      state, "paste",
+      base::DictValue().Set("text", std::string(kClipboardLimit, '\n'))));
+}
+
+TEST(BrowserTest, MapsScaledImageAndClampsCapturedReleaseOnly) {
+  gfx::Size viewport(800, 600);
+  EXPECT_TRUE(FitPage(viewport, {1200, 1000}) == gfx::Size(1200, 900));
+  EXPECT_TRUE(FitPage(viewport, {600, 300}) == gfx::Size(400, 300));
+  EXPECT_TRUE(FitPage(viewport, {}).IsEmpty());
+  gfx::Rect image(30, 20, 400, 300);
+  EXPECT_FALSE(ViewportPoint(viewport, image, {29, 20}, false));
+  EXPECT_FALSE(ViewportPoint(viewport, image, {430, 320}, false));
+  EXPECT_TRUE(ViewportPoint(viewport, image, {230, 170}, false) ==
+              gfx::Point(400, 300));
+  EXPECT_TRUE(ViewportPoint(viewport, image, {0, 500}, true) ==
+              gfx::Point(0, 598));
+  EXPECT_FALSE(ViewportPoint(viewport, {}, {}, true));
+}
+
+}  // namespace
+}  // namespace gallium

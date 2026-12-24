@@ -1,0 +1,172 @@
+# Session and snapshot handoff
+
+Depend on `//gallium/protocol` and include `gallium/protocol/session.h`.
+Run blocking calls off the UI and browser threads. After selection, one reader
+and one writer may run concurrently on a duplex stream.
+`SessionStream` owns transport policy: handle short writes, interruption,
+cancellation and process diagnostics there. Return zero from `Read` on EOF or
+failure; `Write` must send all bytes before returning true. Keep the stream
+alive longer than its endpoint. No directory lock is held during I/O.
+
+* Picker: construct `gallium::SessionClient client(stream, gallium::SessionBuildId())`.
+  Call `Handshake()` first. `List()` returns names in creation order or an error.
+  `Create(name)` only creates; call `Select(name)` explicitly, including after
+  creation. Keep the connection alive after selection. Do not retry a create
+  automatically if the reply was lost; list again on a new connection.
+  Retain `reconnect_id()` in memory after selection. To reconnect, handshake
+  a fresh connection and call `Resume(id)` instead of selecting by name.
+  On `kNotFound`, stop retrying: the session, server or reconnect record
+  is gone. Never automatically create or select a replacement.
+* Server: share one `gallium::SessionDirectory` across connections. Construct a
+  fresh `gallium::SessionServer server(stream, gallium::SessionBuildId())` for
+  each. Loop on `server.ServeOne(directory) == gallium::SessionStatus::kOk`
+  until `!server.selected().empty()`.
+  `server.selected()` is empty until successful selection and belongs to this
+  connection only. `selected_id()` captures a nonzero session ID under the
+  directory lock. Use `Contains(id)` and `Destroy(id)` rather than the name:
+  recreating a name allocates a new ID. Closing a connection keeps the session.
+  After selection, use `reconnect_id()` and `generation()` with `Current`
+  before dispatch, `Remember` on view changes and `Release` when streaming
+  ends. `ServeOne` handles release if the selection reply fails. Resume
+  immediately supersedes the previous generation, even before disconnect.
+  If `resumed()`, restore `resume_view()` as an observer with a fresh render
+  baseline; show the tab list if that view is gone. No claims or input persist.
+* Close on `kProtocolError`, `kIncompatible` or `kDisconnected`. The first is
+  malformed/unexpected traffic, the second requires a matching build, and the
+  third requires the adapter's child exit status/diagnostics to distinguish
+  SSH failure from an absent bridge or stopped service. Do not infer a stopped
+  service from EOF. Other client errors are recoverable without a new connection.
+
+## Wire limits
+
+One outstanding request, one reply. Each frame starts with a two-byte unsigned
+big-endian body length (1–32768), checked before allocation. Fields are UTF-8,
+separated by a single tab, with no trailing delimiter or line ending. Names are
+unique by bytes, 1–128 bytes, no ASCII controls, DEL or surrounding ASCII
+whitespace. At most 128 names; the complete list fits in one frame.
+
+| Request (tab-separated fields) | Reply |
+| --- | --- |
+| `hello`, `gallium/7`, build ID | `ready`, `gallium/7`, same ID; or `incompatible` then close |
+| `list` | `names` followed by zero or more name fields |
+| `create`, name | `created`, `exists` or `full` |
+| `select`, name | `selected`, reconnect ID; or `missing` or `full` |
+| `resume`, reconnect ID | `selected`, same reconnect ID; or `missing` |
+
+Reconnect IDs are opaque, 32 lowercase hex characters. The server retains
+up to 256 attachment records in memory. Released records expire after ten
+minutes and are evicted oldest first under pressure. If all records are live,
+new selections return `full`. Destroying a session invalidates all its IDs;
+restarting the server invalidates every ID.
+
+The hello envelope stays stable across version bumps. No session operation is
+accepted before a match. Compatibility is not authentication; that belongs to
+OpenSSH.
+
+After `selected`, each `SendSnapshot(json)` emits a normal `snapshot` tag
+frame followed by a four-byte unsigned big-endian length (1–2097152) and that
+many bytes of JSON. `ReadSnapshot()` bounds the length before allocating and
+sends no acknowledgment. Client `SendCommand(json)` → server `ReadCommand()`
+uses just a four-byte unsigned big-endian length (1–131072) and that many bytes
+of JSON. Framing is independent of JSON validation. Close on framing failure.
+
+## Browser messages
+
+Payloads carry `view`, a positive integer identifying the selected tab, or
+zero for the tab list. List state has the current `tabs` (possibly empty),
+empty URL and title, and all flags false. The terminal `{"kind":"sessionDestroyed"}` has no view
+and precedes EOF; return to the picker instead of reporting connection loss.
+Server `kind: "state"` precedes rendering on selection and contains `url`
+(≤16 KiB), `title` (≤4 KiB), `back`, `forward`, `loading`, `control` (booleans),
+`claim` (positive integer for the controller, zero for observers and empty
+sessions), and `tabs` (up to 32 distinct `{view,title,claimed}` entries
+including the selection when nonzero). `claimed` is true while any attachment controls
+that tab; a release does not promote existing observers.
+A changed view clears displayed content and the render baseline. Only server
+state determines control. A `kind: "clipboard"` response echoes the positive
+`intent` from an explicit copy/cut and returns `text` (plain UTF-8 ≤64 KiB).
+The client ignores stale intents, including after blur, tab or control change.
+
+Commands use `op` plus the following fields, in addition to `view`. Except
+for `newTab`, `destroySession`, `selectTab`, `reset` and `takeover`, every
+command also carries the current `claim`. Check ownership, view and claim at
+dispatch. Drop stale commands even if the same attachment regains control.
+
+* `newTab` (open and select `about:blank` for the sender), `destroySession`
+  (explicitly confirmed by the client) work for any attachment, even with
+  `view: 0`. `closeTab` requires control of the current tab.
+* `takeover` transfers control of the selected view without approval.
+* `resize` (`width`, `height`): controller content area in DIPs, each an
+  integer in 1–2048. Send on each new claim and content size change.
+* `navigate` (`url`), `back`, `forward`, `reload`, `selectTab` (`target`),
+  `reset` (request a fresh baseline).
+* `copy`/`cut` (`intent`), `paste` (`text`). Same byte limits as above.
+* `mouse` (`type` down/move/up, `button` 0/1/2/3 for none/left/middle/right,
+  `clicks`, `x`, `y`, `mods`), `wheel` (`x`, `y`, `dx`, `dy`, `mods`).
+  Coordinates are integer viewport pixels, wheel positive left/up.
+* `key` (`type` down/up, `vk` Windows key code, DOM `code` and `key`,
+  printable `text` or CR on press, `mods`). Modifiers are Blink WebInputEvent
+  bits, including held mouse buttons.
+
+## Render stream
+
+`commit` is a strictly increasing positive integer per attachment; gaps are
+allowed. `base` names the previous sent commit or is zero for a complete reset.
+Selection starts a new stream. On baseline mismatch or manual reset, discard
+state, request a fresh snapshot and ignore queued deltas until a reset.
+`{"view":V,"commit":N,"error":"unsupported"}` clears the page and baseline; the next
+renderable update must reset. Invalid updates close the connection.
+
+* Every supported update includes `width` and `height` (integers in 1–2048)
+  from the captured viewport. Use these for raster and input coordinates,
+  not the most recent resize request. Unsupported updates may omit both.
+* `order` lists up to 129 unique positive layer IDs back-to-front. Include it
+  on reset or when changed. Omitted IDs retire immediately.
+* `layers` contains changes keyed by `id`. A new layer needs both `geometry`
+  and `ops`; otherwise omitted fields persist. Geometry is `[clipX,clipY,w,h,
+  a,b,c,d,e,f,width,height,opacity]`: screen clip, affine transform (including
+  scroll), local bounds clip, then group alpha in [0,1]. Ops replace the whole
+  paint list and have balanced save/restore state per layer.
+* `assets` maps lowercase SHA-256 hex IDs of compact `base::WriteJson` values
+  to `["image",width,height,base64RGBA]` (unpremultiplied), `["path",verbs]`
+  (winding) or `["path",verbs,true]` (even-odd). Verbs are M/L/Q/C/Z plus
+  `["K",cx,cy,x,y,weight]` for conics (0 < weight ≤ 128). Send only newly
+  referenced assets; keep them while referenced by any live layer. Draw with
+  `["image",x,y,w,h,ID]` or `["path",x,y,ARGBhex,ID]` (origin-relative verbs).
+  On reset, supply every referenced asset. No page pixel payload exists.
+* `["shape",ID,ARGBhex,style,width,cap,join,miter,blend]` draws a path with
+  SkPaint fill/stroke (0/1), cap/join (0–2), width and miter in [0,128].
+  `["clipPath",ID,difference,antialias]` uses booleans. `["layer",alpha,blend]`
+  saves an isolated group until restore. Blend is SrcOver (3) or DstIn (6).
+  `["shadow",ID,ARGBhex,sigma]` draws a filled path with normal blur (0–32).
+  `["linear",x,y,w,h,x0,y0,x1,y1,tile,premul,stops]` fills a rectangle with
+  a linear gradient, SkTileMode 0–3, boolean premultiplication and 2–32
+  `[offset,ARGBhex]` stops ordered within [0,1].
+* Per replay: 4096 ops, save depth 64, 32768 unique path verbs, 131072
+  expanded verbs, 1 MiB RGBA (each dimension at most 1024), counting repeated
+  draws even on cache hits. Up to eight nested groups and 32 Mi pixels of
+  cumulative device clips for groups and shadows. Coordinates within ±262144.
+
+## Build and check
+
+`gallium_build_id` is a shared GN string argument. Empty defaults to `m8-`
+plus Chromium's `LAST_CHANGE`, which cannot distinguish uncommitted overlays.
+For releases set an explicit unique ID per staged pair (use 1–128 ASCII letters,
+digits, dots, hyphens or underscores). In `gn args out/Gallium`, set
+`gallium_build_id = "release-001"`, rebuild both binaries and stage the server.
+For the negative test change the argument to `"release-002"`, rebuild only the
+picker and connect to that still-running server. Expect `kIncompatible` before
+listing. Restore the matching ID and rebuild before normal use.
+
+After syncing this directory to the milestone 0 build checkout and making the
+unit test target reachable from the root test graph, run in the configured
+build environment from `src`:
+
+```sh
+gn gen out/Gallium --fail-on-unused-args
+autoninja -C out/Gallium -j 8 gallium_protocol_unittests
+out/Gallium/gallium_protocol_unittests
+```
+
+The tests pump real endpoints in memory with fragmented reads and scripted bad
+peers. They need no display, network, SSH child or running service.

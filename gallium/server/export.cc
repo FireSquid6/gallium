@@ -1,0 +1,775 @@
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "gallium/server/export.h"
+
+#include <algorithm>
+#include <array>
+#include <deque>
+#include <utility>
+#include <vector>
+
+#include "base/base64.h"
+#include "base/functional/bind.h"
+#include "base/json/json_writer.h"
+#include "base/logging.h"
+#include "base/no_destructor.h"
+#include "base/strings/string_number_conversions.h"
+#include "base/strings/stringprintf.h"
+#include "base/synchronization/lock.h"
+#include "base/task/thread_pool.h"
+#include "base/unguessable_token.h"
+#include "base/values.h"
+#include "cc/layers/painted_scrollbar_layer_impl.h"
+#include "cc/layers/picture_layer_impl.h"
+#include "cc/paint/display_item_list.h"
+#include "cc/paint/draw_looper.h"
+#include "cc/paint/paint_op.h"
+#include "cc/paint/paint_op_buffer_iterator.h"
+#include "cc/paint/paint_shader.h"
+#include "cc/raster/raster_source.h"
+#include "cc/trees/layer_tree_export.h"
+#include "cc/trees/layer_tree_impl.h"
+#include "content/public/renderer/render_thread.h"
+#include "crypto/hash.h"
+#include "gallium/server/export.mojom.h"
+#include "mojo/public/cpp/bindings/shared_remote.h"
+#include "third_party/skia/include/core/SkBlurTypes.h"
+#include "third_party/skia/include/core/SkColorFilter.h"
+#include "third_party/skia/include/core/SkPath.h"
+#include "third_party/skia/include/core/SkPathBuilder.h"
+#include "third_party/skia/include/core/SkPixmap.h"
+#include "third_party/skia/include/utils/SkNoDrawCanvas.h"
+#include "third_party/skia/src/core/SkMaskFilterBase.h"  // nogncheck
+#include "third_party/skia/src/shaders/SkShaderBase.h"   // nogncheck
+// Pinned Skia: the public Iter does not distinguish horizontal from full
+// positioning, so its experimental point buffer is unsafe for shaped runs.
+#include "third_party/skia/src/core/SkTextBlobPriv.h"  // nogncheck
+
+namespace gallium {
+namespace {
+
+struct Layer {
+  int id;
+  float opacity;
+  gfx::Transform transform;
+  gfx::Rect clip;
+  gfx::Size bounds;
+  SkColor color;
+  scoped_refptr<const cc::DisplayItemList> display;
+  gfx::Rect visible;
+  gfx::Rect thumb;
+  SkColor thumb_color = SK_ColorGRAY;
+};
+
+struct Commit {
+  base::UnguessableToken surface;
+  int number;
+  gfx::Rect viewport;
+  SkColor background;
+  std::vector<Layer> layers;
+  bool supported = true;
+};
+
+Commit Capture(cc::LayerTreeImpl& tree) {
+  Commit commit{tree.local_surface_id_from_parent().embed_token(),
+                tree.source_frame_number(),
+                tree.GetDeviceViewport(),
+                tree.background_color().toSkColor(),
+                {}};
+  size_t paint_bytes = 0;
+  for (auto* layer : tree) {
+    if (!layer->draws_content() ||
+        !layer->contributes_to_drawn_render_surface()) {
+      continue;
+    }
+    const auto& effect =
+        tree.property_trees()->effect_tree().Node(layer->effect_tree_index());
+    if (commit.layers.size() >= 128 ||
+        effect.blend_mode != SkBlendMode::kSrcOver ||
+        !layer->draw_properties().mask_filter_info.IsEmpty() ||
+        layer->render_target() != tree.RootRenderSurface() ||
+        !layer->ScreenSpaceTransform().Is2dTransform()) {
+      commit.supported = false;
+      break;
+    }
+    Layer item{layer->id(),
+               layer->draw_opacity(),
+               layer->ScreenSpaceTransform(),
+               layer->is_clipped() ? layer->clip_rect() : commit.viewport,
+               layer->bounds(),
+               layer->background_color().toSkColor(),
+               nullptr,
+               layer->visible_layer_rect(),
+               {}};
+    if (layer->GetLayerType() == cc::mojom::LayerType::kPicture) {
+      auto* source =
+          static_cast<cc::PictureLayerImpl*>(layer)->GetRasterSource();
+      if (!source || source->recording_scale_factor() != 1 ||
+          !source->GetDisplayItemList()) {
+        commit.supported = false;
+        break;
+      }
+      item.display = source->GetDisplayItemList();
+      paint_bytes += item.display->BytesUsed();
+      if (paint_bytes > 8 * 1024 * 1024) {
+        commit.supported = false;
+        break;
+      }
+    } else if (layer->GetLayerType() ==
+               cc::mojom::LayerType::kPaintedScrollbar) {
+      // Use Gallium's own scrollbar theme with Chromium's live thumb geometry.
+      const auto* bar = static_cast<cc::PaintedScrollbarLayerImpl*>(layer);
+      item.color =
+          bar->is_overlay_scrollbar() ? SK_ColorTRANSPARENT : 0xffeeeeee;
+      item.thumb = bar->ComputeThumbQuadRect();
+      if (bar->thumb_color()) {
+        item.thumb_color = bar->thumb_color()->toSkColor();
+      }
+    } else if (layer->GetLayerType() != cc::mojom::LayerType::kSolidColor) {
+      LOG(ERROR) << "gallium unsupported layer type="
+                 << static_cast<int>(layer->GetLayerType());
+      commit.supported = false;
+      break;
+    }
+    commit.layers.push_back(std::move(item));
+  }
+  return commit;
+}
+
+template <typename... Args>
+base::ListValue Command(const char* name, Args... args) {
+  base::ListValue values;
+  values.Append(name);
+  (values.Append(std::move(args)), ...);
+  return values;
+}
+
+std::string Color(SkColor color) {
+  return base::StringPrintf("%08X", color);
+}
+
+class Encoder {
+ public:
+  std::string Encode(const Commit& commit) {
+    base::DictValue snapshot;
+    if (commit.supported && Layers(commit) && !assets_.contains("")) {
+      snapshot.Set("width", commit.viewport.width());
+      snapshot.Set("height", commit.viewport.height());
+      snapshot.Set("order", std::move(order_));
+      snapshot.Set("layers", std::move(layers_));
+      snapshot.Set("assets", std::move(assets_));
+      auto json = base::WriteJson(snapshot);
+      // Reserve space for the browser's commit and base fields.
+      if (json && json->size() <= kSnapshotLimit - 64) {
+        LOG(INFO) << "gallium export commit=" << commit.number
+                  << " layers=" << commit.layers.size() << " glyphs=" << glyphs_
+                  << " images=" << images_ << " bytes=" << json->size();
+        return std::move(*json);
+      }
+    }
+    LOG(ERROR) << "gallium unsupported commit=" << commit.number
+               << " glyphs=" << glyphs_ << " verbs=" << verbs_
+               << " images=" << images_ << " records=" << records_;
+    return R"({"error":"unsupported"})";
+  }
+
+ private:
+  void Rect(SkRect rect, SkColor color) {
+    ops_.Append(Command("rect", rect.x(), rect.y(), rect.width(), rect.height(),
+                        Color(color)));
+  }
+
+  bool Layers(const Commit& commit) {
+    const auto& view = commit.viewport;
+    Rect(SkRect::MakeXYWH(view.x(), view.y(), view.width(), view.height()),
+         commit.background);
+    // cc IDs are positive; reserve 1 for the document backdrop.
+    AddLayer(1, view, gfx::Transform(), view.size(), 1);
+    for (const Layer& layer : commit.layers) {
+      if (!layer.display) {
+        Rect(SkRect::MakeWH(layer.bounds.width(), layer.bounds.height()),
+             layer.color);
+        if (!layer.thumb.IsEmpty()) {
+          const auto& thumb = layer.thumb;
+          Rect(SkRect::MakeXYWH(thumb.x(), thumb.y(), thumb.width(),
+                                thumb.height()),
+               layer.thumb_color);
+        }
+      } else {
+        std::vector<size_t> offsets;
+        layer.display->SearchOpsByRect(layer.visible, &offsets);
+        if (!Record(cc::PaintOpBuffer::OffsetIterator(
+                        layer.display->paint_op_buffer(), offsets),
+                    0)) {
+          return false;
+        }
+      }
+      AddLayer(layer.id + 1, layer.clip, layer.transform, layer.bounds,
+               layer.opacity);
+      if (op_count_ > 4096) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void AddLayer(int id,
+                gfx::Rect clip,
+                const gfx::Transform& matrix,
+                gfx::Size bounds,
+                float opacity) {
+    order_.Append(id);
+    base::DictValue layer;
+    layer.Set("id", id);
+    layer.Set("geometry", base::ListValue()
+                              .Append(clip.x())
+                              .Append(clip.y())
+                              .Append(clip.width())
+                              .Append(clip.height())
+                              .Append(matrix.rc(0, 0))
+                              .Append(matrix.rc(1, 0))
+                              .Append(matrix.rc(0, 1))
+                              .Append(matrix.rc(1, 1))
+                              .Append(matrix.rc(0, 3))
+                              .Append(matrix.rc(1, 3))
+                              .Append(bounds.width())
+                              .Append(bounds.height())
+                              .Append(opacity));
+    op_count_ += ops_.size();
+    layer.Set("ops", std::exchange(ops_, {}));
+    layers_.Set(base::NumberToString(id), std::move(layer));
+  }
+
+  std::string Asset(base::ListValue asset) {
+    auto json = base::WriteJson(asset);
+    if (!json) {
+      return {};
+    }
+    std::string id = base::HexEncodeLower(crypto::hash::Sha256(*json));
+    if (!assets_.contains(id) && asset[0] == "path") {
+      unique_verbs_ += asset[1].GetList().size();
+      if (unique_verbs_ > 32768) {
+        return {};
+      }
+    }
+    assets_.Set(id, std::move(asset));
+    return id;
+  }
+
+  bool Image(const cc::PaintImage& image, SkRect dst) {
+    // Metadata requires an image generator. Never decode a record or a GPU
+    // backing, either of which could turn into page raster or readback.
+    if (!image.GetImageHeaderMetadata() || image.IsTextureBacked() ||
+        image.is_read_back_disallowed() || image.ShouldAnimate() ||
+        image.width() <= 0 || image.height() <= 0 || image.width() > 1024 ||
+        image.height() > 1024) {
+      return false;
+    }
+    auto info =
+        SkImageInfo::Make(image.width(), image.height(), kRGBA_8888_SkColorType,
+                          kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
+    image_bytes_ += info.computeMinByteSize();
+    if (image_bytes_ > 1024 * 1024) {
+      return false;
+    }
+    std::vector<uint8_t> pixels(info.computeMinByteSize());
+    SkPixmap pixmap(info, pixels.data(), info.minRowBytes());
+    if (!image.Decode(pixmap, 0, cc::AuxImage::kDefault,
+                      cc::PaintImage::kDefaultGeneratorClientId)) {
+      return false;
+    }
+    if (!pixmap.computeIsOpaque()) {
+      std::vector<uint8_t> rgba(pixels.size());
+      if (!pixmap.readPixels(info.makeAlphaType(kUnpremul_SkAlphaType),
+                             rgba.data(), info.minRowBytes())) {
+        return false;
+      }
+      pixels.swap(rgba);
+    }
+    ++images_;
+    ops_.Append(Command("image", dst.x(), dst.y(), dst.width(), dst.height(),
+                        Asset(Command("image", image.width(), image.height(),
+                                      base::Base64Encode(pixels)))));
+    return true;
+  }
+
+  std::string Path(const SkPath& path) {
+    if (path.isInverseFillType()) {
+      return {};
+    }
+    SkPath::RawIter iter(path);
+    base::ListValue segments;
+    while (auto segment = iter.next()) {
+      if (++verbs_ > 131072) {
+        return {};
+      }
+      const auto points = segment->fPoints;
+      base::ListValue command;
+      switch (segment->fVerb) {
+        case SkPathVerb::kMove:
+          command.Append("M");
+          break;
+        case SkPathVerb::kLine:
+          command.Append("L");
+          break;
+        case SkPathVerb::kQuad:
+          command.Append("Q");
+          break;
+        case SkPathVerb::kConic:
+          command.Append("K");
+          break;
+        case SkPathVerb::kCubic:
+          command.Append("C");
+          break;
+        case SkPathVerb::kClose:
+          command.Append("Z");
+          break;
+        default:
+          return {};
+      }
+      // All curve verbs include the preceding point.
+      for (size_t index = segment->fVerb == SkPathVerb::kMove ? 0 : 1;
+           index < points.size(); ++index) {
+        command.Append(points[index].x());
+        command.Append(points[index].y());
+      }
+      if (segment->fVerb == SkPathVerb::kConic) {
+        if (!(segment->conicWeight() > 0 && segment->conicWeight() <= 128)) {
+          return {};
+        }
+        command.Append(segment->conicWeight());
+      }
+      segments.Append(std::move(command));
+    }
+    auto data = Command("path", std::move(segments));
+    if (path.getFillType() == SkPathFillType::kEvenOdd) {
+      data.Append(true);
+    }
+    return Asset(std::move(data));
+  }
+
+  bool Shape(const SkPath& path, const cc::PaintFlags& flags) {
+    if (path.isEmpty()) {
+      return true;
+    }
+    if (flags.getLooper()) {
+      return Shadow(path, flags);
+    }
+    if (flags.getStrokeWidth() > 128 || flags.getStrokeMiter() > 128) {
+      return false;
+    }
+    auto id = Path(path);
+    if (id.empty()) {
+      return false;
+    }
+    ops_.Append(
+        Command("shape", id, Color(flags.getColor()),
+                static_cast<int>(flags.getStyle()), flags.getStrokeWidth(),
+                static_cast<int>(flags.getStrokeCap()),
+                static_cast<int>(flags.getStrokeJoin()), flags.getStrokeMiter(),
+                static_cast<int>(flags.getBlendMode())));
+    return true;
+  }
+
+  bool Clip(const SkPath& path, SkClipOp op, bool antialias) {
+    if (path.isEmpty()) {
+      if (op == SkClipOp::kIntersect) {
+        ops_.Append(Command("clip", 0, 0, 0, 0));
+      }
+      return true;
+    }
+    auto id = Path(path);
+    if (id.empty()) {
+      return false;
+    }
+    ops_.Append(
+        Command("clipPath", id, op == SkClipOp::kDifference, antialias));
+    return true;
+  }
+
+  bool Matrix(const SkMatrix& matrix) {
+    if (!matrix.isFinite() || matrix.hasPerspective()) {
+      return false;
+    }
+    ops_.Append(Command("matrix", matrix.getScaleX(), matrix.getSkewY(),
+                        matrix.getSkewX(), matrix.getScaleY(),
+                        matrix.getTranslateX(), matrix.getTranslateY()));
+    return true;
+  }
+
+  template <typename Text>
+  bool Glyphs(const Text& text) {
+    if (!text.blob) {
+      return false;
+    }
+    for (SkTextBlobRunIterator run(text.blob.get()); !run.done(); run.next()) {
+      const bool horizontal =
+          run.positioning() == SkTextBlobRunIterator::kHorizontal_Positioning;
+      if (!horizontal &&
+          run.positioning() != SkTextBlobRunIterator::kFull_Positioning) {
+        return false;
+      }
+      SkSpan<const SkGlyphID> ids(run.glyphs(), run.glyphCount());
+      SkSpan<const float> positions(run.pos(),
+                                    ids.size() * run.scalarsPerGlyph());
+      for (size_t index = 0; index < ids.size(); ++index) {
+        if (++glyphs_ > 4096) {
+          return false;
+        }
+        SkPoint origin = {text.x + positions[horizontal ? index : index * 2],
+                          text.y + (horizontal ? run.offset().y()
+                                               : positions[index * 2 + 1])};
+        auto path = run.font().getPath(ids[index]);
+        if (!path) {
+          if (!run.font().getBounds(ids[index], nullptr).isEmpty()) {
+            LOG(ERROR) << "gallium unsupported glyph without outline";
+            return false;
+          }
+        } else if (!path->isEmpty()) {
+          auto id = Path(*path);
+          if (id.empty()) {
+            return false;
+          }
+          ops_.Append(Command("path", origin.x(), origin.y(),
+                              Color(text.flags.getColor()), id));
+        }
+      }
+    }
+    return true;
+  }
+
+  template <typename Buffer>
+  bool Record(const Buffer& buffer, int depth) {
+    if (depth > 16) {
+      return false;
+    }
+    for (const cc::PaintOp& op : buffer) {
+      if (++records_ > 8192 || ops_.size() >= 4096 || !Paint(op, depth)) {
+        LOG(ERROR) << "gallium unsupported paint="
+                   << cc::PaintOpTypeToString(op.GetType());
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool LinearGradient(const cc::DrawRectOp& draw) {
+    if (draw.flags.getShader()->shader_type() !=
+            cc::PaintShader::Type::kLinearGradient ||
+        draw.flags.getAlphaf() != 1 || draw.flags.getLooper()) {
+      return false;
+    }
+    const auto paint = draw.flags.ToSkPaint();
+    std::array<SkColor4f, 32> colors;
+    std::array<float, 32> positions;
+    SkShaderBase::GradientInfo info;
+    info.fColorCount = colors.size();
+    info.fColors = colors.data();
+    info.fColorOffsets = positions.data();
+    SkMatrix matrix = SkMatrix::I();
+    if (!paint.getShader() ||
+        as_SB(paint.getShader())->asGradient(&info, &matrix) !=
+            SkShaderBase::GradientType::kLinear ||
+        !matrix.isTranslate() || info.fColorCount < 2 ||
+        info.fColorCount > 32) {
+      return false;
+    }
+    base::ListValue stops;
+    for (int index = 0; index < info.fColorCount; ++index) {
+      stops.Append(base::ListValue()
+                       .Append(positions[index])
+                       .Append(Color(colors[index].toSkColor())));
+    }
+    const auto start = matrix.mapPoint(info.fPoint[0]);
+    const auto end = matrix.mapPoint(info.fPoint[1]);
+    const auto& rect = draw.rect;
+    ops_.Append(Command("linear", rect.x(), rect.y(), rect.width(),
+                        rect.height(), start.x(), start.y(), end.x(), end.y(),
+                        static_cast<int>(info.fTileMode), info.fPremulInterp,
+                        std::move(stops)));
+    return true;
+  }
+
+  bool Shadow(const SkPath& path, const cc::PaintFlags& flags) {
+    // Inspect looper offsets and paint without drawing or allocating pixels.
+    SkNoDrawCanvas canvas(1, 1);
+    bool valid = true;
+    flags.getLooper()->Apply(
+        &canvas, flags.ToSkPaint(), [&](SkCanvas* state, const SkPaint& paint) {
+          if (!valid || ops_.size() >= 4096) {
+            valid = false;
+            return;
+          }
+          SkMaskFilterBase::BlurRec blur{};
+          if (paint.getMaskFilter() &&
+              (!as_MFB(paint.getMaskFilter())->asABlur(&blur) ||
+               blur.fStyle != kNormal_SkBlurStyle || blur.fSigma > 32)) {
+            valid = false;
+            return;
+          }
+          auto color = paint.getColor4f();
+          if (paint.getColorFilter()) {
+            color =
+                paint.getColorFilter()->filterColor4f(color, nullptr, nullptr);
+          }
+          auto id = Path(path.makeTransform(state->getTotalMatrix()));
+          if (id.empty()) {
+            valid = false;
+            return;
+          }
+          ops_.Append(
+              Command("shadow", id, Color(color.toSkColor()), blur.fSigma));
+        });
+    return valid;
+  }
+
+  bool Paint(const cc::PaintOp& op, int depth) {
+    if (op.IsPaintOpWithFlags()) {
+      const auto& flags = static_cast<const cc::PaintOpWithFlags&>(op).flags;
+      // Blink clears an opaque document background with Src. With full
+      // source alpha this is exactly SrcOver, including on covered edges.
+      bool opaque_rect = (op.GetType() == cc::PaintOpType::kDrawRect ||
+                          op.GetType() == cc::PaintOpType::kDrawIRect) &&
+                         flags.getBlendMode() == SkBlendMode::kSrc &&
+                         SkColorGetA(flags.getColor()) == 255;
+      using enum cc::PaintOpType;
+      bool shape = op.GetType() == kDrawRect || op.GetType() == kDrawRRect ||
+                   op.GetType() == kDrawDRRect || op.GetType() == kDrawPath ||
+                   op.GetType() == kDrawLine || op.GetType() == kDrawOval;
+      bool mask = flags.getBlendMode() == SkBlendMode::kDstIn &&
+                  (op.GetType() == kSaveLayer || shape);
+      if ((!shape && flags.getStyle() != cc::PaintFlags::kFill_Style) ||
+          (flags.getShader() && op.GetType() != kDrawRect) ||
+          ((flags.getShader() || flags.getLooper()) &&
+           (!shape || flags.getStyle() != cc::PaintFlags::kFill_Style ||
+            flags.getBlendMode() != SkBlendMode::kSrcOver)) ||
+          flags.getColorFilter() || flags.getImageFilter() ||
+          (flags.getPathEffect() && op.GetType() != kDrawLine) ||
+          (flags.getBlendMode() != SkBlendMode::kSrcOver && !opaque_rect &&
+           !mask)) {
+        LOG(ERROR) << "gallium unsupported paint flags style="
+                   << flags.getStyle()
+                   << " mode=" << static_cast<int>(flags.getBlendMode())
+                   << " shader=" << !!flags.getShader();
+        return false;
+      }
+    }
+    using enum cc::PaintOpType;
+    switch (op.GetType()) {
+      case kNoop:
+      case kSetNodeId:
+        break;
+      case kSave:
+        ops_.Append(Command("save"));
+        break;
+      case kRestore:
+        ops_.Append(Command("restore"));
+        break;
+      case kSaveLayer: {
+        const auto& flags = static_cast<const cc::SaveLayerOp&>(op).flags;
+        ops_.Append(Command("layer", flags.getAlphaf(),
+                            static_cast<int>(flags.getBlendMode())));
+        break;
+      }
+      case kSaveLayerAlpha:
+        ops_.Append(Command("layer",
+                            static_cast<const cc::SaveLayerAlphaOp&>(op).alpha,
+                            static_cast<int>(SkBlendMode::kSrcOver)));
+        break;
+      case kScale: {
+        const auto& scale = static_cast<const cc::ScaleOp&>(op);
+        return Matrix(SkMatrix::Scale(scale.sx, scale.sy));
+      }
+      case kConcat: {
+        const auto& matrix = static_cast<const cc::ConcatOp&>(op).matrix;
+        return matrix == SkM44(matrix.asM33()) && Matrix(matrix.asM33());
+      }
+      case kClipRRect: {
+        const auto& clip = static_cast<const cc::ClipRRectOp&>(op);
+        return Clip(SkPath::RRect(clip.rrect), clip.op, clip.antialias);
+      }
+      case kTranslate: {
+        const auto& move = static_cast<const cc::TranslateOp&>(op);
+        ops_.Append(Command("matrix", 1, 0, 0, 1, move.dx, move.dy));
+        break;
+      }
+      case kClipRect: {
+        const auto& clip = static_cast<const cc::ClipRectOp&>(op);
+        if (clip.op != SkClipOp::kIntersect) {
+          return Clip(SkPath::Rect(clip.rect), clip.op, clip.antialias);
+        }
+        const auto& rect = clip.rect;
+        ops_.Append(
+            Command("clip", rect.x(), rect.y(), rect.width(), rect.height()));
+        break;
+      }
+      case kDrawRecord: {
+        const auto& draw = static_cast<const cc::DrawRecordOp&>(op);
+        if (draw.local_ctm) {
+          ops_.Append(Command("save"));
+        }
+        if (!Record(draw.record, depth + 1)) {
+          return false;
+        }
+        if (draw.local_ctm) {
+          ops_.Append(Command("restore"));
+        }
+        break;
+      }
+      case kDrawRect: {
+        const auto& draw = static_cast<const cc::DrawRectOp&>(op);
+        if (draw.flags.getShader()) {
+          return LinearGradient(draw);
+        }
+        if (draw.flags.getLooper() ||
+            draw.flags.getStyle() != cc::PaintFlags::kFill_Style ||
+            draw.flags.getBlendMode() == SkBlendMode::kDstIn) {
+          return Shape(SkPath::Rect(draw.rect), draw.flags);
+        }
+        Rect(draw.rect, draw.flags.getColor());
+        break;
+      }
+      case kDrawPath: {
+        const auto& draw = static_cast<const cc::DrawPathOp&>(op);
+        return Shape(draw.path, draw.flags);
+      }
+      case kDrawLine: {
+        const auto& draw = static_cast<const cc::DrawLineOp&>(op);
+        auto line = SkPath::Line({draw.x0, draw.y0}, {draw.x1, draw.y1});
+        auto flags = draw.flags;
+        flags.setStyle(cc::PaintFlags::kStroke_Style);
+        if (flags.getPathEffect()) {
+          SkPath outline;
+          if (!flags.getFillPath(line, &outline)) {
+            return false;
+          }
+          flags.setStyle(cc::PaintFlags::kFill_Style);
+          return Shape(outline, flags);
+        }
+        return Shape(line, flags);
+      }
+      case kDrawOval: {
+        const auto& draw = static_cast<const cc::DrawOvalOp&>(op);
+        return Shape(SkPath::Oval(draw.oval), draw.flags);
+      }
+      case kDrawRRect: {
+        const auto& draw = static_cast<const cc::DrawRRectOp&>(op);
+        return Shape(SkPath::RRect(draw.rrect), draw.flags);
+      }
+      case kDrawDRRect: {
+        const auto& draw = static_cast<const cc::DrawDRRectOp&>(op);
+        SkPathBuilder path(SkPathFillType::kEvenOdd);
+        path.addRRect(draw.outer);
+        path.addRRect(draw.inner);
+        return Shape(path.detach(), draw.flags);
+      }
+      case kDrawIRect: {
+        const auto& draw = static_cast<const cc::DrawIRectOp&>(op);
+        Rect(SkRect::Make(draw.rect), draw.flags.getColor());
+        break;
+      }
+      case kDrawImageRect: {
+        const auto& draw = static_cast<const cc::DrawImageRectOp&>(op);
+        return draw.src ==
+                   SkRect::MakeWH(draw.image.width(), draw.image.height()) &&
+               Image(draw.image, draw.dst);
+      }
+      case kDrawImage: {
+        const auto& draw = static_cast<const cc::DrawImageOp&>(op);
+        return Image(draw.image,
+                     SkRect::MakeXYWH(draw.left, draw.top, draw.image.width(),
+                                      draw.image.height()));
+      }
+      case kDrawTextBlob:
+        return Glyphs(static_cast<const cc::DrawTextBlobOp&>(op));
+      case kDrawTextSlugs:
+        return Glyphs(static_cast<const cc::DrawTextSlugsOp&>(op));
+      default:
+        return false;
+    }
+    return true;
+  }
+
+  base::ListValue order_;
+  base::DictValue layers_;
+  base::DictValue assets_;
+  base::ListValue ops_;
+  size_t op_count_ = 0;
+  size_t records_ = 0;
+  size_t verbs_ = 0;
+  size_t unique_verbs_ = 0;
+  size_t glyphs_ = 0;
+  size_t images_ = 0;
+  size_t image_bytes_ = 0;
+};
+
+// Only immutable paint records leave the compositor sequence. Keep at most
+// one waiting commit per view while the worker extracts outlines and image
+// assets.
+struct ExportQueue {
+  base::Lock lock;
+  std::deque<Commit> pending GUARDED_BY(lock);
+  bool running GUARDED_BY(lock) = false;
+  const scoped_refptr<base::SequencedTaskRunner> worker =
+      base::ThreadPool::CreateSequencedTaskRunner({});
+  mojo::SharedRemote<mojom::PageExport> sink;
+};
+
+ExportQueue& Queue() {
+  static base::NoDestructor<ExportQueue> queue;
+  return *queue;
+}
+
+void EncodeLatest() {
+  auto& queue = Queue();
+  Commit commit;
+  {
+    base::AutoLock lock(queue.lock);
+    if (queue.pending.empty()) {
+      queue.running = false;
+      return;
+    }
+    commit = std::move(queue.pending.front());
+    queue.pending.pop_front();
+  }
+  queue.sink->Snapshot(commit.surface, commit.number, Encoder().Encode(commit),
+                       base::BindOnce(&EncodeLatest));
+}
+
+void Enqueue(cc::LayerTreeImpl& tree) {
+  if (!tree.local_surface_id_from_parent().is_valid()) {
+    return;
+  }
+  auto commit = Capture(tree);
+  auto& queue = Queue();
+  base::AutoLock lock(queue.lock);
+  auto slot =
+      std::ranges::find(queue.pending, commit.surface, &Commit::surface);
+  if (slot != queue.pending.end()) {
+    *slot = std::move(commit);
+  } else {
+    if (queue.pending.size() == 32) {
+      queue.pending.pop_front();
+    }
+    queue.pending.push_back(std::move(commit));
+  }
+  if (!queue.running) {
+    queue.running = true;
+    queue.worker->PostTask(FROM_HERE, base::BindOnce(&EncodeLatest));
+  }
+}
+
+}  // namespace
+
+void StartExport() {
+  mojo::PendingRemote<mojom::PageExport> remote;
+  content::RenderThread::Get()->BindHostReceiver(
+      remote.InitWithNewPipeAndPassReceiver());
+  Queue().sink.Bind(std::move(remote),
+                    base::SequencedTaskRunner::GetCurrentDefault());
+  cc::InstallLayerTreeExport(&Enqueue);
+}
+
+}  // namespace gallium

@@ -1,0 +1,95 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//testing/test.gni")
+
+assert(is_linux)
+
+source_set("ssh_command") {
+  sources = [
+    "ssh_command.cc",
+    "ssh_command.h",
+  ]
+}
+
+source_set("snapshot") {
+  sources = [
+    "browser.cc",
+    "browser.h",
+    "snapshot.cc",
+    "snapshot.h",
+  ]
+  public_deps = [
+    "//base",
+    "//skia",
+    "//skia:skia_core_public_headers",
+    "//ui/gfx/geometry",
+  ]
+  deps = [
+    "//crypto",
+    "//gallium/protocol",
+  ]
+}
+
+executable("gallium_client") {
+  public = []
+  # Chromium marks the Content Shell embedder libraries test-only.
+  testonly = true
+  sources = [
+    "input.cc",
+    "input.h",
+    "main.cc",
+    "picker.cc",
+    "picker.h",
+    "ssh_stream.cc",
+    "ssh_stream.h",
+  ]
+  deps = [
+    ":snapshot",
+    ":ssh_command",
+    "//base",
+    "//content/public/app",
+    "//content/shell:content_shell_app",
+    "//content/shell:content_shell_lib",
+    "//content/shell:pak",
+    "//gallium/protocol",
+    "//third_party/blink/public:blink_headers",
+    "//ui/base",
+    "//ui/base/clipboard",
+    "//ui/base/metadata",
+    "//ui/color",
+    "//ui/color:color_headers",
+    "//ui/events",
+    "//ui/events:dom_keycode_converter",
+    "//ui/events:events_base",
+    "//ui/events/blink",
+    "//ui/gfx",
+    "//ui/views",
+  ]
+  data_deps = [
+    "//components/crash/core/app:chrome_crashpad_handler",
+    "//content/shell:pak",
+    "//tools/v8_context_snapshot",
+  ]
+  if (!is_component_build) {
+    configs += [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
+  }
+}
+
+test("gallium_client_unittests") {
+  sources = [
+    "browser_unittest.cc",
+    "snapshot_unittest.cc",
+    "ssh_command_unittest.cc",
+  ]
+  deps = [
+    ":snapshot",
+    ":ssh_command",
+    "//base",
+    "//base/test:run_all_unittests",
+    "//base/test:test_support",
+    "//crypto",
+    "//testing/gtest",
+  ]
+}

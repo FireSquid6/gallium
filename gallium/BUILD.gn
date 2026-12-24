@@ -1,0 +1,16 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Opt in with root_extra_deps = [ "//gallium" ].
+assert(is_linux)
+
+group("gallium") {
+  testonly = true
+  deps = [
+    "//gallium/client:gallium_client",
+    "//gallium/client:gallium_client_unittests",
+    "//gallium/protocol:gallium_protocol_unittests",
+    "//gallium/server:gallium_server",
+  ]
+}

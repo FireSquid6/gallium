@@ -1,0 +1,41 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/buildflag_header.gni")
+import("//testing/test.gni")
+
+declare_args() {
+  # Set a unique release identifier for both binaries. Empty uses m8-LAST_CHANGE.
+  gallium_build_id = ""
+}
+
+buildflag_header("buildflags") {
+  header = "buildflags.h"
+  flags = [ "GALLIUM_BUILD_ID=\"$gallium_build_id\"" ]
+}
+
+source_set("protocol") {
+  sources = [
+    "session.cc",
+    "session.h",
+  ]
+  public_deps = [ "//base" ]
+  deps = [
+    ":buildflags",
+    "//base/numerics",
+    "//base/version_info:generate_version_info",
+  ]
+}
+
+test("gallium_protocol_unittests") {
+  sources = [ "session_unittest.cc" ]
+  deps = [
+    ":protocol",
+    "//base",
+    "//base/numerics",
+    "//base/test:run_all_unittests",
+    "//base/test:test_support",
+    "//testing/gtest",
+  ]
+}

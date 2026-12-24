@@ -4,6 +4,8 @@
 
 #include "cc/tiles/tile_manager.h"
 
+#include "cc/trees/layer_tree_export.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -1354,6 +1356,7 @@ scoped_refptr<TileTask> TileManager::CreateRasterTask(
     const PrioritizedTile& prioritized_tile,
     const TargetColorParams& target_color_params,
     PrioritizedWorkToSchedule* work_to_schedule) {
+  CHECK(!GetLayerTreeExport());
   TRACE_EVENT0(TRACE_DISABLED_BY_DEFAULT("cc.debug"),
                "TileManager::CreateRasterTask");
   Tile* tile = prioritized_tile.tile();
@@ -1666,6 +1669,7 @@ std::unique_ptr<Tile> TileManager::CreateTile(const Tile::CreateInfo& info,
                                               int layer_id,
                                               int source_frame_number,
                                               int flags) {
+  CHECK(!GetLayerTreeExport());
   // We need to have a tile task worker pool to do anything meaningful with
   // tiles.
   DCHECK(tile_task_manager_);

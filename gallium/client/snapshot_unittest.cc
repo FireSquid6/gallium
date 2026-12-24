@@ -1,0 +1,368 @@
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "gallium/client/snapshot.h"
+
+#include <string>
+#include <string_view>
+
+#include "base/strings/strcat.h"
+#include "base/strings/string_number_conversions.h"
+#include "crypto/hash.h"
+#include "testing/gtest/include/gtest/gtest.h"
+
+namespace gallium {
+namespace {
+
+constexpr std::string_view kImage = R"(["image",1,1,"AAD//w=="])";
+constexpr std::string_view kPath =
+    R"(["path",[["M",0,0],["L",20,0],["Q",20,10,20,40],["C",10,40,5,40,0,40],["Z"]]])";
+constexpr std::string_view kRed = R"(["rect",0,0,80,80,"ffff0000"])";
+
+std::string Id(std::string_view asset) {
+  return "\"" + base::HexEncodeLower(crypto::hash::Sha256(asset)) + "\"";
+}
+
+std::string ImageOp(std::string_view asset) {
+  return base::StrCat({R"(["image",50,50,10,10,)", Id(asset), "]"});
+}
+
+std::string Full(std::string_view ops, std::string_view assets = "") {
+  return base::StrCat({R"({"commit":1,"base":0,"width":960,"height":540,
+    "order":[1],"layers":[{"id":1,
+    "geometry":[0,0,960,540,1,0,0,1,0,0,960,540,1],"ops":[)",
+                       ops, R"(]}],"assets":{)", assets, "}}"});
+}
+
+TEST(SnapshotTest, UsesCapturedDimensionsAndRejectsInvalidSizes) {
+  RenderStream stream;
+  for (auto size :
+       {"", R"("width":0,"height":1,)", R"("width":1,"height":2049,)",
+        R"("width":2.5,"height":1,)", R"("width":1,)"}) {
+    auto json = base::StrCat({R"({"commit":1,"base":0,)", size,
+                              R"("order":[],"assets":{},"layers":[]})"});
+    EXPECT_EQ(RenderStream().Apply(json).error(), PageError::kInvalid);
+  }
+  ASSERT_TRUE(stream.Apply(Full(kRed)).has_value());
+  auto page = stream.Apply(R"({"commit":2,"base":0,"width":1,"height":2048,
+                             "order":[],"assets":{},"layers":[]})");
+  ASSERT_TRUE(page.has_value());
+  EXPECT_EQ(page->bitmap.width(), 1);
+  EXPECT_EQ(page->bitmap.height(), 2048);
+  EXPECT_EQ(
+      stream.Apply(R"({"commit":3,"error":"unsupported","width":1,"height":1})")
+          .error(),
+      PageError::kUnsupported);
+}
+
+TEST(SnapshotTest, RasterizesClippedTransformedPathsAndImageLocally) {
+  RenderStream stream;
+  auto ops = base::StrCat({kRed, R"(,["save"],["clip",10,10,20,20],
+    ["matrix",0,1,-1,0,40,0],["path",10,0,"FF00FF00",)",
+                           Id(kPath), R"(],["restore"],)", ImageOp(kImage)});
+  auto assets =
+      base::StrCat({Id(kImage), ":", kImage, ",", Id(kPath), ":", kPath});
+  auto page = stream.Apply(Full(ops, assets));
+  ASSERT_TRUE(page.has_value());
+  EXPECT_TRUE(page->bitmap.isImmutable());
+  EXPECT_EQ(page->bitmap.getColor(15, 15), SK_ColorGREEN);
+  EXPECT_EQ(page->bitmap.getColor(35, 15), SK_ColorRED);
+  EXPECT_EQ(page->bitmap.getColor(55, 55), SK_ColorBLUE);
+  EXPECT_EQ(page->bitmap.getColor(90, 90), SK_ColorWHITE);
+}
+
+TEST(SnapshotTest, DrawsLinearStopsAndBlurredPathLocally) {
+  auto assets = base::StrCat({Id(kPath), ":", kPath});
+  auto ops = base::StrCat(
+      {R"(["linear",40,0,60,40,50,0,90,0,0,false,[[0,"ffff0000"],[1,"ff0000ff"]]],)",
+       R"(["shadow",)", Id(kPath), R"(,"ff000000",2])"});
+  auto page = RenderStream().Apply(Full(ops, assets));
+  ASSERT_TRUE(page.has_value());
+  EXPECT_EQ(page->bitmap.getColor(45, 10), SK_ColorRED);
+  EXPECT_EQ(page->bitmap.getColor(95, 10), SK_ColorBLUE);
+  auto edge = page->bitmap.getColor(20, 10);
+  EXPECT_NE(edge, SK_ColorBLACK);
+  EXPECT_NE(edge, SK_ColorWHITE);
+  auto huge = base::StrCat({R"(["shadow",)", Id(kPath), R"(,"ff000000",33])"});
+  EXPECT_EQ(RenderStream().Apply(Full(huge, assets)).error(),
+            PageError::kInvalid);
+  EXPECT_EQ(
+      RenderStream()
+          .Apply(Full(
+              R"(["linear",0,0,10,10,0,0,10,0,0,true,[[1,"ffffffff"],[0,"ff000000"]]])"))
+          .error(),
+      PageError::kInvalid);
+}
+
+TEST(SnapshotTest, ClipsAndStrokesEvenOddConics) {
+  constexpr std::string_view path =
+      R"(["path",[["M",0,40],["K",20,0,40,40,3],["Z"],)"
+      R"(["M",15,22],["L",25,22],["L",25,32],["L",15,32],["Z"]],true])";
+  auto id = Id(path);
+  auto assets = base::StrCat({id, ":", path});
+  auto ops = base::StrCat(
+      {R"(["save"],["clipPath",)", id, ",false,true],", kRed,
+       R"(,["restore"],["save"],["clipPath",)", id,
+       R"(,true,false],["rect",0,0,40,40,"ff0000ff"],["restore"],["shape",)",
+       id, R"(,"ff00ff00",1,4,1,2,4,3])"});
+  auto page = RenderStream().Apply(Full(ops, assets));
+  ASSERT_TRUE(page.has_value());
+  EXPECT_EQ(page->bitmap.getColor(20, 4), SK_ColorBLUE);
+  EXPECT_EQ(page->bitmap.getColor(20, 10), SK_ColorGREEN);
+  EXPECT_EQ(page->bitmap.getColor(20, 16), SK_ColorRED);
+  EXPECT_EQ(page->bitmap.getColor(20, 26), SK_ColorBLUE);
+  EXPECT_EQ(page->bitmap.getColor(20, 41), SK_ColorGREEN);
+}
+
+TEST(SnapshotTest, CompositesMaskedLayersWithGroupAlpha) {
+  auto ops = base::StrCat(
+      {R"(["layer",0.5,3],)", kRed, ",", kRed,
+       R"(,["layer",1,6],["rect",0,0,40,40,"ff0000ff"],["restore"],["shape",)",
+       Id(kPath), R"(,"00000000",0,0,0,0,0,6],["restore"])"});
+  auto page =
+      RenderStream().Apply(Full(ops, base::StrCat({Id(kPath), ":", kPath})));
+  ASSERT_TRUE(page.has_value());
+  EXPECT_EQ(page->bitmap.getColor(10, 10), SK_ColorWHITE);
+  SkColor masked = page->bitmap.getColor(30, 10);
+  EXPECT_EQ(SkColorGetR(masked), 255u);
+  EXPECT_NEAR(SkColorGetB(masked), 127, 1);
+  EXPECT_EQ(page->bitmap.getColor(50, 10), SK_ColorWHITE);
+}
+
+TEST(SnapshotTest, AppliesOnlyChangedFieldsInBackToFrontOrder) {
+  RenderStream stream;
+  ASSERT_TRUE(stream.Apply(Full(kRed)).has_value());
+  auto page = stream.Apply(
+      R"({"commit":4,"base":1,"width":960,"height":540,"order":[1,2],"assets":{},
+    "layers":[{"id":2,"geometry":[0,0,80,80,1,0,0,1,0,0,80,80,1],
+    "ops":[["rect",0,0,80,80,"ff0000ff"],["rect",0,0,80,80,"ff0000ff"]]}]})");
+  ASSERT_TRUE(page.has_value());
+  EXPECT_EQ(page->commit, 4);
+  EXPECT_EQ(page->bitmap.getColor(10, 10), SK_ColorBLUE);
+  page = stream.Apply(
+      R"({"commit":5,"base":4,"width":960,"height":540,"assets":{},"layers":[{"id":2,
+    "geometry":[20,0,50,80,1,0,0,1,10,-10,40,40,0.5]}]})");
+  ASSERT_TRUE(page.has_value());
+  EXPECT_EQ(page->bitmap.getColor(15, 10), SK_ColorRED);
+  EXPECT_EQ(page->bitmap.getColor(55, 10), SK_ColorRED);
+  EXPECT_EQ(page->bitmap.getColor(25, 35), SK_ColorRED);
+  SkColor overlap = page->bitmap.getColor(25, 10);
+  EXPECT_NEAR(SkColorGetR(overlap), 127, 1);
+  EXPECT_NEAR(SkColorGetB(overlap), 128, 1);
+  page = stream.Apply(
+      R"({"commit":6,"base":5,"width":960,"height":540,"assets":{},"layers":[],"order":[2,1]})");
+  ASSERT_TRUE(page.has_value());
+  EXPECT_EQ(page->bitmap.getColor(25, 10), SK_ColorRED);
+  page = stream.Apply(
+      R"({"commit":7,"base":6,"width":960,"height":540,"assets":{},"layers":[{"id":1,
+    "ops":[["rect",0,0,80,80,"ff00ff00"]]}]})");
+  ASSERT_TRUE(page.has_value());
+  EXPECT_EQ(page->bitmap.getColor(25, 10), SK_ColorGREEN);
+  page = stream.Apply(
+      R"({"commit":8,"base":7,"width":960,"height":540,"assets":{},"layers":[],"order":[2]})");
+  ASSERT_TRUE(page.has_value());
+  EXPECT_EQ(page->bitmap.getColor(15, 10), SK_ColorWHITE);
+  EXPECT_NE(page->bitmap.getColor(25, 10), SK_ColorWHITE);
+}
+
+TEST(SnapshotTest, ReusesAssetsUntilLastReferenceRetires) {
+  RenderStream stream;
+  auto image = ImageOp(kImage);
+  auto asset = base::StrCat({Id(kImage), ":", kImage});
+  ASSERT_TRUE(stream.Apply(Full(image, asset)).has_value());
+  auto page = stream.Apply(base::StrCat(
+      {R"({"commit":2,"base":1,"width":960,"height":540,"assets":{},
+    "layers":[{"id":1,"ops":[)",
+       kRed, ",", image, "]}]}"}));
+  ASSERT_TRUE(page.has_value());
+  EXPECT_EQ(page->bitmap.getColor(55, 55), SK_ColorBLUE);
+  ASSERT_TRUE(
+      stream
+          .Apply(R"({"commit":3,"base":2,"width":960,"height":540,"assets":{},
+    "layers":[{"id":1,"ops":[]} ]})")
+          .has_value());
+  EXPECT_EQ(
+      stream
+          .Apply(base::StrCat(
+              {R"({"commit":4,"base":3,"width":960,"height":540,"assets":{},
+    "layers":[{"id":1,"ops":[)",
+               image, "]}]}"}))
+          .error(),
+      PageError::kInvalid);
+}
+
+TEST(SnapshotTest, LostAndForcedBaselinesDiscardInFlightDeltasUntilReset) {
+  for (bool force : {false, true}) {
+    RenderStream stream;
+    ASSERT_TRUE(stream.Apply(Full(kRed)).has_value());
+    if (force) {
+      stream.Reset();
+    }
+    EXPECT_EQ(
+        stream
+            .Apply(
+                R"({"commit":3,"base":2,"width":960,"height":540,"assets":{},"layers":[]})")
+            .error(),
+        force ? PageError::kWaiting : PageError::kNeedReset);
+    EXPECT_EQ(
+        stream
+            .Apply(
+                R"({"commit":4,"base":3,"width":960,"height":540,"assets":{},"layers":[]})")
+            .error(),
+        PageError::kWaiting);
+    auto page = stream.Apply(
+        R"({"commit":6,"base":0,"width":960,"height":540,"order":[],"assets":{},"layers":[]})");
+    ASSERT_TRUE(page.has_value());
+    EXPECT_EQ(page->bitmap.getColor(10, 10), SK_ColorWHITE);
+    EXPECT_EQ(stream.Apply(R"({"commit":7,"error":"unsupported"})").error(),
+              PageError::kUnsupported);
+    EXPECT_EQ(
+        stream
+            .Apply(
+                R"({"commit":8,"base":7,"width":960,"height":540,"assets":{},"layers":[]})")
+            .error(),
+        PageError::kNeedReset);
+  }
+}
+
+TEST(SnapshotTest, RejectsStaleCommitsAndMalformedLayerUpdates) {
+  for (
+      auto json :
+      {"{}", R"({"commit":1,"error":"unsupported"})",
+       R"({"commit":2,"ops":[],"error":"unsupported"})",
+       R"({"commit":2,"base":0,"width":960,"height":540,"layers":[],"assets":{}})",
+       R"({"commit":2,"base":0,"width":960,"height":540,"order":[1],"layers":[],"assets":{}})",
+       R"({"commit":2,"base":1,"width":960,"height":540,"order":[1,1],"layers":[],"assets":{}})",
+       R"({"commit":2,"base":1,"width":960,"height":540,"order":[0],"layers":[],"assets":{}})",
+       R"({"commit":2,"base":1,"width":960,"height":540,"layers":[{"id":2,"ops":[]}],"assets":{}})",
+       R"({"commit":2,"base":1,"width":960,"height":540,"order":[1,2],"layers":[{"id":2,"ops":[]}],"assets":{}})",
+       R"({"commit":2,"base":1,"width":960,"height":540,"layers":[{"id":1,"geometry":[0,0,1,1,1,0,0,1,0,0,1,1,2]}],"assets":{}})"}) {
+    RenderStream stream;
+    ASSERT_TRUE(stream.Apply(Full(kRed)).has_value());
+    EXPECT_EQ(stream.Apply(json).error(), PageError::kInvalid) << json;
+  }
+}
+
+TEST(SnapshotTest, RejectsUnusedMismatchedOrMalformedAssets) {
+  auto asset = base::StrCat({Id(kImage), ":", kImage});
+  EXPECT_EQ(RenderStream().Apply(Full(kRed, asset)).error(),
+            PageError::kInvalid);
+  auto wrong = base::StrCat({Id(kImage), R"(:["image",1,1,"/////w=="])"});
+  EXPECT_EQ(RenderStream().Apply(Full(ImageOp(kImage), wrong)).error(),
+            PageError::kInvalid);
+  for (std::string_view data :
+       {R"(["image",1,1,"!!!!!!!!"])", R"(["image",1,1,"AAAAAAAA"])",
+        R"(["image",2147483647,2147483647,""])", R"(["path",[["L",1,1]]])",
+        R"(["path",[["M",1,1],["C",2,3]]])", R"(["path",[["M",1,1]],false])",
+        R"(["path",[["M",1,1]],1])", R"(["path",[["M",1,1],["K",1,2,3,4]]])",
+        R"(["path",[["M",1,1],["K",1,2,3,4,0]]])",
+        R"(["path",[["M",1,1],["K",1,2,3,4,129]]])"}) {
+    auto op = data.starts_with(R"(["path")")
+                  ? base::StrCat({R"(["path",0,0,"ffffffff",)", Id(data), "]"})
+                  : ImageOp(data);
+    auto json = Full(op, base::StrCat({Id(data), ":", data}));
+    EXPECT_EQ(RenderStream().Apply(json).error(), PageError::kInvalid) << data;
+  }
+}
+
+TEST(SnapshotTest, RejectsInvalidOpsAndUnbalancedState) {
+  for (auto ops :
+       {R"(["save"])", R"(["restore"])", R"(["unknown"])",
+        R"(["matrix",100,0,0,1,0,0],["matrix",100,0,0,1,0,0])",
+        R"(["rect",0,0,1,1,"0xffffff"])", R"(["clip",0,0,-1,10])",
+        R"(["clip",0,0,1,262145])", R"(["clip",0,null,1,2])",
+        R"(["matrix",1,0,0,1,262144,0],["matrix",1,0,0,1,1,0])",
+        R"(["layer",1,3])", R"(["layer",1,5],["restore"])",
+        R"(["layer",-0.1,3],["restore"])", R"(["layer",1.1,3],["restore"])",
+        R"(["clip",1e999,0,1,2])", R"(["image",1,1,1,1,1,1,"AAD//w=="])"}) {
+    EXPECT_EQ(RenderStream().Apply(Full(ops)).error(), PageError::kInvalid)
+        << ops;
+  }
+}
+
+TEST(SnapshotTest, RejectsMalformedShapeAndClipParameters) {
+  auto assets = base::StrCat({Id(kPath), ":", kPath});
+  for (auto params : {"2,1,0,0,4,3", "1,-1,0,0,4,3", "1,129,0,0,4,3",
+                      "1,1,3,0,4,3", "1,1,0,-1,4,3", "1,1,0,0,129,3",
+                      "1,1,0,0,-1,3", "0,1,0,0,4,5", "0,1,0,0,4"}) {
+    auto op = base::StrCat(
+        {R"(["shape",)", Id(kPath), R"(,"ff000000",)", params, "]"});
+    EXPECT_EQ(RenderStream().Apply(Full(op, assets)).error(),
+              PageError::kInvalid)
+        << params;
+  }
+  for (auto params : {"0,true", "false,1", "true", "true,true,false"}) {
+    auto op = base::StrCat({R"(["clipPath",)", Id(kPath), ",", params, "]"});
+    EXPECT_EQ(RenderStream().Apply(Full(op, assets)).error(),
+              PageError::kInvalid)
+        << params;
+  }
+}
+
+TEST(SnapshotTest, BoundsUniqueAndExpandedVerbsSeparately) {
+  std::string segments = R"(["M",0,0])";
+  for (int index = 1; index < 32768; ++index) {
+    segments += R"(,["M",0,0])";
+  }
+  auto path = base::StrCat({R"(["path",[)", segments, "]]"});
+  auto assets = base::StrCat({Id(path), ":", path});
+  auto op =
+      base::StrCat({R"(["shape",)", Id(path), R"(,"ff000000",0,0,0,0,4,3])"});
+  auto ops = base::StrCat({op, ",", op, ",", op, ",", op});
+  ASSERT_TRUE(RenderStream().Apply(Full(ops, assets)).has_value());
+  EXPECT_EQ(RenderStream().Apply(Full(ops + "," + op, assets)).error(),
+            PageError::kInvalid);
+  auto clip = base::StrCat({R"(,["clipPath",)", Id(kPath), ",false,true]"});
+  assets += base::StrCat({",", Id(kPath), ":", kPath});
+  EXPECT_EQ(RenderStream().Apply(Full(op + clip, assets)).error(),
+            PageError::kInvalid);
+}
+
+TEST(SnapshotTest, BoundsLayerDepthAndCumulativeOffscreenPixels) {
+  std::string nested = R"(["clip",0,0,1,262144])";
+  for (int index = 0; index < 8; ++index) {
+    nested = R"(["layer",1,3],)" + nested + R"(,["restore"])";
+  }
+  ASSERT_TRUE(RenderStream().Apply(Full(nested)).has_value());
+  nested = R"(["layer",1,3],)" + nested + R"(,["restore"])";
+  EXPECT_EQ(RenderStream().Apply(Full(nested)).error(), PageError::kInvalid);
+  std::string ops;
+  for (int index = 0; index < 65; ++index) {
+    ops += R"(["layer",1,3],["restore"],)";
+  }
+  ops += kRed;
+  EXPECT_EQ(RenderStream().Apply(Full(ops)).error(), PageError::kInvalid);
+}
+
+TEST(SnapshotTest, BoundsSizeDepthAndRetainedOperationCount) {
+  EXPECT_EQ(RenderStream().Apply(std::string(2097153, ' ')).error(),
+            PageError::kInvalid);
+  std::string ops;
+  for (int index = 0; index < 65; ++index) {
+    ops += R"(["save"],)";
+  }
+  ops += kRed;
+  for (int index = 0; index < 65; ++index) {
+    ops += R"(,["restore"])";
+  }
+  EXPECT_EQ(RenderStream().Apply(Full(ops)).error(), PageError::kInvalid);
+  ops.clear();
+  for (int index = 0; index < 2048; ++index) {
+    ops += R"(["save"],["restore"],)";
+  }
+  ops.pop_back();
+  RenderStream stream;
+  ASSERT_TRUE(stream.Apply(Full(ops)).has_value());
+  EXPECT_EQ(
+      stream
+          .Apply(
+              R"({"commit":2,"base":1,"width":960,"height":540,"order":[1,2],"assets":{},
+    "layers":[{"id":2,"geometry":[0,0,80,80,1,0,0,1,0,0,80,80,1],
+    "ops":[["rect",0,0,80,80,"ff0000ff"]]}]})")
+          .error(),
+      PageError::kInvalid);
+}
+
+}  // namespace
+}  // namespace gallium

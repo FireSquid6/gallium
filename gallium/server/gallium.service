@@ -1,0 +1,14 @@
+[Unit]
+Description=Gallium headless browser
+
+[Service]
+Type=notify
+RuntimeDirectory=gallium
+RuntimeDirectoryMode=0700
+UMask=0077
+WorkingDirectory=%h/gallium
+Environment=HOME=%h/gallium XDG_CACHE_HOME=%h/gallium/cache TMPDIR=%h/gallium/tmp
+UnsetEnvironment=DISPLAY WAYLAND_DISPLAY
+ExecStart=%h/gallium/gallium_server --user-data-dir=%h/gallium/profile
+KillMode=mixed
+SuccessExitStatus=143

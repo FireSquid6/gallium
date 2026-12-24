@@ -1,0 +1,163 @@
+# Gallium Linux service (M6)
+
+After the [baseline](../../GALLIUM_BUILD.md) passes, include
+`//gallium/server:gallium_server` in the reachable GN graph and run
+`autoninja -C out/Gallium gallium_server` in the build environment. Build the
+picker with the same `gallium_build_id`. This executable uses Chromium's
+`headless_shell_lib` directly: Content runs its normal sandboxed subprocesses,
+and the first selection in a named session opens a 960×540 `about:blank`
+tab in the account's shared browser context. Navigate using the address bar
+([browsing smoke](../../GALLIUM_M4_SMOKE.md)).
+Blocking accept and per-client protocol loops run on separate pool tasks;
+up to 32 clients share one in-memory directory. No session survives a stop.
+The service requires a normal (not off-the-record) context. Headless maps
+`--user-data-dir` to its `Default` profile and Chromium applies normal origin
+and persistence rules there. All sessions share this one profile; destroying
+a session closes its pages, not its site storage.
+
+A directory generation identifies the selected session even if its name is
+later reused. The first attachment initializes a tab; closing the last tab
+leaves a live, empty session. New tab selects it only for the requester unless
+the session was empty, in which case the other viewers observe it. Close tab
+requires control. Any attachment can destroy its session; the final event
+replaces pending updates and each attached stream then ends. Detaching never
+closes a tab. See the [M5 smoke check](../../GALLIUM_M5_SMOKE.md).
+
+Each connection gets its own attachment object. Chromium UI owns the tab
+map, WebContents observers and controller assignments. It validates the
+connection, selected tab, controller and claim generation at dispatch.
+The first selection of an unclaimed tab controls it; other selections observe.
+Switching away cancels held input but retains the claim. Returning renews its
+generation. Explicit takeover or detected disconnect cancels held input and
+releases the displaced claim or all disconnected claims respectively; no
+observer is promoted. Wheel commands begin and end in one dispatch. Only the
+controller can resize (1–2048 CSS pixels per axis); each supported render
+carries the captured size, with a new baseline on size change.
+See the [M6 smoke check](../../GALLIUM_M6_SMOKE.md). A resumed connection
+supersedes the old attachment on the UI sequence, releasing all its claims.
+It observes the saved view with a new render baseline or receives view zero
+and the current list if that tab closed. Only a fresh selection can open the
+initial blank page. See the [M7 smoke check](../../GALLIUM_M7_SMOKE.md).
+
+A renderer-opened child joins its opener's session (32 tabs
+maximum); its own Chromium history, focus and DOM stay on the server.
+Copy/cut arms one bounded reply for the requesting controller, cleared on
+navigation, release or use; paste writes only the supplied plain text to the
+headless clipboard before invoking Chromium's normal paste action. No desktop
+clipboard polling or primary selection synchronization.
+
+Only the server renderer installs the `cc` export hook. At pending-tree paint
+completion it retains the current layer geometry and immutable display lists.
+A worker encodes explicit drawing commands, positioned glyph outlines from
+Skia's shaped runs and opaque image-generator assets, not rendered page data.
+Active-tree draws also sample the computed properties after scrolling and
+animation, unless superseded by a pending tree. The renderer skips tile
+updates, tile preparation, render passes and frame submission; the regular
+scheduler finishes the BeginFrame via its no-damage path.
+
+## Retention and backpressure
+
+- One replacing pending capture per surface (32 pending per renderer), plus
+  one encoding or in Mojo.
+  A capture retains at most 128 contributing layers and 8 MiB of display-list
+  storage (not a byte limit on Blink's underlying resources). The asynchronous
+  Mojo reply frees the encoder slot on browser receipt, independent of SSH.
+- Browser publication deduplicates identical state and replaces one immutable
+  latest frame per tab. Each attachment has one pending state, clipboard reply
+  and render target. A worker posts at most 128 outstanding UI commands before
+  disconnecting an overflowing sender. Full internal JSON is under 2 MiB; it never contains page
+  pixels. One nonblocking eventfd counter per subscriber, **not** a task or
+  payload per publish. A blocked writer retains its last successful state,
+  one target state and at most one serialized update; it holds no shared lock.
+  On wake, it diffs the newest state directly against its own sent baseline.
+  Intermediate commits need not be observed. This bounds retained versions,
+  not total process RSS or bytes already accepted by SSH and kernel buffers.
+- Layer 1 is the backdrop; other IDs are cc layer IDs plus one. Assets are
+  content-addressed. Removal, error or reset releases unreferenced assets;
+  reintroduction after eviction sends the asset again. Selection/reattachment,
+  a tab switch, a requested reset (`reset`) or recovery after unsupported
+  content starts from base zero. See the [protocol](../protocol/README.md).
+
+## Contribution inventory
+
+This is a fixture subset. Only picture and solid-color contributions to the
+root render target are supported, with rectangular clips, affine transforms
+(including composed scroll offsets) and per-layer opacity. Nested render
+surfaces, masks, unsupported paint/shaders, GPU-backed images, animated
+images and non-picture types other than solid color fail visibly, not via a
+readback. In particular, an OOPIF contributes a `kSurface` referencing Viz
+content, not paint in the parent; the child renderer's export is not a
+replacement for that contribution. Browser routing matches the primary
+frame's process **and** the embed token from its Aura window's LocalSurfaceId
+to the cc tree's parent-assigned surface. Neither a shared process nor an
+identical cc source frame number can route paint to another tab. Accelerated canvas/WebGL can contribute
+`kTexture` or texture-backed paint; `kVideo`, UI resources, scrollbars,
+mirrors and view transitions also need separate representations. No Viz
+aggregation, remote resource handles or OOPIF stitching is implemented.
+Changes solely inside such external resources have no supported paint update.
+
+## Stage manually (not part of connecting)
+
+Use the baseline's SSH account, library checks and runtime file list, replacing
+`headless_shell` with `gallium_server`. Stage that runtime directly under
+`~/gallium/` with the service stopped. Also copy `gallium_bridge.py` and
+`gallium.service` there. On the remote host (systemd user manager and
+`/usr/bin/python3` >= 3.8):
+
+```sh
+cd ~/gallium
+umask 077
+mkdir -p tmp cache profile ~/.config/systemd/user
+install -m 700 gallium_bridge.py gallium_bridge
+install -m 600 gallium.service ~/.config/systemd/user/gallium.service
+loginctl show-user "$(id -un)" -p Linger
+```
+
+Require `Linger=yes` or equivalent administrator-provided user-manager
+persistence for last-logout survival. On the baseline host only, if the
+verified existing sandbox helper is required, set it for this unit:
+
+```sh
+test "$(stat -c '%u:%a' /opt/google/chrome/chrome-sandbox)" = 0:4755 &&
+  mkdir -p ~/.config/systemd/user/gallium.service.d &&
+  printf '%s\n' '[Service]' 'Environment=CHROME_DEVEL_SANDBOX=/opt/google/chrome/chrome-sandbox' > ~/.config/systemd/user/gallium.service.d/sandbox.conf
+```
+
+Stop on sandbox or dependency errors. Do not disable the sandbox. Then:
+
+```sh
+systemctl --user daemon-reload
+systemd-analyze --user verify gallium.service
+systemctl --user start gallium.service
+stat -c '%u:%a %n' /run/user/$(id -u)/gallium{,/server.sock}
+```
+
+Start waits for the listening socket (`Type=notify`); expect your UID and
+modes 700/600. There is no socket activation, enable step or automatic restart.
+Use `journalctl --user -u gallium.service` for startup errors. Stop explicitly
+with `systemctl --user stop gallium.service`; systemd removes the runtime directory.
+
+## Bridge and checks
+
+`python3 gallium/server/bridge_test.py -v` uses temporary sockets and pipes only.
+For the picker, use individual argv entries, with the final remote command a
+literal string (do not expand `~` on the client). Example from the desktop:
+
+```sh
+ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -- firesquid@minibox-one '~/gallium/gallium_bridge' </dev/null
+echo "$?"
+```
+
+Expect 0 on clean EOF when running, **42 only for absent/refused endpoint**
+(show `systemctl --user start gallium.service` remotely), 1 on bridge error.
+SSH failure (255), shell/installation errors (typically 126/127), and protocol
+mismatch are not missing-service errors. Keep stderr separate from binary stdout.
+Do not override known-hosts files, keys or agent configuration.
+
+For the M1 gate, close the starting SSH session. Leave a bridge connected with
+stdin open and no bytes sent (e.g. the above command without `</dev/null`);
+use a separate picker to create/select a session and a fresh picker to list it.
+Verify a mismatched build is rejected. Stop the unit; the idle bridge should
+exit. Repeat the EOF command and picker connection; expect 42 and the start
+instruction respectively, with `systemctl --user is-active gallium.service`
+still reporting inactive.

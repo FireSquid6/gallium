@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Gallium M3 loading</title>
+<link rel="icon" href="data:,">
+<style>
+  @font-face { font-family: Signal; font-weight: 700; src: url(tinos-bold.ttf); }
+  body { margin: 0; background: #102238; color: white; overflow: hidden; }
+  img, header, main, section, aside, article { position: absolute; }
+  img { left: 80px; top: 60px; }
+  header { left: 208px; top: 60px; font: 700 64px/96px Signal; }
+  main { left: 80px; top: 204px; width: 640px; height: 272px; overflow: hidden; }
+  section { width: 440px; height: 200px; will-change: transform; }
+  #back { background: #16b6ac; transform: translateX(0); }
+  #front { background: #ffb435; transform: translate(280px, 96px); will-change: opacity; }
+  aside { left: 760px; top: 204px; width: 120px; height: 272px; overflow: hidden; }
+  #strip { height: 408px; will-change: transform; background: #16b6ac; }
+  #strip div { height: 136px; background: #ffb435; }
+  #strip div + div { background: white; }
+  .extra { left: 656px; will-change: transform; }
+  .extra + .extra { left: 784px; }
+  article { left: 80px; top: 204px; width: 800px; will-change: transform; }
+  article div { float: left; width: 20px; height: 11px; }
+</style>
+<body hidden>
+  <img src="signal.png" alt="Signal flag">
+  <header>Gallium M3</header>
+  <main><section id="back"></section><section id="front"></section></main>
+  <aside><div id="strip"><div></div><div></div></div></aside>
+  <script type="module">
+    const back = document.querySelector('#back');
+    const front = document.querySelector('#front');
+    const well = document.querySelector('aside');
+    const frame = () => new Promise(requestAnimationFrame);
+
+    async function decode(image) {
+      await image.decode();
+      if (image.naturalWidth !== 96 || image.naturalHeight !== 96)
+        throw new Error('Expected a 96x96 image');
+    }
+
+    async function addImage(count) {
+      if (document.querySelectorAll('.extra').length !== count)
+        throw new Error('Expected add, reuse, remove in order');
+      const image = new Image();
+      image.className = 'extra';
+      image.alt = 'Blue cross';
+      image.src = 'second.png';
+      await decode(image);
+      document.body.append(image);
+    }
+
+    async function burst() {
+      const grid = document.createElement('article');
+      // Leave room for Blink's per-cell save/translate/restore in 4096 ops.
+      const cells = Array.from({length: 40 * 24}, () =>
+        grid.appendChild(document.createElement('div')));
+      document.body.append(grid);
+      for (let tick = 0; tick < 240; ++tick) {
+        await frame();
+        cells.forEach((cell, index) => {
+          const color = ((index * 7919 + tick * 65537) & 0xffffff);
+          cell.style.backgroundColor = '#' + color.toString(16).padStart(6, '0');
+        });
+      }
+      await frame();
+      grid.remove();
+      back.style.backgroundColor = '#a482ff';
+    }
+
+    const steps = {
+      ready() {},
+      paint() { back.style.backgroundColor = '#f34d69'; },
+      transform() { back.style.transform = 'translateX(64px)'; },
+      clip() { document.querySelector('main').style.width = '560px'; },
+      opacity() { front.style.opacity = '0.5'; },
+      scroll() {
+        well.scrollTop = 136;
+        if (well.scrollTop !== 136) throw new Error('Scroll did not apply');
+      },
+      add() { return addImage(0); },
+      reuse() { return addImage(1); },
+      remove() {
+        const images = document.querySelectorAll('.extra');
+        if (images.length !== 2) throw new Error('Expected two images');
+        images.forEach(image => image.remove());
+      },
+      async animate() {
+        const animation = back.animate([
+          {transform: 'translateX(64px)'}, {transform: 'translateX(128px)'}
+        ], {duration: 1200, fill: 'forwards'});
+        await animation.finished;
+        back.style.transform = 'translateX(128px)';
+        animation.cancel();
+      },
+      burst,
+      unsupported() { back.style.backgroundImage = 'radial-gradient(red, blue)'; },
+      restore() { back.style.backgroundImage = 'none'; },
+    };
+
+    async function post(path) {
+      const response = await fetch(path, {method: 'POST', headers: {'X-Fixture': 'm3'}});
+      if (!response.ok) throw new Error(`Fixture HTTP ${response.status}`);
+      return response.json();
+    }
+
+    async function run() {
+      const [faces] = await Promise.all([
+        document.fonts.load('700 64px Signal'), decode(document.querySelector('img'))
+      ]);
+      if (faces.length !== 1) throw new Error('Missing Tinos');
+      document.body.hidden = false;
+      for (;;) {
+        const command = await post('/next');
+        if (!command) continue;
+        const {step, id} = command;
+        try {
+          await steps[step]();
+          await frame();
+          await frame();
+          document.title = 'Gallium M3 ' + step;
+        } catch (error) {
+          await post('/failed/' + id);
+          throw error;
+        }
+        await post('/ok/' + id);
+      }
+    }
+    run().catch(error => {
+      document.title = 'Gallium M3 failed';
+      console.error(error);
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,196 @@
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "gallium/client/browser.h"
+
+#include <algorithm>
+#include <set>
+#include <utility>
+
+#include "base/json/json_reader.h"
+#include "base/json/json_writer.h"
+#include "base/strings/string_util.h"
+#include "gallium/protocol/session.h"
+
+namespace gallium {
+namespace {
+
+constexpr size_t kTitleLimit = 4096;
+constexpr size_t kMaxTabs = 32;
+
+bool ValidText(const std::string* text, size_t limit) {
+  return text && text->size() <= limit && !text->contains('\0') &&
+         base::IsStringUTF8(*text);
+}
+
+std::optional<BrowserState> ParseState(const base::DictValue& root, int view) {
+  const auto* url = root.FindString("url");
+  const auto* title = root.FindString("title");
+  const auto* tabs = root.FindList("tabs");
+  auto back = root.FindBool("back");
+  auto forward = root.FindBool("forward");
+  auto loading = root.FindBool("loading");
+  auto control = root.FindBool("control");
+  int claim = root.FindInt("claim").value_or(-1);
+  if (!ValidText(url, kUrlLimit) || !ValidText(title, kTitleLimit) || !back ||
+      !forward || !loading || !control || claim < 0 ||
+      *control != (claim > 0) || !tabs || tabs->size() > kMaxTabs) {
+    return std::nullopt;
+  }
+  BrowserState state{view, *url, *title, *back, *forward, *loading, claim, {}};
+  if (!view && (!url->empty() || !title->empty() || *back || *forward ||
+                *loading || *control)) {
+    return std::nullopt;
+  }
+  std::set<int> ids;
+  for (const auto& value : *tabs) {
+    const auto* tab = value.GetIfDict();
+    int id = tab ? tab->FindInt("view").value_or(0) : 0;
+    if (id <= 0 || !ids.insert(id).second ||
+        !ValidText(tab->FindString("title"), kTitleLimit) ||
+        !tab->FindBool("claimed").has_value()) {
+      return std::nullopt;
+    }
+    state.tabs.push_back({id, *tab->FindString("title")});
+  }
+  if (view && !ids.contains(view)) {
+    return std::nullopt;
+  }
+  return state;
+}
+
+}  // namespace
+
+void ReconnectTimer::Schedule(base::OnceClosure retry) {
+  timer_.Start(FROM_HERE, delay_, std::move(retry));
+  delay_ = std::min(delay_ * 2, base::Seconds(30));
+}
+
+void ReconnectTimer::Reset() {
+  timer_.Stop();
+  delay_ = base::Seconds(1);
+}
+
+BrowserStream::BrowserStream() = default;
+BrowserStream::~BrowserStream() = default;
+
+Update BrowserStream::Apply(std::string_view json) {
+  constexpr auto invalid = base::unexpected(PageError::kInvalid);
+  if (json.size() > kMaxSnapshotBytes) {
+    return invalid;
+  }
+  auto root = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC, 8);
+  if (!root) {
+    return invalid;
+  }
+  const auto* kind = root->FindString("kind");
+  if (kind && *kind == "sessionDestroyed" && root->size() == 1) {
+    view_ = 0;
+    render_.reset();
+    return SessionDestroyed{};
+  }
+  int view = root->FindInt("view").value_or(-1);
+  if (view < 0 || (!view && (!kind || *kind != "state"))) {
+    return invalid;
+  }
+  if (!root->contains("kind")) {
+    if (view_ != view) {
+      return invalid;
+    }
+    root->Remove("view");
+    return render_->ApplyParsed(std::move(*root), json.size());
+  }
+  if (kind && *kind == "clipboard") {
+    const auto* text = root->FindString("text");
+    int intent = root->FindInt("intent").value_or(0);
+    if (intent <= 0 || !ValidText(text, kClipboardLimit)) {
+      return invalid;
+    }
+    return ClipboardText{view, intent, *text};
+  }
+  if (!kind || *kind != "state") {
+    return invalid;
+  }
+  auto state = ParseState(*root, view);
+  if (!state) {
+    return invalid;
+  }
+  if (view != view_) {
+    view_ = view;
+    render_ = view ? std::make_unique<RenderStream>() : nullptr;
+  }
+  return std::move(*state);
+}
+
+void BrowserStream::Reset(int view) {
+  if (view && view == view_) {
+    render_->Reset();
+  }
+}
+
+std::optional<std::string> EncodeCommand(const BrowserState& state,
+                                         std::string_view op,
+                                         base::DictValue fields) {
+  if (op == "selectTab" && fields.FindInt("target").value_or(0) <= 0) {
+    return std::nullopt;
+  }
+  const bool session_op =
+      op == "newTab" || op == "destroySession" || op == "selectTab";
+  const bool requires_claim = !session_op && op != "reset" && op != "takeover";
+  if (state.view < 0 || (!state.view && !session_op) ||
+      (requires_claim && state.claim <= 0) || fields.contains("claim")) {
+    return std::nullopt;
+  }
+  if ((op == "navigate" && !ValidText(fields.FindString("url"), kUrlLimit)) ||
+      (op == "paste" &&
+       !ValidText(fields.FindString("text"), kClipboardLimit))) {
+    return std::nullopt;
+  }
+  if (op == "resize") {
+    for (auto dimension : {"width", "height"}) {
+      int value = fields.FindInt(dimension).value_or(0);
+      if (value <= 0 || value > kMaxViewportDimension) {
+        return std::nullopt;
+      }
+    }
+  }
+  if (requires_claim) {
+    fields.Set("claim", state.claim);
+  }
+  fields.Set("op", op);
+  fields.Set("view", state.view);
+  auto json = base::WriteJson(fields);
+  if (!json || json->size() > kMaxCommandBytes) {
+    return std::nullopt;
+  }
+  return json;
+}
+
+gfx::Size FitPage(gfx::Size viewport, gfx::Size available) {
+  if (viewport.IsEmpty() || available.IsEmpty()) {
+    return {};
+  }
+  float scale =
+      std::min(static_cast<float>(available.width()) / viewport.width(),
+               static_cast<float>(available.height()) / viewport.height());
+  auto size = gfx::ScaleToRoundedSize(viewport, scale);
+  size.SetToMax(gfx::Size(1, 1));
+  return size;
+}
+
+std::optional<gfx::Point> ViewportPoint(gfx::Size viewport,
+                                        const gfx::Rect& image,
+                                        gfx::Point point,
+                                        bool captured) {
+  if (viewport.IsEmpty() || image.IsEmpty() ||
+      (!captured && !image.Contains(point))) {
+    return std::nullopt;
+  }
+  int x = std::clamp(point.x(), image.x(), image.right() - 1) - image.x();
+  int y = std::clamp(point.y(), image.y(), image.bottom() - 1) - image.y();
+  return gfx::Point(x * viewport.width() / image.width(),
+                    y * viewport.height() / image.height());
+}
+
+}  // namespace gallium

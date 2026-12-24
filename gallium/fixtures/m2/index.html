@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Gallium M2 loading</title>
+<link rel="icon" href="data:,">
+<style>
+  @font-face {
+    font-family: Signal;
+    font-weight: 700;
+    src: url(tinos-bold.ttf) format("truetype");
+  }
+  body { margin: 0; background: #102238; color: white; }
+  img, header, main, section { position: absolute; }
+  img { left: 80px; top: 60px; }
+  header { left: 208px; top: 60px; font: 700 64px/96px Signal; }
+  main { left: 80px; top: 204px; width: 800px; height: 272px; overflow: hidden; }
+  section { width: 520px; height: 200px; will-change: transform; }
+  #back { background: #16b6ac; transform: translate(0, 0); }
+  #front { background: #ffb435; transform: translate(360px, 96px); }
+</style>
+<body hidden>
+  <img src="signal.png" alt="Signal flag">
+  <header>Gallium M2</header>
+  <main><section id="back"></section><section id="front"></section></main>
+  <script>
+    async function reveal() {
+      const image = document.querySelector('img');
+      const [faces] = await Promise.all([
+        document.fonts.load('700 64px Signal'), image.decode()
+      ]);
+      if (faces.length !== 1 || image.naturalWidth !== 96 || image.naturalHeight !== 96)
+        throw new Error('Unexpected fixture assets');
+      document.body.hidden = false;
+      document.title = 'Gallium M2 ready';
+    }
+    reveal().catch(error => {
+      document.title = 'Gallium M2 failed';
+      console.error(error);
+    });
+  </script>
+</body>
+</html>

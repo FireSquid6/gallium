@@ -4,6 +4,7 @@
 
 #include "cc/trees/client_layer_tree_host_impl.h"
 
+#include <atomic>
 #include <tuple>
 #include <utility>
 
@@ -17,6 +18,7 @@
 #include "cc/layers/picture_layer_impl.h"
 #include "cc/metrics/frame_sequence_tracker.h"
 #include "cc/paint/paint_worklet_layer_painter.h"
+#include "cc/trees/layer_tree_export.h"
 #include "cc/trees/layer_tree_host_impl_delegate.h"
 #include "cc/trees/layer_tree_impl.h"
 #include "cc/trees/property_tree.h"
@@ -25,6 +27,19 @@
 #include "components/viz/client/client_resource_provider.h"
 
 namespace cc {
+
+namespace {
+std::atomic<LayerTreeExport> g_export{nullptr};
+}  // namespace
+
+void InstallLayerTreeExport(LayerTreeExport callback) {
+  CHECK(callback);
+  CHECK(!g_export.exchange(callback));
+}
+
+LayerTreeExport GetLayerTreeExport() {
+  return g_export.load();
+}
 
 namespace {
 
@@ -514,6 +529,10 @@ void ClientLayerTreeHostImpl::NotifyPendingTreeFullyPainted() {
   // ongoing dispatch.
   DCHECK(!paint_worklet_painter_ ||
          !paint_worklet_painter_->HasOngoingDispatch());
+
+  if (auto capture = GetLayerTreeExport()) {
+    capture(*sync_tree());
+  }
 
   // Start working on newly created tiles immediately if needed.
   // TODO(vmpstr): Investigate always having PrepareTiles issue

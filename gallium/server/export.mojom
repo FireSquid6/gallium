@@ -1,0 +1,12 @@
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+module gallium.mojom;
+
+import "mojo/public/mojom/base/unguessable_token.mojom";
+
+interface PageExport {
+  // Browser receipt frees the single encoder slot; never waits for a client.
+  Snapshot(mojo_base.mojom.UnguessableToken surface, int32 commit, string json) => ();
+};

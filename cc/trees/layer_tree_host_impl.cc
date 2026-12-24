@@ -99,6 +99,7 @@
 #include "cc/tiles/software_image_decode_cache.h"
 #include "cc/tiles/tiles_with_resource_iterator.h"
 #include "cc/trees/client_layer_tree_host_impl.h"
+#include "cc/trees/layer_tree_export.h"
 #include "cc/trees/compositor_commit_data.h"
 #include "cc/trees/damage_tracker.h"
 #include "cc/trees/debug_rect_history.h"
@@ -781,6 +782,11 @@ LayerTreeHostImpl::LayerTreeHostImpl(
           kHasInputResetDelay),
       contains_srgb_cache_(kContainsSrgbCacheSize),
       low_latency_decider_(settings_.trees_in_viz_in_viz_process) {
+  if (GetLayerTreeExport()) {
+    CHECK(task_runner_provider_->HasImplThread());
+    CHECK(!settings.is_layer_tree_for_ui && !settings.trees_in_viz_in_viz_process &&
+          !settings.TreesInVizInClientProcess());
+  }
   if (!settings_.trees_in_viz_in_viz_process) {
     image_animation_controller_ = std::make_unique<ImageAnimationController>(
         GetTaskRunner(), this, settings_.enable_image_animation_resync);
@@ -1034,6 +1040,9 @@ void LayerTreeHostImpl::AnimateInternal() {
 }
 
 bool LayerTreeHostImpl::PrepareTiles() {
+  if (GetLayerTreeExport()) {
+    return false;
+  }
   TRACE_EVENT("cc", __PRETTY_FUNCTION__);
   DCHECK(!settings_.trees_in_viz_in_viz_process);
 
@@ -1268,6 +1277,7 @@ bool LayerTreeHostImpl::HasDamage() const {
 
 DrawResult LayerTreeHostImpl::CalculateRenderPasses(FrameData* frame,
                                                     bool expects_to_draw) {
+  CHECK(!GetLayerTreeExport());
   DCHECK(frame->render_passes.empty());
   DCHECK(CanDraw());
   DCHECK(!expects_to_draw || settings_.trees_in_viz_in_viz_process);
@@ -1804,6 +1814,19 @@ DrawResult LayerTreeHostImpl::PrepareToDraw(FrameData* frame,
   bool ok = active_tree_->UpdateDrawProperties(
       /*update_tiles=*/true, /*update_image_animation_controller=*/true);
   DCHECK(ok) << "UpdateDrawProperties failed during draw";
+
+  if (auto capture = GetLayerTreeExport()) {
+    // Scroll and animation ticks can change draw properties without a commit.
+    if (!pending_tree_) {
+      capture(*active_tree_);
+    }
+    // Let the scheduler finish the BeginFrame normally, without building a
+    // render pass (including copy requests) or submitting a compositor frame.
+    active_tree_->property_trees()->effect_tree_mutable().ClearCopyRequests();
+    frame->has_no_damage = true;
+    LOG(INFO) << "gallium no-damage commit=" << active_tree_->source_frame_number();
+    return DrawResult::kSuccess;
+  }
 
   if (!settings_.trees_in_viz_in_viz_process) {
     // This will cause NotifyTileStateChanged() to be called for any tiles that
@@ -3184,6 +3207,7 @@ std::optional<SubmitInfo> LayerTreeHostImpl::DrawLayers(FrameData* frame) {
 
 viz::CompositorFrame LayerTreeHostImpl::GenerateCompositorFrame(
     FrameData* frame) {
+  CHECK(!GetLayerTreeExport());
   CHECK(frame);
   if (!settings_.trees_in_viz_in_viz_process) {
     memory_history_->SaveEntry(tile_manager_.memory_stats_from_last_assign());

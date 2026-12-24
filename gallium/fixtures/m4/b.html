@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>M4 B</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="page.css">
+<main>
+  <h1 style="background: #ffb435">Page B</h1>
+  <a href="c.html" target="_blank">Open C in new tab</a>
+  <button type="button">Clicks: 0</button>
+  <label>Text <input autocomplete="off" spellcheck="false"></label>
+  Result: <output>empty</output>
+</main>
+<footer>
+  Drag to copy:
+  <div>PAGE-482</div>
+  End of B
+</footer>
+<script>
+  if (performance.getEntriesByType('navigation')[0].type === 'reload') {
+    document.title = 'M4 B reloaded';
+    document.querySelector('h1').textContent = 'Page B reloaded';
+  }
+  const button = document.querySelector('button');
+  let clicks = 0;
+  button.onclick = () => button.textContent = `Clicks: ${++clicks}`;
+  const input = document.querySelector('input');
+  input.oninput = () => {
+    document.querySelector('output').textContent = input.value.toUpperCase() || 'empty';
+  };
+</script>
+</html>

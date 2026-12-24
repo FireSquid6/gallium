@@ -1,0 +1,51 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//mojo/public/tools/bindings/mojom.gni")
+
+assert(is_linux)
+
+mojom("page_export") {
+  sources = [ "export.mojom" ]
+  public_deps = [ "//mojo/public/mojom/base" ]
+}
+
+executable("gallium_server") {
+  public = []
+  sources = [
+    "export.cc",
+    "export.h",
+    "input.cc",
+    "input.h",
+    "server_main.cc",
+    "tabs.cc",
+    "tabs.h",
+  ]
+  configs += [ "//headless:headless_defines_config" ]
+  deps = [
+    ":page_export",
+    "//base",
+    "//cc",
+    "//cc/paint",
+    "//components/input",
+    "//content/public/browser",
+    "//content/public/renderer",
+    "//content/public/app",
+    "//content/public/common",
+    "//crypto",
+    "//gallium/protocol",
+    "//headless:headless_browser",
+    "//headless:headless_renderer",
+    "//headless:headless_shell_lib",
+    "//mojo/public/cpp/bindings",
+    "//net",
+    "//skia",
+    "//skia:skia_core_public_headers",
+    "//third_party/blink/public/common",
+    "//ui/aura",
+    "//ui/base/clipboard",
+    "//ui/events:dom_keycode_converter",
+    "//url",
+  ]
+}

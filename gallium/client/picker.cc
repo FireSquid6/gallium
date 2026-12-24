@@ -1,0 +1,994 @@
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "gallium/client/picker.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <deque>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "base/functional/bind.h"
+#include "base/memory/raw_ptr.h"
+#include "base/memory/ref_counted_delete_on_sequence.h"
+#include "base/memory/weak_ptr.h"
+#include "base/notreached.h"
+#include "base/strings/utf_string_conversions.h"
+#include "base/task/single_thread_task_runner.h"
+#include "base/task/thread_pool.h"
+#include "gallium/client/browser.h"
+#include "gallium/client/input.h"
+#include "gallium/client/snapshot.h"
+#include "gallium/client/ssh_stream.h"
+#include "gallium/protocol/session.h"
+#include "ui/base/accelerators/accelerator.h"
+#include "ui/base/clipboard/clipboard.h"
+#include "ui/base/clipboard/scoped_clipboard_writer.h"
+#include "ui/base/metadata/metadata_header_macros.h"
+#include "ui/base/metadata/metadata_impl_macros.h"
+#include "ui/base/models/image_model.h"
+#include "ui/base/models/simple_combobox_model.h"
+#include "ui/color/color_id.h"
+#include "ui/events/keycodes/keyboard_codes.h"
+#include "ui/gfx/image/image_skia.h"
+#include "ui/views/accessibility/view_accessibility.h"
+#include "ui/views/background.h"
+#include "ui/views/controls/button/md_text_button.h"
+#include "ui/views/controls/combobox/combobox.h"
+#include "ui/views/controls/image_view.h"
+#include "ui/views/controls/label.h"
+#include "ui/views/controls/tabbed_pane/tabbed_pane.h"
+#include "ui/views/controls/tabbed_pane/tabbed_pane_listener.h"
+#include "ui/views/controls/textfield/textfield.h"
+#include "ui/views/controls/textfield/textfield_controller.h"
+#include "ui/views/layout/box_layout.h"
+#include "ui/views/view.h"
+#include "ui/views/widget/widget.h"
+#include "ui/views/widget/widget_delegate.h"
+
+namespace gallium {
+namespace {
+
+enum class Action { kConnect, kRefresh, kCreate, kSelect };
+
+struct Reply {
+  std::u16string message;
+  bool connected = true;
+  std::optional<SessionNames> names = std::nullopt;
+  std::u16string created = {};
+  std::string reconnect_id = {};
+  bool retry = false;
+};
+
+class Connection : public base::RefCountedDeleteOnSequence<Connection> {
+ public:
+  explicit Connection(scoped_refptr<base::SequencedTaskRunner> reader);
+  Reply Run(Action action, std::string value);
+  Reply Resume(std::string destination, std::string id);
+  Update NextPage();
+  SessionStatus Send(std::string json) { return client_.SendCommand(json); }
+  void ResetView(int view) { reset_ = view; }
+  void Shutdown() { stream_.Shutdown(); }
+
+ private:
+  friend class base::RefCountedDeleteOnSequence<Connection>;
+  friend class base::DeleteHelper<Connection>;
+  ~Connection();
+  Reply Connect(std::string_view destination);
+  Reply Error(SessionStatus status);
+
+  std::atomic<int> reset_ = 0;
+  BrowserStream browser_;
+  SshStream stream_;
+  SessionClient client_{stream_, SessionBuildId()};
+};
+
+Connection::Connection(scoped_refptr<base::SequencedTaskRunner> reader)
+    : RefCountedDeleteOnSequence(std::move(reader)) {}
+Connection::~Connection() = default;
+
+Reply Connection::Connect(std::string_view destination) {
+  auto error = stream_.Start(destination);
+  if (!error.empty()) {
+    return {std::u16string(error), false};
+  }
+  auto status = client_.Handshake();
+  return status == SessionStatus::kOk ? Reply{} : Error(status);
+}
+
+Reply Connection::Resume(std::string destination, std::string id) {
+  auto reply = Connect(destination);
+  if (!reply.connected) {
+    return reply;
+  }
+  auto status = client_.Resume(id);
+  if (status == SessionStatus::kNotFound) {
+    return {u"Session gone, server restarted or reconnect ID expired.", false};
+  }
+  if (status != SessionStatus::kOk) {
+    return Error(status);
+  }
+  return {.message = u"Waiting for session…",
+          .reconnect_id = client_.reconnect_id()};
+}
+
+Reply Connection::Run(Action action, std::string value) {
+  SessionStatus status = SessionStatus::kOk;
+  switch (action) {
+    case Action::kConnect: {
+      auto reply = Connect(value);
+      if (!reply.connected) {
+        return reply;
+      }
+      break;
+    }
+    case Action::kRefresh:
+      break;
+    case Action::kCreate:
+      status = client_.Create(value);
+      break;
+    case Action::kSelect:
+      status = client_.Select(value);
+      if (status == SessionStatus::kOk) {
+        return {.message = u"Selected: " + base::UTF8ToUTF16(value),
+                .reconnect_id = client_.reconnect_id()};
+      }
+      break;
+  }
+  if (status != SessionStatus::kOk) {
+    return Error(status);
+  }
+  auto names = client_.List();
+  if (!names.has_value()) {
+    return Error(names.error());
+  }
+  Reply reply{names->empty() ? u"Connected. Create your first session."
+                             : u"Connected. Choose a session."};
+  reply.names = std::move(*names);
+  if (action == Action::kCreate) {
+    reply.created = base::UTF8ToUTF16(value);
+    reply.message = u"Created: " + reply.created;
+  }
+  return reply;
+}
+
+Update Connection::NextPage() {
+  if (!stream_.WaitForSnapshot()) {
+    return base::unexpected(PageError::kOffline);
+  }
+  auto json = client_.ReadSnapshot();
+  if (!json.has_value()) {
+    return base::unexpected(json.error() == SessionStatus::kDisconnected
+                                ? PageError::kOffline
+                                : PageError::kInvalid);
+  }
+  browser_.Reset(reset_.exchange(0));
+  return browser_.Apply(*json);
+}
+
+Reply Connection::Error(SessionStatus status) {
+  switch (status) {
+    case SessionStatus::kDisconnected: {
+      const auto failure = stream_.Disconnected();
+      return {.message = std::u16string(failure.message),
+              .connected = false,
+              .retry = failure.retry};
+    }
+    case SessionStatus::kIncompatible:
+      return {
+          u"Incompatible Gallium builds. Install matching client and server "
+          u"versions.",
+          false};
+    case SessionStatus::kProtocolError:
+      return {u"Invalid response from the Gallium bridge.", false};
+    case SessionStatus::kInvalidName:
+      return {u"Use 1–128 UTF-8 bytes without controls or surrounding spaces."};
+    case SessionStatus::kAlreadyExists:
+      return {u"A session with that name already exists."};
+    case SessionStatus::kFull:
+      return {u"The server has reached its session limit."};
+    case SessionStatus::kNotFound:
+      return {u"Session no longer available. Refresh the list."};
+    case SessionStatus::kOk:
+      NOTREACHED();
+  }
+}
+
+class PageView final : public views::ImageView {
+  METADATA_HEADER(PageView, views::ImageView)
+
+ public:
+  using Send = base::RepeatingCallback<void(std::string_view, base::DictValue)>;
+  explicit PageView(Send send);
+  ~PageView() override;
+
+  gfx::Size GetMinimumSize() const override { return {}; }
+
+  void OnBoundsChanged(const gfx::Rect& previous) override {
+    UpdateScale();
+    ImageView::OnBoundsChanged(previous);
+    ResizeIfNeeded();
+  }
+
+  void SetControl(int view) {
+    CancelClipboard();
+    held_keys_.clear();
+    dragging_ = false;
+    controlled_ = view;
+    requested_ = {};
+    ResizeIfNeeded();
+  }
+
+  void ShowPage(const Page& page) {
+    viewport_ = gfx::Size(page.bitmap.width(), page.bitmap.height());
+    UpdateScale();
+    pending_commit_ = page.commit;
+    SetImage(ui::ImageModel::FromImageSkia(
+        gfx::ImageSkia::CreateFrom1xBitmap(page.bitmap)));
+  }
+
+  void ClearPage() {
+    viewport_ = {};
+    dragging_ = false;
+    CancelClipboard();
+    pending_commit_.reset();
+    SetImage(ui::ImageModel());
+  }
+
+  void OnPaint(gfx::Canvas* canvas) override {
+    ImageView::OnPaint(canvas);
+    if (pending_commit_) {
+      fprintf(stderr, "gallium present commit=%d\n", *pending_commit_);
+      pending_commit_.reset();
+    }
+  }
+
+  void ClipboardReply(const ClipboardText& reply) {
+    if (reply.view != controlled_ || reply.intent != copy_intent_ ||
+        !CanUseClipboard()) {
+      return;
+    }
+    CancelClipboard();
+    ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);
+    writer.WriteText(base::UTF8ToUTF16(reply.text));
+  }
+
+ private:
+  void UpdateScale() {
+    auto size = FitPage(viewport_, GetContentsBounds().size());
+    if (size != GetImageBounds().size()) {
+      SetImageSize(size);
+    }
+  }
+
+  void ResizeIfNeeded() {
+    auto size = GetContentsBounds().size();
+    if (!controlled_ || size.IsEmpty()) {
+      return;
+    }
+    size.SetToMin(gfx::Size(kMaxViewportDimension, kMaxViewportDimension));
+    if (requested_ != size) {
+      requested_ = size;
+      send_.Run("resize", base::DictValue()
+                              .Set("width", size.width())
+                              .Set("height", size.height()));
+    }
+  }
+
+  bool Mouse(const ui::MouseEvent& event, bool captured) {
+    auto point =
+        ViewportPoint(viewport_, GetImageBounds(), event.location(), captured);
+    if (!point || !controlled_ ||
+        (event.flags() &
+         (ui::EF_BACK_MOUSE_BUTTON | ui::EF_FORWARD_MOUSE_BUTTON))) {
+      return false;
+    }
+    send_.Run("mouse", MouseFields(event, *point));
+    return true;
+  }
+
+  bool OnMousePressed(const ui::MouseEvent& event) override {
+    if (!Mouse(event, false)) {
+      return false;
+    }
+    RequestFocus();
+    dragging_ = true;
+    return true;
+  }
+  void OnMouseMoved(const ui::MouseEvent& event) override {
+    Mouse(event, false);
+  }
+  bool OnMouseDragged(const ui::MouseEvent& event) override {
+    return dragging_ && Mouse(event, true);
+  }
+  void OnMouseReleased(const ui::MouseEvent& event) override {
+    if (dragging_) {
+      Mouse(event, true);
+      dragging_ = false;
+    }
+  }
+  void OnMouseCaptureLost() override { dragging_ = false; }
+  bool OnMouseWheel(const ui::MouseWheelEvent& event) override {
+    auto point =
+        ViewportPoint(viewport_, GetImageBounds(), event.location(), false);
+    if (!point || !controlled_) {
+      return false;
+    }
+    send_.Run("wheel", WheelFields(event, *point));
+    return true;
+  }
+
+  bool CanUseClipboard() const {
+    return controlled_ && !viewport_.IsEmpty() && HasFocus() &&
+           GetWidget()->IsActive();
+  }
+  void CancelClipboard() {
+    copy_intent_ = 0;
+    weak_.InvalidateWeakPtrs();
+  }
+  void OnBlur() override {
+    CancelClipboard();
+    ImageView::OnBlur();
+  }
+  void Paste(std::u16string text) {
+    if (CanUseClipboard() && !text.empty() && text.size() <= kClipboardLimit) {
+      send_.Run("paste",
+                base::DictValue().Set("text", base::UTF16ToUTF8(text)));
+    }
+  }
+  bool SkipDefaultKeyEventProcessing(const ui::KeyEvent& event) override {
+    return event.key_code() == ui::VKEY_TAB && !event.IsControlDown();
+  }
+  bool OnKeyPressed(const ui::KeyEvent& event) override { return Key(event); }
+  bool OnKeyReleased(const ui::KeyEvent& event) override { return Key(event); }
+  bool Key(const ui::KeyEvent& event) {
+    if (!controlled_ || viewport_.IsEmpty() || !HasFocus()) {
+      return false;
+    }
+    if (event.type() == ui::EventType::kKeyReleased) {
+      if (held_keys_.erase(event.code())) {
+        send_.Run("key", KeyFields(event));
+      }
+      return true;
+    }
+    if (event.is_repeat() && !held_keys_.contains(event.code())) {
+      return true;
+    }
+    auto code = event.key_code();
+    if (!event.IsControlDown() || event.IsAltDown() || event.IsShiftDown() ||
+        (code != ui::VKEY_C && code != ui::VKEY_X && code != ui::VKEY_V)) {
+      held_keys_.insert(event.code());
+      send_.Run("key", KeyFields(event));
+      return true;
+    }
+    if (!CanUseClipboard()) {
+      return true;
+    }
+    CancelClipboard();
+    if (code == ui::VKEY_V) {
+      ui::Clipboard::GetForCurrentThread()->ReadText(
+          ui::ClipboardBuffer::kCopyPaste, std::nullopt,
+          base::BindOnce(&PageView::Paste, weak_.GetWeakPtr()));
+    } else if (next_intent_ < std::numeric_limits<int>::max()) {
+      copy_intent_ = ++next_intent_;
+      send_.Run(code == ui::VKEY_C ? "copy" : "cut",
+                base::DictValue().Set("intent", copy_intent_));
+    }
+    return true;
+  }
+
+  Send send_;
+  int controlled_ = 0;
+  int next_intent_ = 0;
+  int copy_intent_ = 0;
+  gfx::Size viewport_;
+  gfx::Size requested_;
+  std::set<ui::DomCode> held_keys_;
+  bool dragging_ = false;
+  std::optional<int> pending_commit_;
+  base::WeakPtrFactory<PageView> weak_{this};
+};
+
+PageView::PageView(Send send) : send_(std::move(send)) {
+  SetFocusBehavior(FocusBehavior::ALWAYS);
+  GetViewAccessibility().SetName(u"Remote page");
+  SetImageSize({});
+}
+PageView::~PageView() = default;
+
+BEGIN_METADATA(PageView)
+END_METADATA
+
+class Picker final : public views::View,
+                     public views::TabbedPaneListener,
+                     public views::TextfieldController {
+  METADATA_HEADER(Picker, views::View)
+
+ public:
+  explicit Picker(views::WidgetDelegate& window);
+  ~Picker() override;
+
+  // The current page bitmap must not become the window's minimum size.
+  gfx::Size GetMinimumSize() const override { return {}; }
+
+ private:
+  void Run(Action action);
+  void Finish(Reply reply);
+  void OpenPage(const std::u16string& selected);
+  void BuildWorkView();
+  void ConfirmDestroy(bool show);
+  void ReturnToPicker(std::u16string_view message);
+  void Retry();
+  void Resume();
+  void Resumed(Reply reply);
+  void ClearWork();
+  bool AcceleratorPressed(const ui::Accelerator& accelerator) override;
+  void ReadPage();
+  void Present(Update update);
+  void ShowState(BrowserState state);
+  void Send(std::string_view op, base::DictValue fields = {});
+  void WriteNext();
+  void Sent(SessionStatus status);
+  void Navigate(std::string_view op);
+  bool HandleKeyEvent(views::Textfield* sender,
+                      const ui::KeyEvent& event) override;
+  void TabSelectedAt(int index) override;
+  void Close(std::u16string_view message);
+
+  BrowserState state_;
+  raw_ptr<views::View> work_ = nullptr;
+  raw_ptr<views::View> toolbar_ = nullptr;
+  raw_ptr<views::View> confirmation_ = nullptr;
+  raw_ptr<views::MdTextButton> new_tab_ = nullptr;
+  raw_ptr<views::MdTextButton> close_tab_ = nullptr;
+  raw_ptr<views::MdTextButton> takeover_ = nullptr;
+  raw_ptr<views::MdTextButton> destroy_ = nullptr;
+  raw_ptr<views::TabbedPaneTabStrip> tabs_ = nullptr;
+  raw_ptr<views::MdTextButton> back_ = nullptr;
+  raw_ptr<views::MdTextButton> forward_ = nullptr;
+  raw_ptr<views::MdTextButton> reload_ = nullptr;
+  raw_ptr<views::Textfield> address_ = nullptr;
+  raw_ptr<PageView> page_ = nullptr;
+  std::u16string render_status_;
+  std::u16string selected_;
+  std::string reconnect_id_;
+  ReconnectTimer retry_;
+  raw_ptr<views::MdTextButton> return_ = nullptr;
+
+  raw_ptr<views::Textfield> destination_;
+  raw_ptr<views::MdTextButton> connect_;
+  raw_ptr<views::Combobox> sessions_;
+  raw_ptr<views::MdTextButton> select_;
+  raw_ptr<views::MdTextButton> refresh_;
+  raw_ptr<views::Textfield> name_;
+  raw_ptr<views::MdTextButton> create_;
+  raw_ptr<views::Label> status_;
+  scoped_refptr<base::SingleThreadTaskRunner> reader_;
+  scoped_refptr<base::SequencedTaskRunner> writer_;
+  scoped_refptr<Connection> connection_;
+  std::deque<std::string> pending_;
+  bool writing_ = false;
+  bool last_move_ = false;
+  base::WeakPtrFactory<Picker> weak_{this};
+};
+
+Picker::Picker(views::WidgetDelegate& window) {
+  SetBackground(views::CreateSolidBackground(ui::kColorWindowBackground));
+  SetLayoutManager(std::make_unique<views::BoxLayout>(
+      views::BoxLayout::Orientation::kVertical, gfx::Insets(24), 10));
+  auto add_button = [this](Action action, std::u16string_view title) {
+    return AddChildView(std::make_unique<views::MdTextButton>(
+        base::BindRepeating(&Picker::Run, base::Unretained(this), action),
+        title));
+  };
+  auto add_label = [this](std::u16string_view title) {
+    auto* label = AddChildView(std::make_unique<views::Label>(title));
+    label->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+    return label;
+  };
+
+  auto* destination_label = add_label(u"SSH destination");
+  destination_ = AddChildView(std::make_unique<views::Textfield>());
+  destination_->GetViewAccessibility().SetName(*destination_label);
+  destination_->SetPlaceholderText(u"SSH alias or user@host");
+  window.SetInitiallyFocusedView(destination_);
+  connect_ = add_button(Action::kConnect, u"Connect");
+
+  auto* sessions_label = add_label(u"Remote sessions");
+  sessions_ = AddChildView(std::make_unique<views::Combobox>());
+  sessions_->GetViewAccessibility().SetName(*sessions_label);
+  select_ = add_button(Action::kSelect, u"Select session");
+  refresh_ = add_button(Action::kRefresh, u"Refresh list");
+
+  auto* name_label = add_label(u"New session name");
+  name_ = AddChildView(std::make_unique<views::Textfield>());
+  name_->GetViewAccessibility().SetName(*name_label);
+  create_ = add_button(Action::kCreate, u"Create session");
+  status_ = add_label(u"");
+  status_->SetMultiLine(true);
+  status_->SetAllowCharacterBreak(true);
+  Finish({u"Enter a destination to connect.", false});
+}
+
+Picker::~Picker() {
+  if (connection_) {
+    connection_->Shutdown();
+  }
+  if (tabs_) {
+    tabs_->set_listener(nullptr);
+    address_->SetController(nullptr);
+  }
+}
+
+void Picker::Run(Action action) {
+  std::string value;
+  if (action == Action::kConnect) {
+    if (connection_) {
+      Finish({u"Disconnected.", false});
+      return;
+    }
+    value = base::UTF16ToUTF8(destination_->GetText());
+    // Linux ties the SSH parent-death signal to its launching thread.
+    reader_ = base::ThreadPool::CreateSingleThreadTaskRunner(
+        {base::MayBlock(), base::WithBaseSyncPrimitives(),
+         base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
+        base::SingleThreadTaskRunnerThreadMode::DEDICATED);
+    connection_ = base::MakeRefCounted<Connection>(reader_);
+  } else if (action == Action::kCreate) {
+    value = base::UTF16ToUTF8(name_->GetText());
+  } else if (action == Action::kSelect) {
+    value = base::UTF16ToUTF8(
+        sessions_->GetModel()->GetItemAt(*sessions_->GetSelectedIndex()));
+  }
+  SetEnabled(false);
+  status_->SetText(action == Action::kConnect ? u"Connecting over SSH…"
+                                              : u"Waiting for server…");
+  reader_->PostTaskAndReplyWithResult(
+      FROM_HERE,
+      base::BindOnce(&Connection::Run, connection_, action, std::move(value)),
+      base::BindOnce(&Picker::Finish, weak_.GetWeakPtr()));
+}
+
+void Picker::Finish(Reply reply) {
+  if (!reply.reconnect_id.empty()) {
+    reconnect_id_ = std::move(reply.reconnect_id);
+    OpenPage(reply.message);
+    return;
+  }
+  if (!reply.connected) {
+    connection_.reset();
+    reply.names.emplace();
+    name_->SetText(u"");
+  }
+  if (reply.names) {
+    std::vector<ui::SimpleComboboxModel::Item> items;
+    for (const auto& name : *reply.names) {
+      items.emplace_back(base::UTF8ToUTF16(name));
+    }
+    sessions_->SetOwnedModel(
+        std::make_unique<ui::SimpleComboboxModel>(std::move(items)));
+  }
+  if (!reply.created.empty()) {
+    sessions_->SelectValue(reply.created);
+    name_->SetText(u"");
+  }
+  destination_->SetReadOnly(reply.connected);
+  connect_->SetText(reply.connected ? u"Disconnect" : u"Connect");
+  refresh_->SetEnabled(reply.connected);
+  sessions_->SetEnabled(sessions_->GetSelectedIndex().has_value());
+  select_->SetEnabled(sessions_->GetSelectedIndex().has_value());
+  name_->SetEnabled(reply.connected);
+  create_->SetEnabled(reply.connected);
+  status_->SetText(reply.message);
+  SetEnabled(true);
+}
+
+void Picker::OpenPage(const std::u16string& selected) {
+  for (views::View* child : children()) {
+    child->SetVisible(child == status_ || child == work_);
+  }
+  SetEnabled(true);
+  auto* layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
+      views::BoxLayout::Orientation::kVertical, gfx::Insets(8), 4));
+  if (!work_) {
+    BuildWorkView();
+  }
+  layout->SetFlexForView(work_, 1);
+  writer_ = base::ThreadPool::CreateSequencedTaskRunner({base::MayBlock()});
+  selected_ = selected;
+  status_->SetMultiLine(false);
+  status_->SetText(selected + u" — Waiting for page…");
+  GetWidget()->widget_delegate()->SetTitle(u"Gallium — " + selected);
+  GetWidget()->CenterWindow(gfx::Size(1000, 706));
+  ReadPage();
+}
+
+void Picker::BuildWorkView() {
+  work_ = AddChildView(std::make_unique<views::View>());
+  return_ = work_->AddChildView(std::make_unique<views::MdTextButton>(
+      base::BindRepeating(&Picker::ReturnToPicker, base::Unretained(this),
+                          u"Disconnected. Connect to choose a session."),
+      u"Return to sessions"));
+  return_->SetVisible(false);
+  auto* layout = work_->SetLayoutManager(std::make_unique<views::BoxLayout>(
+      views::BoxLayout::Orientation::kVertical, gfx::Insets(), 4));
+  tabs_ = work_->AddChildView(std::make_unique<views::TabbedPaneTabStrip>(
+      views::TabbedPane::Orientation::kHorizontal,
+      views::TabbedPane::TabStripStyle::kBorder, nullptr));
+  // The strip's border painter requires at least one tab.
+  tabs_->SetVisible(false);
+  toolbar_ = work_->AddChildView(std::make_unique<views::View>());
+  auto* row = toolbar_->SetLayoutManager(std::make_unique<views::BoxLayout>(
+      views::BoxLayout::Orientation::kHorizontal, gfx::Insets(), 5));
+  auto button = [this](const char* op, std::u16string_view title) {
+    auto* view = toolbar_->AddChildView(std::make_unique<views::MdTextButton>(
+        base::BindRepeating(&Picker::Navigate, base::Unretained(this), op),
+        title));
+    view->SetEnabled(false);
+    return view;
+  };
+  back_ = button("back", u"Back");
+  forward_ = button("forward", u"Forward");
+  reload_ = button("reload", u"Reload");
+  address_ = toolbar_->AddChildView(std::make_unique<views::Textfield>());
+  address_->GetViewAccessibility().SetName(u"Address");
+  address_->SetController(this);
+  address_->SetReadOnly(true);
+  row->SetFlexForView(address_, 1);
+  new_tab_ = button("newTab", u"New tab");
+  close_tab_ = button("closeTab", u"Close tab");
+  takeover_ = button("takeover", u"Take control");
+  takeover_->SetVisible(false);
+  destroy_ = toolbar_->AddChildView(std::make_unique<views::MdTextButton>(
+      base::BindRepeating(&Picker::ConfirmDestroy, base::Unretained(this),
+                          true),
+      u"Destroy session…"));
+  destroy_->SetEnabled(false);
+
+  confirmation_ = work_->AddChildView(std::make_unique<views::View>());
+  confirmation_->SetLayoutManager(std::make_unique<views::BoxLayout>(
+      views::BoxLayout::Orientation::kHorizontal, gfx::Insets(), 8));
+  confirmation_->AddChildView(std::make_unique<views::MdTextButton>(
+      base::BindRepeating(&Picker::ConfirmDestroy, base::Unretained(this),
+                          false),
+      u"Cancel"));
+  confirmation_->AddChildView(std::make_unique<views::MdTextButton>(
+      base::BindRepeating(&Picker::Navigate, base::Unretained(this),
+                          "destroySession"),
+      u"Destroy for everyone"));
+  confirmation_->AddChildView(std::make_unique<views::Label>(
+      u"Destroy this session and close all its tabs? This cannot be undone."));
+  confirmation_->SetVisible(false);
+  page_ = work_->AddChildView(std::make_unique<PageView>(
+      base::BindRepeating(&Picker::Send, base::Unretained(this))));
+  layout->SetFlexForView(page_, 1);
+  AddAccelerator(ui::Accelerator(ui::VKEY_L, ui::EF_CONTROL_DOWN));
+  AddAccelerator(ui::Accelerator(ui::VKEY_R, ui::EF_CONTROL_DOWN));
+  AddAccelerator(
+      ui::Accelerator(ui::VKEY_R, ui::EF_CONTROL_DOWN | ui::EF_SHIFT_DOWN));
+}
+
+void Picker::ConfirmDestroy(bool show) {
+  toolbar_->SetVisible(!show);
+  confirmation_->SetVisible(show);
+}
+
+void Picker::ReturnToPicker(std::u16string_view message) {
+  Close(message);
+  retry_.Reset();
+  reconnect_id_.clear();
+  return_->SetVisible(false);
+  for (views::View* child : children()) {
+    child->SetVisible(child != work_);
+  }
+  SetLayoutManager(std::make_unique<views::BoxLayout>(
+      views::BoxLayout::Orientation::kVertical, gfx::Insets(24), 10));
+  status_->SetMultiLine(true);
+  Finish({std::u16string(message), false});
+  GetWidget()->widget_delegate()->SetTitle(u"Gallium — Sessions");
+  GetWidget()->CenterWindow(gfx::Size(520, 560));
+  destination_->RequestFocus();
+}
+
+bool Picker::AcceleratorPressed(const ui::Accelerator& accelerator) {
+  if (!connection_ || !state_.view) {
+    return true;
+  }
+  if (accelerator.key_code() == ui::VKEY_L) {
+    address_->RequestFocus();
+    address_->SelectAll(false);
+  } else if (accelerator.IsShiftDown()) {
+    connection_->ResetView(state_.view);
+    page_->ClearPage();
+    status_->SetText(u"Waiting for fresh page…");
+    Send("reset");
+  } else {
+    Navigate("reload");
+  }
+  return true;
+}
+
+void Picker::Navigate(std::string_view op) {
+  if (op == "destroySession") {
+    ConfirmDestroy(false);
+  }
+  page_->RequestFocus();
+  Send(op);
+}
+
+bool Picker::HandleKeyEvent(views::Textfield* sender,
+                            const ui::KeyEvent& event) {
+  if (event.type() != ui::EventType::kKeyPressed ||
+      event.key_code() != ui::VKEY_RETURN) {
+    return false;
+  }
+  auto url = base::UTF16ToUTF8(sender->GetText());
+  if (!url.empty() && state_.claim) {
+    page_->RequestFocus();
+    Send("navigate", base::DictValue().Set("url", std::move(url)));
+  }
+  return true;
+}
+
+void Picker::TabSelectedAt(int index) {
+  int target = state_.tabs.at(index).view;
+  if (target != state_.view) {
+    Send("selectTab", base::DictValue().Set("target", target));
+  }
+}
+
+void Picker::Send(std::string_view op, base::DictValue fields) {
+  if (!connection_ || !writer_) {
+    return;
+  }
+  bool move = op == "mouse" && *fields.FindString("type") == "move";
+  auto json = EncodeCommand(state_, op, std::move(fields));
+  if (!json) {
+    status_->SetText(u"Command unavailable or text too large.");
+    return;
+  }
+  if (op == "reset") {
+    fprintf(stderr, "gallium request snapshot\n");
+  }
+  // Collapse only adjacent moves. Never drop a release or replay queued input.
+  if (move && last_move_ && !pending_.empty()) {
+    pending_.back() = std::move(*json);
+    return;
+  }
+  if (pending_.size() >= 128) {
+    Retry();
+    return;
+  }
+  pending_.push_back(std::move(*json));
+  last_move_ = move;
+  WriteNext();
+}
+
+void Picker::WriteNext() {
+  if (writing_ || pending_.empty()) {
+    return;
+  }
+  writing_ = true;
+  writer_->PostTaskAndReplyWithResult(
+      FROM_HERE,
+      base::BindOnce(&Connection::Send, connection_,
+                     std::move(pending_.front())),
+      base::BindOnce(&Picker::Sent, weak_.GetWeakPtr()));
+  pending_.pop_front();
+}
+
+void Picker::Sent(SessionStatus status) {
+  writing_ = false;
+  if (status != SessionStatus::kOk) {
+    // Let the reader distinguish sessionDestroyed from an unexpected EOF.
+    ClearWork();
+    status_->SetText(u"Offline — connection to the server lost.");
+    return;
+  }
+  WriteNext();
+}
+
+void Picker::Retry() {
+  Close(u"Offline — reconnecting…");
+  retry_.Schedule(base::BindOnce(&Picker::Resume, weak_.GetWeakPtr()));
+}
+
+void Picker::Resume() {
+  connection_ = base::MakeRefCounted<Connection>(reader_);
+  reader_->PostTaskAndReplyWithResult(
+      FROM_HERE,
+      base::BindOnce(&Connection::Resume, connection_,
+                     base::UTF16ToUTF8(destination_->GetText()), reconnect_id_),
+      base::BindOnce(&Picker::Resumed, weak_.GetWeakPtr()));
+}
+
+void Picker::Resumed(Reply reply) {
+  if (reply.retry) {
+    Retry();
+  } else if (reply.reconnect_id.empty()) {
+    Close(reply.message);
+  } else {
+    reconnect_id_ = std::move(reply.reconnect_id);
+    writer_ = base::ThreadPool::CreateSequencedTaskRunner({base::MayBlock()});
+    ReadPage();
+  }
+}
+
+void Picker::Close(std::u16string_view message) {
+  weak_.InvalidateWeakPtrs();
+  if (connection_) {
+    connection_->Shutdown();
+    connection_.reset();
+  }
+  ClearWork();
+  status_->SetText(message);
+}
+
+void Picker::ClearWork() {
+  pending_.clear();
+  writing_ = last_move_ = false;
+  writer_.reset();
+  state_ = {};
+  tabs_->set_listener(nullptr);
+  tabs_->SetVisible(false);
+  tabs_->RemoveAllChildViews();
+  address_->SetText(u"");
+  render_status_.clear();
+  return_->SetVisible(true);
+  status_->SetMultiLine(true);
+  page_->SetControl(0);
+  page_->ClearPage();
+  ConfirmDestroy(false);
+  new_tab_->SetEnabled(false);
+  close_tab_->SetEnabled(false);
+  takeover_->SetVisible(false);
+  destroy_->SetEnabled(false);
+  address_->SetReadOnly(true);
+  back_->SetEnabled(false);
+  forward_->SetEnabled(false);
+  reload_->SetEnabled(false);
+}
+
+void Picker::ShowState(BrowserState state) {
+  retry_.Reset();
+  return_->SetVisible(false);
+  status_->SetMultiLine(false);
+  // Views selects the first tab automatically. Keep every real tab clickable.
+  if (!state.view && !state.tabs.empty()) {
+    state.tabs.insert(state.tabs.begin(), Tab{0, "Choose a tab"});
+  }
+  bool changed = state_.view != state.view;
+  bool authority_changed = changed || state.claim != state_.claim;
+  if (authority_changed) {
+    pending_.clear();
+  }
+  if (changed) {
+    page_->ClearPage();
+    render_status_ = u"Waiting for page…";
+  }
+  tabs_->set_listener(nullptr);
+  tabs_->SetVisible(!state.tabs.empty());
+  if (tabs_->GetTabCount() > state.tabs.size()) {
+    tabs_->RemoveAllChildViews();
+  }
+  for (size_t i = 0; i < state.tabs.size(); ++i) {
+    const Tab& tab = state.tabs[i];
+    auto title = tab.title.empty() ? u"Untitled" : base::UTF8ToUTF16(tab.title);
+    if (i == tabs_->GetTabCount()) {
+      tabs_->AddTab(title, nullptr);
+    } else {
+      tabs_->GetTabAtIndex(i)->SetTitleText(title);
+    }
+    if (tab.view == state.view) {
+      tabs_->SelectTab(tabs_->GetTabAtIndex(i), false);
+    }
+  }
+  tabs_->set_listener(this);
+  GetWidget()->widget_delegate()->SetTitle(
+      u"Gallium — " +
+      (state.view ? base::UTF8ToUTF16(state.title) : selected_));
+  new_tab_->SetEnabled(true);
+  bool observer = state.view && !state.claim;
+  close_tab_->SetVisible(!observer);
+  close_tab_->SetEnabled(state.claim != 0);
+  takeover_->SetVisible(observer);
+  takeover_->SetEnabled(observer);
+  destroy_->SetEnabled(true);
+  back_->SetEnabled(state.claim && state.back);
+  forward_->SetEnabled(state.claim && state.forward);
+  reload_->SetEnabled(state.claim != 0);
+  address_->SetReadOnly(!state.claim);
+  if (authority_changed || !address_->HasFocus()) {
+    address_->SetText(base::UTF8ToUTF16(state.url));
+  }
+  state_ = std::move(state);
+  if (authority_changed) {
+    page_->SetControl(state_.claim ? state_.view : 0);
+    if (state_.claim) {
+      page_->RequestFocus();
+    }
+  }
+}
+
+void Picker::ReadPage() {
+  // One read/raster in flight, independent of the writer. No wire ack.
+  reader_->PostTaskAndReplyWithResult(
+      FROM_HERE, base::BindOnce(&Connection::NextPage, connection_),
+      base::BindOnce(&Picker::Present, weak_.GetWeakPtr()));
+}
+
+void Picker::Present(Update update) {
+  if (std::holds_alternative<SessionDestroyed>(update)) {
+    ReturnToPicker(u"Session destroyed. Connect to choose another session.");
+    return;
+  }
+  if (!writer_) {
+    Retry();
+    return;
+  }
+  if (auto* state = std::get_if<BrowserState>(&update)) {
+    ShowState(std::move(*state));
+  } else if (auto* clipboard = std::get_if<ClipboardText>(&update)) {
+    page_->ClipboardReply(*clipboard);
+  } else {
+    auto& result = std::get<PageResult>(update);
+    if (result.has_value()) {
+      render_status_.clear();
+      page_->ShowPage(*result);
+    } else {
+      page_->ClearPage();
+      switch (result.error()) {
+        case PageError::kOffline:
+          Retry();
+          return;
+        case PageError::kInvalid:
+          Close(u"Invalid server data — connection closed.");
+          return;
+        case PageError::kNeedReset:
+          Send("reset");
+          [[fallthrough]];
+        case PageError::kWaiting:
+          render_status_ = u"Waiting for fresh page…";
+          break;
+        case PageError::kUnsupported:
+          render_status_ = u"Unsupported rendering — cannot display this page.";
+          break;
+      }
+    }
+  }
+  if (!connection_) {
+    return;
+  }
+  if (!state_.view) {
+    status_->SetText(state_.tabs.empty()
+                         ? selected_ + u" — No tabs"
+                         : u"Previous tab missing — choose a tab.");
+  } else {
+    status_->SetText(selected_ + (state_.claim ? u" — " : u" — Observer — ") +
+                     (state_.loading ? u"Loading… " : u"") +
+                     (render_status_.empty() && !state_.loading
+                          ? u"Ready"
+                          : render_status_));
+  }
+  ReadPage();
+}
+
+BEGIN_METADATA(Picker)
+END_METADATA
+
+}  // namespace
+
+void InstallPicker(views::WidgetDelegate& window) {
+  window.SetTitle(u"Gallium — Sessions");
+  window.SetContentsView(std::make_unique<Picker>(window));
+}
+
+}  // namespace gallium

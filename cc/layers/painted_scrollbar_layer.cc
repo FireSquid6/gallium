@@ -11,6 +11,7 @@
 #include "cc/layers/painted_scrollbar_layer_impl.h"
 #include "cc/paint/skia_paint_canvas.h"
 #include "cc/trees/draw_property_utils.h"
+#include "cc/trees/layer_tree_export.h"
 #include "cc/trees/layer_tree_host.h"
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "ui/gfx/geometry/transform_util.h"
@@ -232,6 +233,14 @@ bool PaintedScrollbarLayer::Update() {
     thumb_resource_.Write(*this) = nullptr;
     SetNeedsPushProperties();
     updated = true;
+  }
+
+  // The export client themes native scrollbars from geometry, not UI bitmaps.
+  if (GetLayerTreeExport()) {
+    if (uses_solid_color_thumb_) {
+      updated |= UpdateThumbIfNeeded();
+    }
+    return updated;
   }
 
   // Scaling content requires scrollbars to be repainted to give the arrows

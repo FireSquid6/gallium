@@ -1,0 +1,15 @@
+@font-face { font-family: Signal; font-weight: 700; src: url(tinos-bold.ttf); }
+html { scrollbar-width: none; }
+body { margin: 0; background: #102238; color: white; font: 700 28px/48px Signal; }
+main { min-height: 100vh; padding-inline: 32px; }
+h1, a, button, label { display: block; margin: 0 0 12px; }
+h1, a, button, input, footer { background: #16b6ac; color: #102238; padding: 0 32px; }
+h1 { font: 700 40px/72px Signal; }
+a, button, input { width: 320px; box-sizing: border-box; background: white; font: inherit;
+  appearance: none; border: none; border-radius: 0; text-decoration: none; cursor: pointer; }
+input { cursor: text; }
+:focus { outline: none; background: #ffb435; }
+output { color: #ffb435; }
+footer { padding-block: 32px; }
+footer div { background: white; padding-left: 32px; }
+::selection { background: #643da8; color: white; }

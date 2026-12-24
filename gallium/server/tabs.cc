@@ -1,0 +1,619 @@
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "gallium/server/tabs.h"
+
+#include <sys/eventfd.h>
+
+#include <map>
+#include <set>
+#include <utility>
+
+#include "base/functional/bind.h"
+#include "base/json/json_writer.h"
+#include "base/logging.h"
+#include "base/memory/raw_ref.h"
+#include "base/no_destructor.h"
+#include "base/posix/eintr_wrapper.h"
+#include "base/strings/string_util.h"
+#include "base/strings/utf_string_conversions.h"
+#include "base/time/time.h"
+// Only the implementation exposes paint holding and resize ACK control.
+#include "content/browser/renderer_host/render_widget_host_impl.h"  // nogncheck
+#include "content/public/browser/browser_thread.h"
+#include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/render_process_host.h"
+#include "content/public/browser/render_widget_host.h"
+#include "content/public/browser/render_widget_host_view.h"
+#include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_observer.h"
+#include "gallium/protocol/session.h"
+#include "gallium/server/input.h"
+#include "headless/lib/browser/headless_web_contents_impl.h"
+#include "headless/public/headless_browser_context.h"
+#include "ui/aura/window.h"
+#include "ui/base/clipboard/scoped_clipboard_writer.h"
+#include "url/gurl.h"
+
+namespace gallium {
+namespace {
+using Client = std::shared_ptr<Attachment>;
+using Page = headless::HeadlessWebContentsImpl;
+constexpr size_t kMaxUrl = 16 * 1024;
+constexpr size_t kMaxText = 64 * 1024;
+constexpr size_t kMaxTabs = 32;
+constexpr gfx::Rect kBounds(960, 540);
+
+// All session state, including assignment and dispatch, lives on browser UI.
+headless::HeadlessBrowserContext* g_context = nullptr;
+int g_next_view = 0;
+int g_sequence = 0;
+struct Session;
+
+class Tab final : public content::WebContentsObserver {
+ public:
+  Tab(Session& session, content::WebContents* contents)
+      : WebContentsObserver(contents), session_(session) {}
+
+  std::string Title() const {
+    std::string title;
+    base::TruncateUTF8ToByteSize(base::UTF16ToUTF8(web_contents()->GetTitle()),
+                                 4096, &title);
+    std::erase(title, '\0');
+    return title;
+  }
+
+  void Select(const Client& client, bool claim_if_free = true);
+  void CancelInput();
+  void Forward(const base::DictValue& command) {
+    input_.Forward(*web_contents(), command);
+  }
+  void State(const Client& client);
+  void Render(const Client& client, bool reset);
+  void Update(std::shared_ptr<const Frame> frame);
+  void Copy(const Client& client, int intent, bool cut);
+  void Release(const Client& client);
+
+  const int view = ++g_next_view;
+  std::weak_ptr<Attachment> controller;
+  int claim = 0;
+
+ private:
+  void DidStartLoading() override;
+  void DidStopLoading() override;
+  void DidFinishNavigation(content::NavigationHandle*) override;
+  void TitleWasSet(content::NavigationEntry*) override;
+  void PrimaryMainFrameRenderProcessGone(base::TerminationStatus) override;
+  void WebContentsDestroyed() override;
+  void DidOpenRequestedURL(content::WebContents* child,
+                           content::RenderFrameHost*,
+                           const GURL&,
+                           const content::Referrer&,
+                           ui::mojom::WindowOpenDisposition,
+                           ui::PageTransition,
+                           bool,
+                           bool) override;
+  void OnTextCopiedToClipboard(content::RenderFrameHost* frame,
+                               const std::u16string& text) override;
+
+  const base::raw_ref<Session> session_;
+  std::shared_ptr<const Frame> latest_;
+  int commit_ = 0;
+  InputState input_;
+  int intent_ = 0;
+  base::TimeTicks copy_deadline_;
+};
+
+struct Session {
+  explicit Session(uint64_t id) : id(id) {}
+  const uint64_t id;
+  std::map<int, std::unique_ptr<Tab>> tabs;
+  std::set<Client> clients;
+  int selected = 0;
+
+  Tab& Add(content::WebContents* contents) {
+    auto tab = std::make_unique<Tab>(*this, contents);
+    int view = tab->view;
+    return *tabs.emplace(view, std::move(tab)).first->second;
+  }
+
+  Tab* NewTab() {
+    if (tabs.size() >= kMaxTabs) {
+      return nullptr;
+    }
+    headless::HeadlessWebContents::CreateParams params(g_context,
+                                                       GURL("about:blank"));
+    params.window_bounds = kBounds;
+    auto* page = Page::From(g_context->CreateWebContents(params));
+    return page ? &Add(page->web_contents()) : nullptr;
+  }
+
+  base::ListValue TabList() const {
+    base::ListValue list;
+    for (const auto& [view, tab] : tabs) {
+      list.Append(base::DictValue()
+                      .Set("view", view)
+                      .Set("title", tab->Title())
+                      .Set("claimed", !tab->controller.expired()));
+    }
+    return list;
+  }
+
+  void ShowList(const Client& client);
+
+  void Notify() {
+    for (const auto& client : clients) {
+      auto found = tabs.find(client->view);
+      if (found != tabs.end()) {
+        found->second->State(client);
+      } else if (!client->view) {
+        ShowList(client);
+      }
+    }
+  }
+};
+
+auto& Sessions() {
+  static base::NoDestructor<std::map<uint64_t, Session>> sessions;
+  return *sessions;
+}
+
+void Session::ShowList(const Client& client) {
+  client->view = 0;
+  Directory().Remember(client->reconnect_id, client->generation, 0);
+  auto state = base::WriteJson(base::DictValue()
+                                   .Set("kind", "state")
+                                   .Set("view", 0)
+                                   .Set("tabs", TabList())
+                                   .Set("url", "")
+                                   .Set("title", "")
+                                   .Set("back", false)
+                                   .Set("forward", false)
+                                   .Set("loading", false)
+                                   .Set("control", false)
+                                   .Set("claim", 0));
+  base::AutoLock lock(client->lock);
+  client->pending = {};
+  client->pending.reset = true;
+  client->pending.state = std::move(*state);
+  client->Wake();
+}
+
+void Destroyed(const Client& client) {
+  base::AutoLock lock(client->lock);
+  client->pending = {};
+  client->pending.destroyed = true;
+  client->pending.state = R"({"kind":"sessionDestroyed"})";
+  client->Wake();
+}
+
+void Tab::State(const Client& client) {
+  auto& contents = *web_contents();
+  auto& history = contents.GetController();
+  const auto& url = contents.GetVisibleURL().spec();
+  auto state = base::WriteJson(
+      base::DictValue()
+          .Set("kind", "state")
+          .Set("view", view)
+          .Set("url", url.size() <= kMaxUrl ? url : "")
+          .Set("title", Title())
+          .Set("tabs", session_->TabList())
+          .Set("back", history.CanGoBack())
+          .Set("forward", history.CanGoForward())
+          .Set("loading", contents.IsLoading())
+          .Set("control", controller.lock() == client)
+          .Set("claim", controller.lock() == client ? claim : 0));
+  LOG(INFO) << "gallium state view=" << view
+            << " loading=" << contents.IsLoading()
+            << " tabs=" << session_->tabs.size();
+  base::AutoLock lock(client->lock);
+  auto& pending = client->pending;
+  if (pending.view && pending.view != view) {
+    pending = {};
+  }
+  pending.view = view;
+  pending.state = std::move(*state);
+  client->Wake();
+}
+
+void Tab::Render(const Client& client, bool reset) {
+  base::AutoLock lock(client->lock);
+  auto& pending = client->pending;
+  pending.view = view;
+  pending.reset |= reset;
+  pending.frame = latest_;
+  pending.commit = reset ? ++g_sequence : commit_;
+  client->Wake();
+}
+
+void Tab::Select(const Client& client, bool claim_if_free) {
+  if (claim_if_free && controller.expired()) {
+    controller = client;
+  }
+  client->view = session_->selected = view;
+  Directory().Remember(client->reconnect_id, client->generation, view);
+  if (controller.lock() == client) {
+    ++claim;
+    LOG(INFO) << "gallium control view=" << view << " claim=" << claim;
+    web_contents()->Focus();
+    web_contents()->GetPrimaryMainFrame()->GetRenderWidgetHost()->Focus();
+  }
+  State(client);
+  Render(client, true);
+}
+
+void Tab::CancelInput() {
+  intent_ = 0;
+  input_.Cancel(*web_contents());
+}
+
+void Tab::Release(const Client& client) {
+  if (controller.lock() == client) {
+    controller.reset();
+    CancelInput();
+    LOG(INFO) << "gallium release view=" << view << " claim=" << claim;
+  }
+}
+
+void Tab::Update(std::shared_ptr<const Frame> frame) {
+  if (latest_ && latest_->state == frame->state) {
+    return;
+  }
+  latest_ = std::move(frame);
+  commit_ = ++g_sequence;
+  LOG(INFO) << "gallium publish commit=" << commit_
+            << " source=" << latest_->source << " view=" << view;
+  for (const auto& client : session_->clients) {
+    if (client->view == view) {
+      Render(client, false);
+    }
+  }
+}
+
+void Tab::DidStartLoading() {
+  intent_ = 0;
+  session_->Notify();
+}
+void Tab::DidStopLoading() {
+  session_->Notify();
+}
+void Tab::DidFinishNavigation(content::NavigationHandle*) {
+  session_->Notify();
+}
+void Tab::TitleWasSet(content::NavigationEntry*) {
+  session_->Notify();
+}
+void Tab::PrimaryMainFrameRenderProcessGone(base::TerminationStatus) {
+  intent_ = 0;
+  Update(std::make_shared<Frame>(
+      0, base::DictValue().Set("error", "unsupported")));
+}
+
+void Tab::WebContentsDestroyed() {
+  auto& session = *session_;
+  auto dying = session.tabs.extract(view);
+  if (session.tabs.empty()) {
+    session.selected = 0;
+    for (const auto& client : session.clients) {
+      session.ShowList(client);
+    }
+    return;
+  }
+  if (session.selected == view) {
+    session.selected = session.tabs.begin()->first;
+  }
+  for (const auto& client : session.clients) {
+    if (client->view == view) {
+      session.tabs.at(session.selected)->Select(client, false);
+    }
+  }
+  session.Notify();
+}
+
+void Tab::DidOpenRequestedURL(content::WebContents* child,
+                              content::RenderFrameHost*,
+                              const GURL&,
+                              const content::Referrer&,
+                              ui::mojom::WindowOpenDisposition,
+                              ui::PageTransition,
+                              bool,
+                              bool) {
+  // Headless registers the child after notifying the opener's observers.
+  content::GetUIThreadTaskRunner()->PostTask(
+      FROM_HERE,
+      base::BindOnce(
+          [](uint64_t id, int opener,
+             base::WeakPtr<content::WebContents> child) {
+            auto* page = Page::From(child.get());
+            if (!page) {
+              return;
+            }
+            auto found = Sessions().find(id);
+            if (found == Sessions().end() ||
+                !found->second.tabs.contains(opener) ||
+                found->second.tabs.size() >= kMaxTabs) {
+              page->Close();
+              return;
+            }
+            auto& session = found->second;
+            page->SetBounds(kBounds);
+            auto& tab = session.Add(child.get());
+            auto client = session.tabs.at(opener)->controller.lock();
+            if (client && client->view == opener && !client->closed) {
+              session.tabs.at(opener)->CancelInput();
+              tab.Select(client);
+            }
+            session.Notify();
+          },
+          session_->id, view, child->GetWeakPtr()));
+}
+
+void Tab::Copy(const Client& client, int intent, bool cut) {
+  if (intent <= 0 || !web_contents()->GetFocusedFrame() ||
+      client != controller.lock()) {
+    return;
+  }
+  intent_ = intent;
+  // A cancelled copy has no completion callback. Don't leave it armed forever.
+  copy_deadline_ = base::TimeTicks::Now() + base::Seconds(5);
+  if (cut) {
+    web_contents()->Cut();
+  } else {
+    web_contents()->Copy();
+  }
+}
+
+void Tab::OnTextCopiedToClipboard(content::RenderFrameHost* frame,
+                                  const std::u16string& text) {
+  auto client = controller.lock();
+  if (!intent_ || !client || client->closed || client->view != view ||
+      frame != web_contents()->GetFocusedFrame() ||
+      base::TimeTicks::Now() > copy_deadline_) {
+    return;
+  }
+  int intent = std::exchange(intent_, 0);
+  if (text.size() > kMaxText) {
+    return;
+  }
+  auto utf8 = base::UTF16ToUTF8(text);
+  if (utf8.size() > kMaxText || utf8.contains('\0')) {
+    return;
+  }
+  auto message = base::WriteJson(base::DictValue()
+                                     .Set("kind", "clipboard")
+                                     .Set("view", view)
+                                     .Set("intent", intent)
+                                     .Set("text", std::move(utf8)));
+  base::AutoLock lock(client->lock);
+  client->pending.view = view;
+  client->pending.clipboard = std::move(*message);
+  client->Wake();
+}
+}  // namespace
+
+SessionDirectory& Directory() {
+  // Socket workers can remain blocked during browser shutdown.
+  static base::NoDestructor<SessionDirectory> directory;
+  return *directory;
+}
+
+Attachment::Attachment(const SessionServer& server)
+    : session(server.selected_id()),
+      reconnect_id(server.reconnect_id()),
+      generation(server.generation()),
+      resumed(server.resumed()),
+      event(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)),
+      view(server.resume_view()) {}
+Attachment::~Attachment() = default;
+void Attachment::Wake() {
+  if (HANDLE_EINTR(eventfd_write(event.get(), 1)) < 0 && errno != EAGAIN) {
+    PLOG(ERROR) << "gallium notify";
+  }
+}
+
+void StartTabs(headless::HeadlessBrowserContext* context) {
+  g_context = context;
+}
+
+void Attach(Client client) {
+  if (!Directory().Current(client->reconnect_id, client->generation)) {
+    Destroyed(client);
+    return;
+  }
+  auto [entry, first] =
+      Sessions().try_emplace(client->session, client->session);
+  auto& session = entry->second;
+  if (client->resumed) {
+    // The old SSH connection may not have noticed the link loss yet.
+    for (auto prior : session.clients) {
+      if (prior->reconnect_id == client->reconnect_id) {
+        prior->closed = true;
+        prior->Wake();
+        Detach(prior);
+        break;
+      }
+    }
+    session.clients.insert(client);
+    auto tab = session.tabs.find(client->view);
+    LOG(INFO) << "gallium resume session=" << client->session
+              << " view=" << client->view
+              << " live=" << (tab != session.tabs.end());
+    if (tab != session.tabs.end()) {
+      tab->second->Select(client, false);
+    } else {
+      session.ShowList(client);
+    }
+    return;
+  }
+  session.clients.insert(client);
+  if (first) {
+    if (auto* tab = session.NewTab()) {
+      session.selected = tab->view;
+    }
+  }
+  if (session.selected) {
+    session.tabs.at(session.selected)->Select(client);
+    session.Notify();
+  } else {
+    session.ShowList(client);
+  }
+}
+
+void Detach(Client client) {
+  auto found = Sessions().find(client->session);
+  if (found == Sessions().end()) {
+    return;
+  }
+  auto& session = found->second;
+  if (!session.clients.erase(client)) {
+    return;
+  }
+  for (auto& [id, tab] : session.tabs) {
+    tab->Release(client);
+  }
+  LOG(INFO) << "gallium detach session=" << client->session;
+  session.Notify();
+}
+
+void Dispatch(Client client, base::DictValue command) {
+  --client->queued;
+  auto* op = command.FindString("op");
+  if (!op || client->closed || command.FindInt("view") != client->view ||
+      !Directory().Current(client->reconnect_id, client->generation)) {
+    return;
+  }
+  auto found = Sessions().find(client->session);
+  if (found == Sessions().end()) {
+    return;
+  }
+  auto& session = found->second;
+  if (*op == "destroySession") {
+    CHECK(Directory().Destroy(client->session));
+    for (const auto& attached : session.clients) {
+      Destroyed(attached);
+    }
+    session.clients.clear();
+    // Close synchronously removes the tab via WebContentsDestroyed.
+    while (!session.tabs.empty()) {
+      Page::From(session.tabs.begin()->second->web_contents())->Close();
+    }
+    Sessions().erase(found);
+    return;
+  }
+  if (*op == "newTab") {
+    if (auto* added = session.NewTab()) {
+      if (client->view &&
+          session.tabs.at(client->view)->controller.lock() == client) {
+        session.tabs.at(client->view)->CancelInput();
+      }
+      added->Select(client);
+      for (const auto& attached : session.clients) {
+        if (!attached->view && session.tabs.size() == 1) {
+          added->Select(attached);
+        }
+      }
+      session.Notify();
+    }
+    return;
+  }
+  if (*op == "selectTab") {
+    auto target = session.tabs.find(command.FindInt("target").value_or(0));
+    if (target != session.tabs.end() && target->first != client->view) {
+      if (client->view &&
+          session.tabs.at(client->view)->controller.lock() == client) {
+        session.tabs.at(client->view)->CancelInput();
+      }
+      target->second->Select(client);
+      session.Notify();
+    }
+    return;
+  }
+  if (!client->view) {
+    return;
+  }
+  auto& tab = *session.tabs.at(client->view);
+  if (*op == "reset") {
+    tab.Render(client, true);
+    return;
+  }
+  auto owner = tab.controller.lock();
+  if (*op == "takeover" && owner != client) {
+    if (owner) {
+      tab.Release(owner);
+    }
+    tab.Select(client);
+    session.Notify();
+    return;
+  }
+  if (owner != client || command.FindInt("claim") != tab.claim) {
+    return;
+  }
+  auto* contents = tab.web_contents();
+  auto& history = contents->GetController();
+  if (*op == "resize" && ValidViewport(command)) {
+    Page::From(contents)->SetBounds(
+        gfx::Rect(*command.FindInt("width"), *command.FindInt("height")));
+    // No Viz frame metadata will acknowledge the previous resize.
+    content::RenderWidgetHostImpl::From(
+        contents->GetPrimaryMainFrame()->GetRenderWidgetHost())
+        ->SynchronizeVisualPropertiesIgnoringPendingAck();
+  } else if (*op == "closeTab") {
+    Page::From(contents)->Close();
+  } else if (*op == "navigate") {
+    auto* text = command.FindString("url");
+    if (text && text->size() <= kMaxUrl && !text->contains('\0')) {
+      GURL url(*text);
+      if (url.is_valid() &&
+          (url.SchemeIsHTTPOrHTTPS() || url.spec() == "about:blank")) {
+        Page::From(contents)->OpenURL(url);
+      }
+    }
+  } else if (*op == "back" && history.CanGoBack()) {
+    history.GoBack();
+  } else if (*op == "forward" && history.CanGoForward()) {
+    history.GoForward();
+  } else if (*op == "reload") {
+    history.Reload(content::ReloadType::NORMAL, true);
+  } else if (*op == "copy" || *op == "cut") {
+    tab.Copy(client, command.FindInt("intent").value_or(0), *op == "cut");
+  } else if (*op == "paste") {
+    auto* text = command.FindString("text");
+    if (!text || text->empty() || text->size() > kMaxText ||
+        text->contains('\0') || !contents->GetFocusedFrame()) {
+      return;
+    }
+    {
+      ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);
+      writer.WriteText(base::UTF8ToUTF16(*text));
+    }
+    contents->Paste();
+  } else {
+    tab.Forward(command);
+  }
+}
+
+void Publish(content::ChildProcessId process,
+             const base::UnguessableToken& surface,
+             std::shared_ptr<const Frame> frame) {
+  for (auto& [name, session] : Sessions()) {
+    for (auto& [id, tab] : session.tabs) {
+      auto* main = tab->web_contents()->GetPrimaryMainFrame();
+      if (main->GetProcess()->GetID() != process) {
+        continue;
+      }
+      auto* view = main->GetRenderWidgetHost()->GetView();
+      if (view && view->GetNativeView() &&
+          view->GetNativeView()->GetLocalSurfaceId().embed_token() == surface) {
+        // No Viz frame will arrive to release Chromium's input hold. Release
+        // it when this widget's exported tree is ready, before publication.
+        content::RenderWidgetHostImpl::From(main->GetRenderWidgetHost())
+            ->ForceFirstFrameAfterNavigationTimeout();
+        tab->Update(std::move(frame));
+        return;
+      }
+    }
+  }
+}
+}  // namespace gallium
