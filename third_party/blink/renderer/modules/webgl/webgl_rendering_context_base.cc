@@ -8155,6 +8155,18 @@ void WebGLRenderingContextBase::ForceLostContextFromDrawingBuffer(
   ForceLostContext(kRealLostContext, kAuto);
 }
 
+bool WebGLRenderingContextBase::CanExportCanvas(const DrawingBuffer* buffer) {
+  if (!Host() || isContextLost() || buffer != GetDrawingBuffer()) {
+    return false;
+  }
+  auto* element = canvas();
+  return element && element->RenderingContext() == this &&
+         element->isConnected() && element->GetDocument().IsActive() &&
+         element->OriginClean() &&
+         !element->GetDocument().HasScheduledSensitiveStateClearForCanvas() &&
+         element->Size() == buffer->Size();
+}
+
 void WebGLRenderingContextBase::DrawingBufferClientInitializeLayer(
     cc::Layer* layer) {
   Host()->InitializeLayerWithCSSProperties(layer);

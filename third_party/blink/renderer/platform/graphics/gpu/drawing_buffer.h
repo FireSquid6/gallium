@@ -121,6 +121,7 @@ class PLATFORM_EXPORT DrawingBuffer : public cc::TextureLayerClient,
     virtual void DrawingBufferClientForceLostContextWithAutoRecovery(
         const char* reason) = 0;
     virtual void DrawingBufferClientInitializeLayer(cc::Layer* layer) = 0;
+    virtual bool CanExportCanvas(const DrawingBuffer* buffer) { return false; }
   };
 
   enum PreserveDrawingBuffer {

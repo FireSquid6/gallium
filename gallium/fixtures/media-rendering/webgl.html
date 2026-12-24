@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>WebGL loading</title>
+<link rel="icon" href="data:,">
+<style>
+  body { margin: 32px; font: bold 20px sans-serif; }
+  strong { position: absolute; left: 256px; top: 144px; background: white; padding: 12px; }
+</style>
+<canvas width="320" height="180"></canvas>
+<strong>DOM above GL</strong>
+<p><button disabled>Update WebGL</button> <button id="resize" disabled>Resize beyond limit</button> <output>Loading</output></p>
+<script>
+  const canvas = document.querySelector('canvas');
+  const gl = canvas.getContext('webgl');
+  const button = document.querySelector('button');
+  const resize = document.querySelector('#resize');
+  function report(message) {
+    button.disabled = message !== 'WebGL ready';
+    resize.disabled = message !== 'WebGL updated';
+    document.title = document.querySelector('output').value = message;
+  }
+  function draw(updated) {
+    gl.disable(gl.SCISSOR_TEST);
+    gl.clearColor(updated ? 1 : 0, 0.25, updated ? 0 : 1, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(updated ? 16 : 224, 84, 80, 80);
+    gl.clearColor(1, 1, 1, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    if (gl.isContextLost() || gl.getError() !== gl.NO_ERROR)
+      return report('WebGL failed');
+    report(updated ? 'WebGL updated' : 'WebGL ready');
+  }
+  canvas.addEventListener('webglcontextlost', () => report('WebGL lost'));
+  button.onclick = () => draw(true);
+  resize.onclick = () => {
+    canvas.width = 1025;
+    gl.disable(gl.SCISSOR_TEST);
+    gl.clearColor(0, 1, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    report(gl.drawingBufferWidth === 1025 && gl.getError() === gl.NO_ERROR
+        ? 'WebGL oversized' : 'WebGL failed');
+  };
+  if (gl) {
+    const debug = gl.getExtension('WEBGL_debug_renderer_info');
+    if (debug) console.info(gl.getParameter(debug.UNMASKED_RENDERER_WEBGL));
+    draw(false);
+  } else report('WebGL unavailable');
+</script>
+</html>

@@ -337,14 +337,14 @@ bool HTMLCanvasElement::PrepareTransferableResource(
       RenderingContext()->PaintRenderingResultsToResource(kBackBuffer, reason);
   if (!exported_resource) {
     if (cc_layer_) {
-      cc_layer_->SetCanvas2DExport(nullptr);
+      cc_layer_->SetCanvasExport(nullptr);
     }
     return false;
   }
 
   CHECK_DEREF(out_resource) = exported_resource->PrepareTransferableResource();
   if (cc::GetLayerTreeExport()) {
-    cc_layer_->SetCanvas2DExport(
+    cc_layer_->SetCanvasExport(
         out_resource->GetIsSoftware() && exported_resource->OriginClean()
             ? Canvas2DExport(*this)
             : nullptr);
@@ -1694,7 +1694,7 @@ void HTMLCanvasElement::SetOriginTainted() {
   const bool was_origin_clean = OriginClean();
   origin_clean_ = false;
   if (cc_layer_) {
-    cc_layer_->SetCanvas2DExport(nullptr);
+    cc_layer_->SetCanvasExport(nullptr);
   }
   // Notify the accessibility manager only on the clean-to-tainted transition so
   // repeated draws on an already-tainted canvas do not re-dirty the AX tree on
@@ -2031,7 +2031,7 @@ void HTMLCanvasElement::LangAttributeChanged() {
 
 void HTMLCanvasElement::DidMoveToNewDocument(Document& old_document) {
   if (cc_layer_) {
-    cc_layer_->SetCanvas2DExport(nullptr);
+    cc_layer_->SetCanvasExport(nullptr);
   }
   SetExecutionContext(GetExecutionContext());
   SetPage(GetDocument().GetPage());

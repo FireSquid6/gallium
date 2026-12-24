@@ -43,7 +43,7 @@ TextureLayer::TextureLayer(TextureLayerClient* client,
 TextureLayer::~TextureLayer() = default;
 
 void TextureLayer::ClearClient() {
-  SetCanvas2DExport(nullptr);
+  SetCanvasExport(nullptr);
   client_.Write(*this) = nullptr;
   if (IsAttached() && layer_tree_host()->in_will_commit()) {
     return;
@@ -52,9 +52,9 @@ void TextureLayer::ClearClient() {
   UpdateDrawsContent();
 }
 
-void TextureLayer::SetCanvas2DExport(sk_sp<SkImage> image) {
-  if (canvas_2d_export_.Read(*this) != image) {
-    canvas_2d_export_.Write(*this) = std::move(image);
+void TextureLayer::SetCanvasExport(sk_sp<SkImage> image) {
+  if (canvas_export_.Read(*this) != image) {
+    canvas_export_.Write(*this) = std::move(image);
     SetNeedsPushProperties();
   }
 }
@@ -120,7 +120,7 @@ void TextureLayer::SetTransferableResourceInternal(
 void TextureLayer::SetTransferableResource(
     const viz::TransferableResource& resource,
     viz::ReleaseCallback release_callback) {
-  SetCanvas2DExport(nullptr);
+  SetCanvasExport(nullptr);
   bool requires_commit = true;
   SetTransferableResourceInternal(resource, std::move(release_callback),
                                   requires_commit);
@@ -227,7 +227,7 @@ void TextureLayer::PushDirtyPropertiesTo(LayerImpl* layer,
     TRACE_EVENT0("cc", "TextureLayer::PushPropertiesTo");
 
     TextureLayerImpl* texture_layer = static_cast<TextureLayerImpl*>(layer);
-    texture_layer->SetCanvas2DExport(canvas_2d_export_.Read(*this));
+    texture_layer->SetCanvasExport(canvas_export_.Read(*this));
     texture_layer->SetUVTopLeft(uv_top_left_.Read(*this));
     texture_layer->SetUVBottomRight(uv_bottom_right_.Read(*this));
     texture_layer->SetBlendBackgroundColor(blend_background_color_.Read(*this));

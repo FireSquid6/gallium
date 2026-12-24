@@ -218,14 +218,14 @@ Commit Capture(cc::LayerTreeImpl& tree) {
       }
     } else if (layer->GetLayerType() == cc::mojom::LayerType::kTexture) {
       const auto* texture = static_cast<cc::TextureLayerImpl*>(layer);
-      item.canvas = texture->canvas_2d_export();
+      item.canvas = texture->canvas_export();
       SkPixmap pixels;
       if (!item.canvas || !item.canvas->peekPixels(&pixels) ||
           pixels.computeByteSize() > 1024 * 1024 - commit.canvas_bytes ||
           texture->uv_top_left() != gfx::PointF() ||
           texture->uv_bottom_right() != gfx::PointF(1, 1) ||
           texture->force_texture_to_opaque()) {
-        LOG(ERROR) << "gallium unsupported texture: no eligible Canvas2D";
+        LOG(ERROR) << "gallium unsupported texture: no eligible canvas";
         commit.supported = false;
         break;
       }

@@ -768,6 +768,7 @@ class MODULES_EXPORT WebGLRenderingContextBase
   void DrawingBufferClientForceLostContextWithAutoRecovery(
       const char* reason) override;
   void DrawingBufferClientInitializeLayer(cc::Layer* layer) override;
+  bool CanExportCanvas(const DrawingBuffer* buffer) override;
 
   // All draw calls should go through this wrapper so that various
   // bookkeeping related to compositing and preserveDrawingBuffer

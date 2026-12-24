@@ -49,6 +49,7 @@
 #include "base/trace_event/process_memory_dump.h"
 #include "build/build_config.h"
 #include "cc/layers/texture_layer.h"
+#include "cc/trees/layer_tree_export.h"
 #include "cc/trees/layer_tree_host.h"
 #include "components/viz/common/resources/shared_image_format.h"
 #include "components/viz/common/resources/shared_image_format_utils.h"
@@ -459,9 +460,33 @@ bool DrawingBuffer::PrepareTransferableResource(
     viz::ReleaseCallback* out_release_callback) {
   ScopedStateRestorer scoped_state_restorer(this);
 
-  if (CheckForDestructionAndChangeAndResolveIfNeeded(kDiscardAllowed) !=
-      kContentsResolvedIfNeeded) {
+  const auto result =
+      CheckForDestructionAndChangeAndResolveIfNeeded(kDiscardAllowed);
+  const bool exporting = layer_ && cc::GetLayerTreeExport();
+  if (exporting && (result != kContentsUnchanged || !client_ ||
+                    !client_->CanExportCanvas(this))) {
+    layer_->SetCanvasExport(nullptr);
+  }
+  if (result != kContentsResolvedIfNeeded) {
     return false;
+  }
+
+  // Only this resolved WebGL framebuffer is readable, before export swaps it.
+  sk_sp<SkImage> raster;
+  if (exporting && client_ && client_->CanExportCanvas(this) &&
+      !Size().IsEmpty() && Size().width() <= 1024 && Size().height() <= 1024 &&
+      Size().GetArea() <= 256 * 1024 &&
+      !back_color_buffer_->shared_image->usage().Has(
+          gpu::SHARED_IMAGE_USAGE_PROTECTED_VIDEO) &&
+      back_color_buffer_->shared_image->format() !=
+          viz::SinglePlaneFormat::kRGBA_F16) {
+    auto snapshot = GetRGBAUnacceleratedStaticBitmapImage(kBackBuffer);
+    if (snapshot && snapshot->OriginClean() && !snapshot->IsTextureBacked()) {
+      auto image = snapshot->PaintImageForCurrentFrame();
+      if (!image.is_read_back_disallowed() && !image.IsTextureBacked()) {
+        raster = image.GetSwSkImage();
+      }
+    }
   }
 
   gpu::SyncToken sync_token;
@@ -474,6 +499,10 @@ bool DrawingBuffer::PrepareTransferableResource(
     return false;
   }
 
+  if (raster && layer_ && client_ && client_->CanExportCanvas(this) &&
+      gl_->GetGraphicsResetStatusKHR() == GL_NO_ERROR) {
+    layer_->SetCanvasExport(std::move(raster));
+  }
   *out_resource = viz::TransferableResource::Make(
       shared_image, viz::TransferableResource::ResourceSource::kDrawingBuffer,
       sync_token);
