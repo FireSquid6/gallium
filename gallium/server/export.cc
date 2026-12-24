@@ -600,8 +600,8 @@ class Encoder {
                  ? 3
                  : 2;
     }
-    return ImageAsset(info, dst, pixels, src.left(), src.top(), src.right(),
-                      src.bottom(), alpha, mode,
+    return ImageAsset(info, dst, pixels, is_static && !mask_depth_, src.left(),
+                      src.top(), src.right(), src.bottom(), alpha, mode,
                       constraint == SkCanvas::kStrict_SrcRectConstraint,
                       draw.flags.isAntiAlias());
   }
@@ -610,12 +610,14 @@ class Encoder {
   bool ImageAsset(const SkImageInfo& info,
                   SkRect dst,
                   const std::vector<uint8_t>& pixels,
+                  bool deferred = false,
                   Args... options) {
     ++images_;
-    ops_.Append(Command("image", dst.x(), dst.y(), dst.width(), dst.height(),
-                        Asset(Command("image", info.width(), info.height(),
-                                      base::Base64Encode(pixels))),
-                        options...));
+    ops_.Append(
+        Command("image", dst.x(), dst.y(), dst.width(), dst.height(),
+                Asset(Command(deferred ? "static" : "image", info.width(),
+                              info.height(), base::Base64Encode(pixels))),
+                options...));
     return true;
   }
 

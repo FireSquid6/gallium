@@ -56,6 +56,18 @@ TEST(BrowserTest, StateMustPrecedeRenderAndTabSwitchDropsBaseline) {
   EXPECT_TRUE(std::get<PageResult>(stream.Apply(first)).has_value());
 }
 
+TEST(BrowserTest, ImageCreditIsViewScopedAndDoesNotRequireControl) {
+  BrowserStream stream;
+  auto observer =
+      std::get<BrowserState>(stream.Apply(State("1", "0", "false")));
+  EXPECT_EQ(EncodeCommand(observer, "imageAck"),
+            R"({"op":"imageAck","view":1})");
+  stream.Apply(State("2"));
+  auto stale =
+      stream.Apply(R"({"kind":"images","view":1,"commit":1,"chunks":{}})");
+  EXPECT_EQ(std::get<PageResult>(stale).error(), PageError::kInvalid);
+}
+
 TEST(BrowserTest, EmptySessionDropsPageAndAllowsOnlySessionCommands) {
   BrowserStream stream;
   stream.Apply(State("1"));

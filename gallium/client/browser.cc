@@ -101,6 +101,17 @@ Update BrowserStream::Apply(std::string_view json) {
     root->Remove("view");
     return render_->ApplyParsed(std::move(*root), json.size());
   }
+  if (kind && *kind == "images") {
+    auto* chunks = root->FindDict("chunks");
+    if (view != view_ || !render_ || !chunks || root->size() != 4) {
+      return invalid;
+    }
+    auto page = render_->Images(root->FindInt("commit").value_or(0), *chunks);
+    if (page && !page->has_value()) {
+      return invalid;
+    }
+    return ImageProgress{std::move(page)};
+  }
   if (kind && *kind == "clipboard") {
     const auto* text = root->FindString("text");
     int intent = root->FindInt("intent").value_or(0);
@@ -137,7 +148,8 @@ std::optional<std::string> EncodeCommand(const BrowserState& state,
   }
   const bool session_op =
       op == "newTab" || op == "destroySession" || op == "selectTab";
-  const bool requires_claim = !session_op && op != "reset" && op != "takeover";
+  const bool requires_claim =
+      !session_op && op != "reset" && op != "takeover" && op != "imageAck";
   if (state.view < 0 || (!state.view && !session_op) ||
       (requires_claim && state.claim <= 0) || fields.contains("claim")) {
     return std::nullopt;

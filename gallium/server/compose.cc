@@ -239,7 +239,8 @@ bool WithinBudget(const Dict& state, bool composed) {
         return false;
       }
       if (name == "image") {
-        if ((*asset)[0] != "image" || asset->size() != 4) {
+        if (((*asset)[0] != "image" && (*asset)[0] != "static") ||
+            asset->size() != 4) {
           return false;
         }
         int width = (*asset)[1].GetIfInt().value_or(0);

@@ -72,6 +72,64 @@ TEST(SnapshotTest, RasterizesClippedTransformedPathsAndImageLocally) {
   EXPECT_EQ(page->bitmap.getColor(90, 90), SK_ColorWHITE);
 }
 
+TEST(SnapshotTest, PendingImageSurvivesPaintAndReplaysLatestOrder) {
+  const auto id = Id(R"(["static",2,1,"/wAA/wD/AP8="])");
+  const auto key = id.substr(1, 64);
+  const auto image = base::StrCat(
+      {R"(["image",0,0,20,20,)", id, R"(,1,0,2,1,1,0,true,false])"});
+  auto full = Full(image, base::StrCat({id, R"(:["pending",2,1])"}));
+  RenderStream stream;
+  auto preview = stream.Apply(full);
+  ASSERT_TRUE(preview.has_value());
+  EXPECT_EQ(preview->bitmap.getColor(5, 5), SK_ColorLTGRAY);
+  EXPECT_FALSE(stream.Images(1, base::DictValue().Set(key, "/wAA")));
+  auto delta = stream.Apply(base::StrCat({
+      R"({"commit":2,"base":1,"width":960,"height":540,"assets":{},
+          "layers":[{"id":1,"ops":[)",
+      image, R"(,["rect",10,0,10,20,"ffff0000"]]}]})"}));
+  ASSERT_TRUE(delta.has_value());
+  EXPECT_EQ(delta->bitmap.getColor(5, 5), SK_ColorLTGRAY);
+  EXPECT_EQ(delta->bitmap.getColor(15, 5), SK_ColorRED);
+  auto done = stream.Images(2, base::DictValue().Set(key, "/wD/AP8="));
+  ASSERT_TRUE(done && done->has_value());
+  EXPECT_EQ((*done)->bitmap.getColor(5, 5), SK_ColorGREEN);
+  EXPECT_EQ((*done)->bitmap.getColor(15, 5), SK_ColorRED);
+  EXPECT_EQ(stream.Images(2, base::DictValue().Set(key, "x"))->error(),
+            PageError::kInvalid);
+}
+
+TEST(SnapshotTest, PendingImageRejectsBadBytesAndDropsOnReset) {
+  const auto id = Id(R"(["static",1,1,"AAD//w=="])");
+  const auto key = id.substr(1, 64);
+  auto image = base::StrCat(
+      {R"(["image",0,0,20,20,)", id, R"(,0,0,1,1,0.5,0,true,false])"});
+  auto assets = base::StrCat({id, R"(:["pending",1,1])"});
+  auto full = Full(image, assets);
+  for (auto data : {"", "AAAAAA==", "AAD//w===", "!!!!!!!!"}) {
+    RenderStream stream;
+    ASSERT_TRUE(stream.Apply(full).has_value());
+    EXPECT_EQ(stream.Images(1, base::DictValue().Set(key, data))->error(),
+              PageError::kInvalid);
+  }
+  RenderStream stream;
+  ASSERT_TRUE(stream.Apply(full).has_value());
+  EXPECT_FALSE(stream.Images(1, base::DictValue().Set(key, "AAD/")));
+  stream.Reset();
+  EXPECT_FALSE(stream.Images(1, base::DictValue().Set(key, "/w==")));
+  ASSERT_TRUE(stream
+                  .Apply(R"({"commit":2,"base":0,"width":1,"height":1,
+                               "order":[],"assets":{},"layers":[]})")
+                  .has_value());
+  EXPECT_EQ(stream.Images(1, base::DictValue().Set(key, "AAD//w=="))->error(),
+            PageError::kInvalid);
+  EXPECT_EQ(RenderStream()
+                .Apply(Full(
+                    base::StrCat({R"(["invert"],)", image, R"(,["restore"])"}),
+                    assets))
+                .error(),
+            PageError::kInvalid);
+}
+
 TEST(SnapshotTest, CropsAndSamplesEachDrawOfOneImageInOrder) {
   constexpr std::string_view sprite =
       R"(["image",4,1,"/wAA/wD/AP8AAP////8A/w=="])";

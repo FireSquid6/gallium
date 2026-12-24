@@ -6,6 +6,7 @@
 #define GALLIUM_CLIENT_SNAPSHOT_H_
 
 #include <memory>
+#include <optional>
 #include <string_view>
 
 #include "base/types/expected.h"
@@ -21,6 +22,7 @@ struct Page {
   SkBitmap bitmap;
   bool protected_images;
   bool missing_content;
+  bool pending_images;
 };
 
 enum class PageError { kOffline, kInvalid, kUnsupported, kNeedReset, kWaiting };
@@ -34,10 +36,16 @@ class RenderStream {
 
   PageResult Apply(std::string_view json);
   PageResult ApplyParsed(base::DictValue root, size_t bytes);
+  std::optional<PageResult> Images(int commit, const base::DictValue& chunks);
   void Reset();
 
  private:
   struct State;
+  PageResult Raster(std::unique_ptr<State> state,
+                    const base::DictValue& assets,
+                    size_t bytes,
+                    size_t changes,
+                    int base_id);
   std::unique_ptr<State> state_;
   int last_commit_ = 0;
   bool waiting_ = false;

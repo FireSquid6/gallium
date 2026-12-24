@@ -8,7 +8,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -90,13 +92,52 @@ class SocketStream final : public SessionStream {
   const int fd_;
 };
 
+// Per attachment. Only offsets survive a delta; bytes always come from the
+// current frame. One credit bounds queued image data even behind an SSH pipe.
+using Transfers = std::map<std::string, size_t>;
+
+bool SendImages(SessionServer& server,
+                const Frame& frame,
+                int commit,
+                int view,
+                Transfers& transfers) {
+  base::DictValue chunks;
+  size_t remaining = kImageChunkBytes;
+  while (remaining && !transfers.empty() && chunks.size() < 128) {
+    auto& [id, offset] = *transfers.begin();
+    const auto* asset = frame.state.FindDict("assets")->FindList(id);
+    if (!asset || asset->size() != 4 || (*asset)[0] != "static" ||
+        !(*asset)[3].is_string()) {
+      return false;
+    }
+    const auto& data = (*asset)[3].GetString();
+    if (offset >= data.size()) {
+      return false;
+    }
+    size_t count = std::min(remaining, data.size() - offset);
+    chunks.Set(id, data.substr(offset, count));
+    offset += count;
+    remaining -= count;
+    if (offset == data.size()) {
+      transfers.erase(transfers.begin());
+    }
+  }
+  auto json = base::WriteJson(base::DictValue()
+                                  .Set("kind", "images")
+                                  .Set("view", view)
+                                  .Set("commit", commit)
+                                  .Set("chunks", std::move(chunks)));
+  return json && server.SendSnapshot(*json);
+}
+
 // Compare against what this socket actually sent, never the previous capture.
 // `order` is authoritative: absent layers and unreferenced assets retire now.
 std::string Update(const Frame& frame,
                    int commit,
                    const Frame* previous,
                    int base_id,
-                   int view) {
+                   int view,
+                   Transfers& transfers) {
   base::DictValue message;
   message.Set("view", view);
   message.Set("commit", commit);
@@ -135,8 +176,33 @@ std::string Update(const Frame& frame,
     }
   }
   base::DictValue assets;
-  for (auto [key, value] : *state.FindDict("assets")) {
-    if (!previous || !old.FindDict("assets")->contains(key)) {
+  const auto& live = *state.FindDict("assets");
+  std::erase_if(transfers,
+                [&](const auto& item) { return !live.contains(item.first); });
+  for (auto [key, value] : live) {
+    if (previous && old.FindDict("assets")->contains(key)) {
+      continue;
+    }
+    auto* asset = value.GetIfList();
+    // Only this attachment may introduce a pending transfer.
+    if (!asset || asset->empty() || (*asset)[0] == "pending") {
+      return {};
+    }
+    if ((*asset)[0] == "static") {
+      if (key.size() != 64 || asset->size() != 4 || !(*asset)[3].is_string()) {
+        return {};
+      }
+      int width = (*asset)[1].GetIfInt().value_or(0);
+      int height = (*asset)[2].GetIfInt().value_or(0);
+      if (width <= 0 || width > 1024 || height <= 0 || height > 1024 ||
+          (*asset)[3].GetString().size() !=
+              (size_t{4} * width * height + 2) / 3 * 4) {
+        return {};
+      }
+      assets.Set(key, base::ListValue().Append("pending").Append(width).Append(
+                          height));
+      transfers.emplace(key, 0);
+    } else {
       assets.Set(key, value.Clone());
     }
   }
@@ -159,20 +225,45 @@ void Stream(int socket, SessionServer& server) {
   pollfd fds[] = {{socket, POLLIN, 0}, {client->event.get(), POLLIN, 0}};
   std::shared_ptr<const Frame> previous;
   int base_id = 0;
-  while (HANDLE_EINTR(poll(fds, 2, -1)) > 0 && !client->closed) {
+  int view = 0;
+  Transfers transfers;
+  int in_flight_view = 0;
+  auto send_images = [&] {
+    if (in_flight_view || transfers.empty()) {
+      return true;
+    }
+    in_flight_view = view;
+    return SendImages(server, *previous, base_id, view, transfers);
+  };
+  while (!client->closed) {
+    const bool ready = !in_flight_view && !transfers.empty();
+    if (HANDLE_EINTR(poll(fds, 2, ready ? 0 : -1)) < 0) {
+      break;
+    }
     if (fds[0].revents) {
       auto json = server.ReadCommand();
-      if (!json || ++client->queued > 128) {
+      if (!json) {
         break;
       }
       auto command = base::JSONReader::ReadDict(*json, base::JSON_PARSE_RFC, 3);
-      if (!command ||
-          !ui->PostTask(FROM_HERE, base::BindOnce(&Dispatch, client,
-                                                  std::move(*command)))) {
+      if (command && command->FindString("op") &&
+          *command->FindString("op") == "imageAck") {
+        if (!in_flight_view || command->size() != 2 ||
+            command->FindInt("view") != in_flight_view) {
+          break;
+        }
+        in_flight_view = 0;
+      } else if (!command || ++client->queued > 128 ||
+                 !ui->PostTask(
+                     FROM_HERE,
+                     base::BindOnce(&Dispatch, client, std::move(*command)))) {
         break;
       }
     }
     if (!fds[1].revents) {
+      if (ready && !send_images()) {
+        break;
+      }
       continue;
     }
     eventfd_t updates;
@@ -191,22 +282,24 @@ void Stream(int socket, SessionServer& server) {
     if (next.destroyed) {
       break;
     }
-    if (next.reset || (previous && next.frame &&
-                       (previous->state.FindInt("width") !=
-                            next.frame->state.FindInt("width") ||
-                        previous->state.FindInt("height") !=
-                            next.frame->state.FindInt("height")))) {
+    if (next.reset || next.view != view ||
+        (previous && next.frame &&
+         (previous->state.FindInt("width") !=
+              next.frame->state.FindInt("width") ||
+          previous->state.FindInt("height") !=
+              next.frame->state.FindInt("height")))) {
       previous.reset();
+      transfers.clear();
       base_id = 0;
     }
     if (!next.frame) {
       continue;
     }
-    auto json =
-        Update(*next.frame, next.commit, previous.get(), base_id, next.view);
+    auto json = Update(*next.frame, next.commit, previous.get(), base_id,
+                       next.view, transfers);
     if (json.empty() || json.size() > kMaxSnapshotBytes) {
       next.frame = Unsupported();
-      json = Update(*next.frame, next.commit, nullptr, 0, next.view);
+      json = Update(*next.frame, next.commit, nullptr, 0, next.view, transfers);
     }
     if (!server.SendSnapshot(json)) {
       break;
@@ -217,10 +310,16 @@ void Stream(int socket, SessionServer& server) {
               << " view=" << next.view;
     if (next.frame->state.contains("error")) {
       previous.reset();
+      transfers.clear();
       base_id = 0;
     } else {
+      view = next.view;
       previous = std::move(next.frame);
       base_id = next.commit;
+      // Continuous paint must not starve a still-referenced image.
+      if (ready && !send_images()) {
+        break;
+      }
     }
   }
   client->closed = true;

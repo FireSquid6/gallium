@@ -919,7 +919,7 @@ void Picker::ShowState(BrowserState state) {
 }
 
 void Picker::ReadPage() {
-  // One read/raster in flight, independent of the writer. No wire ack.
+  // One read/raster in flight, independent of the writer.
   reader_->PostTaskAndReplyWithResult(
       FROM_HERE, base::BindOnce(&Connection::NextPage, connection_),
       base::BindOnce(&Picker::Present, weak_.GetWeakPtr()));
@@ -934,6 +934,18 @@ void Picker::Present(Update update) {
     Retry();
     return;
   }
+  if (auto* progress = std::get_if<ImageProgress>(&update)) {
+    Send("imageAck");
+    if (!connection_) {
+      return;
+    }
+    if (!progress->page) {
+      ReadPage();
+      return;
+    }
+    auto page = std::move(*progress->page);
+    update = std::move(page);
+  }
   if (auto* state = std::get_if<BrowserState>(&update)) {
     ShowState(std::move(*state));
   } else if (auto* clipboard = std::get_if<ClipboardText>(&update)) {
@@ -945,10 +957,10 @@ void Picker::Present(Update update) {
         render_status_ =
             u"Partial rendering — missing frames, images or glyphs shown in "
             u"gray.";
+      } else if (result->protected_images) {
+        render_status_ = u"Partial rendering — protected images hidden.";
       } else {
-        render_status_ = result->protected_images
-                             ? u"Partial rendering — protected images hidden."
-                             : u"";
+        render_status_ = result->pending_images ? u"Loading images…" : u"";
       }
       page_->ShowPage(*result);
     } else {

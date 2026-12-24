@@ -4,6 +4,7 @@
 
 #include "third_party/blink/renderer/core/paint/image_painter.h"
 
+#include "cc/trees/layer_tree_export.h"
 #include "third_party/blink/renderer/core/animation/css/css_image_animations.h"
 #include "third_party/blink/renderer/core/css/properties/longhands.h"
 #include "third_party/blink/renderer/core/display_lock/display_lock_utilities.h"
@@ -230,8 +231,17 @@ void ImagePainter::PaintIntoRect(GraphicsContext& context,
 
   scoped_refptr<Image> image =
       image_resource.GetImage(gfx::SizeF(dest_rect.size));
-  if (!image || image->IsNull())
+  if (!image || image->IsNull()) {
+    // Only Blink knows the reserved box before a generator exists.
+    if (cc::GetLayerTreeExport() && image_resource.CachedImage() &&
+        image_resource.CachedImage()->IsLoading() &&
+        IsA<HTMLImageElement>(layout_image_.GetNode())) {
+      pixel_snapped_dest_rect.Intersect(ToPixelSnappedRect(content_rect));
+      context.FillRect(gfx::RectF(pixel_snapped_dest_rect), Color::kLightGray,
+                       AutoDarkMode::Disabled());
+    }
     return;
+  }
 
   // Get the oriented source rect in order to correctly clip. We check the
   // default orientation first to avoid expensive transform operations.

@@ -56,8 +56,14 @@ struct ClipboardText {
 
 struct SessionDestroyed {};
 
-using Update =
-    std::variant<BrowserState, ClipboardText, PageResult, SessionDestroyed>;
+struct ImageProgress {
+  std::optional<PageResult> page;
+};
+using Update = std::variant<BrowserState,
+                            ClipboardText,
+                            PageResult,
+                            ImageProgress,
+                            SessionDestroyed>;
 
 // The selected view owns the only live render baseline.
 class BrowserStream {

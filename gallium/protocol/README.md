@@ -47,7 +47,7 @@ whitespace. At most 128 names; the complete list fits in one frame.
 
 | Request (tab-separated fields) | Reply |
 | --- | --- |
-| `hello`, `gallium/7`, build ID | `ready`, `gallium/7`, same ID; or `incompatible` then close |
+| `hello`, `gallium/8`, build ID | `ready`, `gallium/8`, same ID; or `incompatible` then close |
 | `list` | `names` followed by zero or more name fields |
 | `create`, name | `created`, `exists` or `full` |
 | `select`, name | `selected`, reconnect ID; or `missing` or `full` |
@@ -66,7 +66,7 @@ OpenSSH.
 After `selected`, each `SendSnapshot(json)` emits a normal `snapshot` tag
 frame followed by a four-byte unsigned big-endian length (1–2097152) and that
 many bytes of JSON. `ReadSnapshot()` bounds the length before allocating and
-sends no acknowledgment. Client `SendCommand(json)` → server `ReadCommand()`
+sends no framing acknowledgment. Client `SendCommand(json)` → server `ReadCommand()`
 uses just a four-byte unsigned big-endian length (1–131072) and that many bytes
 of JSON. Framing is independent of JSON validation. Close on framing failure.
 
@@ -88,7 +88,7 @@ state determines control. A `kind: "clipboard"` response echoes the positive
 The client ignores stale intents, including after blur, tab or control change.
 
 Commands use `op` plus the following fields, in addition to `view`. Except
-for `newTab`, `destroySession`, `selectTab`, `reset` and `takeover`, every
+for `newTab`, `destroySession`, `selectTab`, `reset`, `imageAck` and `takeover`, every
 command also carries the current `claim`. Check ownership, view and claim at
 dispatch. Drop stale commands even if the same attachment regains control.
 
@@ -141,6 +141,23 @@ renderable update must reset. Invalid updates close the connection.
   draws the whole image at full opacity with linear filtering. Every draw
   charges the full asset size, including repeated or cropped draws.
   On reset, supply every referenced asset. No page pixel payload exists.
+* Eligible static generator images outside masks/filters use `["pending",w,h]`
+  (ID hashes the **complete** `["static",w,h,base64RGBA]`). Charge dimensions
+  immediately. Validate the long draw as usual and paint light gray at the
+  same position, clip, alpha and order until verified. Animated images,
+  embedded glyphs and authorized media stay inline. Before a generator exists,
+  Blink paints a gray box for a loading `<img>` with reserved space.
+* `{"kind":"images","view":V,"commit":N,"chunks":{ID:base64Part,...}}`
+  appends in stream order to live pending IDs only (1–128 nonempty parts,
+  ≤65536 total payload bytes). N names the current paint, not a new commit.
+  Reject overrun, wrong view/commit, repeated completion or invalid digest,
+  encoding or length. Replay the **latest** layers when an asset completes.
+  Keep partial data only across deltas retaining its ID. Reset, unsupported,
+  selection and disconnect retire it with the baseline. While awaiting reset,
+  discard queued chunks but return their credit.
+* At most one image message per attachment is outstanding. `imageAck` with
+  that message's view returns its credit only; it cannot request assets or
+  change control. Service input and queued paint before another chunk.
 * `["shape",ID,ARGBhex,style,width,cap,join,miter,blend]` draws a path with
   SkPaint fill/stroke (0/1), cap/join (0–2), width and miter in [0,128].
   `["clipPath",ID,difference,antialias]` uses booleans. `["layer",alpha,blend]`

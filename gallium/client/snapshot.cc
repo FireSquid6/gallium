@@ -78,6 +78,8 @@ bool Color(const base::Value& value, SkPaint& paint) {
 struct Asset {
   SkPath path;
   sk_sp<SkImage> image;
+  SkISize dimensions = SkISize::MakeEmpty();
+  std::string pending;
   size_t cost = 0;
 };
 using Assets = std::map<std::string, Asset>;
@@ -136,18 +138,24 @@ bool DecodeAsset(const base::ListValue& data,
     return verbs && !verbs->empty() && verbs->size() <= remaining &&
            DecodePath(*verbs, even_odd, asset);
   }
-  if (data.size() != 4 || data[0] != "image") {
+  bool pending = data.size() == 3 && data[0] == "pending";
+  if (!pending && (data.size() != 4 || data[0] != "image")) {
     return false;
   }
   int width = data[1].GetIfInt().value_or(0);
   int height = data[2].GetIfInt().value_or(0);
-  const auto* encoded = data[3].GetIfString();
   if (width <= 0 || width > kMaxImageDimension || height <= 0 ||
-      height > kMaxImageDimension || !encoded) {
+      height > kMaxImageDimension) {
     return false;
   }
   size_t bytes = width * height * 4;
-  if (bytes > remaining || encoded->size() != (bytes + 2) / 3 * 4) {
+  asset.dimensions = SkISize::Make(width, height);
+  asset.cost = bytes;
+  if (pending) {
+    return bytes <= remaining;
+  }
+  const auto* encoded = data[3].GetIfString();
+  if (bytes > remaining || !encoded || encoded->size() != (bytes + 2) / 3 * 4) {
     return false;
   }
   auto rgba = base::Base64Decode(*encoded);
@@ -158,7 +166,6 @@ bool DecodeAsset(const base::ListValue& data,
                                 kUnpremul_SkAlphaType);
   asset.image = SkImages::RasterFromPixmapCopy(
       SkPixmap(info, rgba->data(), info.minRowBytes()));
-  asset.cost = bytes;
   return !!asset.image;
 }
 
@@ -172,6 +179,7 @@ struct Replay {
   size_t ops = kMaxPaintOps;
   bool protected_images = false;
   bool missing_content = false;
+  bool pending_images = false;
   size_t unique_verbs = 32768;
   size_t verbs = 131072;
   size_t image_bytes = 1024 * 1024;
@@ -220,14 +228,20 @@ struct Replay {
         if (!data || !DecodeAsset(*data, image, limit, asset)) {
           return nullptr;
         }
-        auto json = base::WriteJson(*data);
-        if (!json || base::HexEncodeLower(crypto::hash::Sha256(*json)) != *id) {
+        if ((*data)[0] != "pending") {
+          auto json = base::WriteJson(*data);
+          if (!json ||
+              base::HexEncodeLower(crypto::hash::Sha256(*json)) != *id) {
+            return nullptr;
+          }
+        } else if (id->find_first_not_of("0123456789abcdef") !=
+                   std::string::npos) {
           return nullptr;
         }
         ++introduced;
       }
     }
-    if (!!asset.image != image || asset.cost > remaining) {
+    if (asset.dimensions.isEmpty() == image || asset.cost > remaining) {
       return nullptr;
     }
     if (first && !image) {
@@ -487,7 +501,7 @@ bool Draw(SkCanvas& canvas,
   if (!asset) {
     return false;
   }
-  auto src = SkRect::Make(asset->image->dimensions());
+  auto src = SkRect::Make(asset->dimensions);
   auto filter = SkFilterMode::kLinear;
   auto mipmap = SkMipmapMode::kNone;
   auto constraint = SkCanvas::kStrict_SrcRectConstraint;
@@ -514,6 +528,15 @@ bool Draw(SkCanvas& canvas,
     src = subset;
     paint.setAlphaf(alpha);
     paint.setAntiAlias(op[13].GetBool());
+  }
+  if (!asset->image) {
+    if (replay.mask_depth || op.size() != 14) {
+      return false;
+    }
+    replay.pending_images = true;
+    paint.setColor(SkColorSetA(SK_ColorLTGRAY, paint.getAlpha()));
+    canvas.drawRect(rect, paint);
+    return true;
   }
   canvas.drawImageRect(asset->image, src, rect,
                        SkSamplingOptions(filter, mipmap), &paint, constraint);
@@ -570,6 +593,8 @@ struct Layer {
 }  // namespace
 
 struct RenderStream::State {
+  int width = 0;
+  int height = 0;
   std::vector<int> order;
   std::map<int, Layer> layers;
   Assets assets;
@@ -678,11 +703,75 @@ PageResult RenderStream::ApplyParsed(base::DictValue root, size_t bytes) {
   if (!state->Update(order, *layers)) {
     return invalid;
   }
-  SkBitmap bitmap;
-  if (!bitmap.tryAllocN32Pixels(width, height)) {
+  state->width = width;
+  state->height = height;
+  return Raster(std::move(state), *assets, bytes, layers->size(), base_id);
+}
+
+std::optional<PageResult> RenderStream::Images(int commit,
+                                               const base::DictValue& chunks) {
+  if (waiting_) {
+    return std::nullopt;
+  }
+  auto state = std::move(state_);
+  constexpr auto invalid = base::unexpected(PageError::kInvalid);
+  if (!state || commit != last_commit_ || chunks.empty() ||
+      chunks.size() > 128) {
     return invalid;
   }
-  Replay replay{raw_ref(state->assets), raw_ref(*assets), {}};
+  bool changed = false;
+  size_t remaining = kImageChunkBytes;
+  for (auto [id, value] : chunks) {
+    auto found = state->assets.find(id);
+    const auto* part = value.GetIfString();
+    if (found == state->assets.end() || !part || part->empty() ||
+        part->size() > remaining) {
+      return invalid;
+    }
+    remaining -= part->size();
+    auto& asset = found->second;
+    size_t expected = (asset.cost + 2) / 3 * 4;
+    if (asset.image || asset.dimensions.isEmpty() ||
+        asset.pending.size() + part->size() > expected) {
+      return invalid;
+    }
+    asset.pending.append(*part);
+    if (asset.pending.size() == expected) {
+      auto data = base::ListValue()
+                      .Append("static")
+                      .Append(asset.dimensions.width())
+                      .Append(asset.dimensions.height())
+                      .Append(std::move(asset.pending));
+      auto json = base::WriteJson(data);
+      if (!json || base::HexEncodeLower(crypto::hash::Sha256(*json)) != id) {
+        return invalid;
+      }
+      data[0] = base::Value("image");
+      if (!DecodeAsset(data, true, asset.cost, asset)) {
+        return invalid;
+      }
+      changed = true;
+    }
+  }
+  if (!changed) {
+    state_ = std::move(state);
+    return std::nullopt;
+  }
+  return Raster(std::move(state), {}, kImageChunkBytes - remaining, 0,
+                last_commit_);
+}
+
+PageResult RenderStream::Raster(std::unique_ptr<State> state,
+                                const base::DictValue& assets,
+                                size_t bytes,
+                                size_t changes,
+                                int base_id) {
+  constexpr auto invalid = base::unexpected(PageError::kInvalid);
+  SkBitmap bitmap;
+  if (!bitmap.tryAllocN32Pixels(state->width, state->height)) {
+    return invalid;
+  }
+  Replay replay{raw_ref(state->assets), raw_ref(assets), {}};
   {
     SkCanvas canvas(bitmap);
     canvas.clear(SK_ColorWHITE);
@@ -692,20 +781,20 @@ PageResult RenderStream::ApplyParsed(base::DictValue root, size_t bytes) {
       }
     }
   }
-  if (replay.introduced != assets->size()) {
+  if (replay.introduced != assets.size()) {
     return invalid;
   }
   state->assets = std::move(replay.used);
   fprintf(stderr,
           "gallium raster commit=%d bytes=%zu base=%d changes=%zu layers=%zu "
           "new_assets=%zu cached=%zu\n",
-          commit, bytes, base_id, layers->size(), state->layers.size(),
-          assets->size(), state->assets.size());
+          last_commit_, bytes, base_id, changes, state->layers.size(),
+          assets.size(), state->assets.size());
   state_ = std::move(state);
   waiting_ = false;
   bitmap.setImmutable();
-  return Page{commit, std::move(bitmap), replay.protected_images,
-              replay.missing_content};
+  return Page{last_commit_, std::move(bitmap), replay.protected_images,
+              replay.missing_content, replay.pending_images};
 }
 
 }  // namespace gallium
