@@ -135,6 +135,68 @@ mirrors and view transitions also need separate representations. No Viz
 aggregation or remote resource handles are implemented.
 Changes solely inside such external resources have no supported paint update.
 
+## Deploy a matching Linux pair
+
+Run [deploy.sh](../deploy.sh) from your **normal login**, not the isolated
+build HOME. It accepts a trusted, completed, non-component `--out`, not a
+source checkout. To produce one, start with a clean committed tree and the
+[baseline](../../GALLIUM_BUILD.md) workspace under exclusive ownership.
+Follow the [M1 build workflow](../../GALLIUM_M1_SMOKE.md#mirror-and-build),
+mirroring **all** changes relative to the pinned Chromium commit (review
+`git diff --name-status 403c7a6d1e95965897f43af8fd83f51db11316a7 HEAD`,
+including edits outside `gallium/`). Keep the baseline GN args and
+`root_extra_deps = [ "//gallium" ]`. Use a fresh ID, e.g. in the M1 shell
+`build_m1 "$(git rev-parse --short=12 HEAD)-${evidence##*/}" gallium`.
+Run the M1 tests. Don't change the output until deployment finishes.
+The script checks the explicit ID (10–128 ASCII letters, digits, `._-`,
+starting alphanumeric) in `args.gn`, generated buildflags and both binaries.
+This catches stale builds, not falsified provenance or reused IDs.
+
+```sh
+out=/data/gallium/workspace/src/out/Gallium
+gallium/deploy.sh --out "$out" --server me@browser --client local --restart
+# From a third machine, using the workstation's own SSH alias for the server:
+gallium/deploy.sh --out "$out" --server me@browser --client workstation \
+  --connect browser-from-workstation --restart --launch
+```
+
+- Both roles are required. `local` means this account, otherwise use an
+  OpenSSH alias or `user@host` (use aliases for ports/IPv6). Set up strict
+  noninteractive SSH trust and authentication first, including **client to
+  server**. No forwarding, key installation, sudo or sandbox changes.
+  `--connect` defaults to `--server`; set it explicitly for a local server
+  and remote client. Two local roles without `--connect` probe the bridge
+  directly; the picker still needs a working SSH destination.
+- Use unprivileged Linux accounts, Bash, GNU tar/coreutils, `ldd`, Python 3,
+  a working systemd user manager on the server and the sandbox/persistence
+  prerequisites below. Use the standard user unit path, a local home with
+  hard links and private install directories. Existing units must use the
+  documented paths and notify contract. Close old clients first.
+- Both `~/gallium` (server) and `~/.local/opt/gallium` (client) are staged,
+  SHA-256 checked and checked for missing libraries before interruption.
+  `--restart` **loses all live sessions**. Only runtime files are replaced;
+  profile, cache, existing unit and drop-ins stay in place. A missing unit
+  is installed, not enabled. The server is started even on first install.
+  The script verifies service state, socket ownership/modes and a `gallium/7`
+  hello from the client host. No session is selected or created.
+- `--launch` requests the native picker through the client's existing
+  Wayland systemd user environment. It neither injects display credentials
+  nor types a destination. A launch error after readiness does not undo
+  deployment. Process start isn't proof of a visible window.
+
+Install/start/probe failures attempt to restore both sets of files and the
+previous service activity. This isn't a distributed transaction or a profile
+backup. After a disconnect, power loss or failed rollback, confirm no deploy
+is running. On each host inspect the printed `.deploy.*` directory, its
+`SHA256SUMS`, `old/` and markers. Stop the service before restoring. For a
+completed upgrade, from each nonempty backup run
+`cp -a --remove-destination old/* ../` to restore previous files. Remove new runtime files
+with no backup (not the profile or cache). Remove the unit only if
+`created-unit` exists, then `systemctl --user daemon-reload`. Restart if
+`was-active` exists. Remove a stale `.deploy-lock` symlink only after checking
+its target. Prune backups manually once verified. Run `gallium/deploy_test.sh`
+for an isolated fake-host check, not a live smoke test.
+
 ## Stage manually (not part of connecting)
 
 Use the baseline's SSH account, library checks and runtime file list, replacing
