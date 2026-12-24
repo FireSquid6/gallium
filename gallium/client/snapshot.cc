@@ -631,13 +631,26 @@ struct RenderStream::State {
       auto* ops = change->FindList("ops");
       auto [entry, added] = layers.try_emplace(id);
       Layer& layer = entry->second;
+      auto suffix = change->FindInt("suffix");
       if ((!geometry && !ops) || (added && (!geometry || !ops)) ||
-          change->size() != 1u + !!geometry + !!ops) {
+          change->size() != 1u + !!geometry + !!ops + !!suffix) {
         return false;
       }
       if (geometry && (geometry->size() != layer.geometry.size() ||
                        !Coordinates(*geometry, layer.geometry, 0))) {
         return false;
+      }
+      if (suffix) {
+        const size_t count = static_cast<size_t>(*suffix);
+        if (!ops || *suffix <= 0 || count > layer.ops.size() ||
+            ops->size() + count > kMaxPaintOps) {
+          return false;
+        }
+        // Raster charges and validates the entire reconstructed list.
+        ops->reserve(ops->size() + count);
+        for (auto& op : base::span(layer.ops).last(count)) {
+          ops->Append(std::move(op));
+        }
       }
       if (ops) {
         layer.ops = std::move(*ops);

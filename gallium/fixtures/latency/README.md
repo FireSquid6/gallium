@@ -31,6 +31,24 @@ a new output directory. The helper stops the grid on completion. On failure
 inspect `last.png`, stop updates or close the **tab** (detaching leaves JS
 alive). Follow M4 cleanup, including destroying only your workspace.
 
+## Warm text scroll (separate from M9)
+
+Serve only `warm.html` on server loopback port 38795 as above. With a
+1264×601 page at scale 1, navigate to `http://127.0.0.1:38795/warm.html`
+and add `--warm` to the measurement command. This runs just the wheel loop
+on a 64 px root scroll range. Compare `ready.png`, `down.png` and (for even
+counts) restored `scroll.png` against a full-paint baseline. Alternate fresh
+baseline/candidate pairs and inspect the wire lengths, not just timings.
+
+`python3 -B gallium/server/scroll_test.py HOST BUILD_ID` uses a separate
+controller on that fixture. It reconstructs the text layer from each delta
+and compares commands and geometry to explicit full resets. The 26 lines
+stay in the same local coordinates. Visible-rect culling removes the first
+line going down and restores it going up. This is neither a layout change
+nor a geometry-only update: an unchanged suffix can be retained, but the
+omitted line must be sent again when it reappears. The second moving layer
+only changes geometry. No new glyph assets are needed.
+
 ## Interpretation
 
 - `adm control` sends real pointer, wheel and key events and captures local

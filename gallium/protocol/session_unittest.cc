@@ -263,7 +263,7 @@ TEST(SessionProtocolTest, RejectsMalformedOrSubstitutedReconnectIds) {
   for (const auto& value :
        {std::string(), std::string(32, 'A'), id + "a", std::string(32, 'b')}) {
     Buffer peer;
-    peer.input = Frame("ready\tgallium/8\ttest") + Frame("selected\t" + value);
+    peer.input = Frame("ready\tgallium/9\ttest") + Frame("selected\t" + value);
     SessionClient client(peer, "test");
     ASSERT_EQ(client.Handshake(), Status::kOk);
     EXPECT_EQ(client.Resume(id), Status::kProtocolError);
@@ -390,7 +390,7 @@ TEST(SessionProtocolTest, RequiresMatchingHandshakeBeforeTraffic) {
 TEST(SessionProtocolTest, RejectsOtherVersionAndMalformedRequests) {
   SessionDirectory directory;
   Buffer peer;
-  peer.input = Frame("hello\tgallium/7\ttest");
+  peer.input = Frame("hello\tgallium/8\ttest");
   SessionServer incompatible(peer, "test");
   EXPECT_EQ(incompatible.ServeOne(directory), Status::kIncompatible);
   EXPECT_EQ(peer.output, Frame("incompatible"));
@@ -398,11 +398,11 @@ TEST(SessionProtocolTest, RejectsOtherVersionAndMalformedRequests) {
   for (auto request :
        {"create\t", "create\ta\tb", "select\t\xff", "resume\tbad", "unknown"}) {
     Buffer bad;
-    bad.input = Frame("hello\tgallium/8\ttest") + Frame(request);
+    bad.input = Frame("hello\tgallium/9\ttest") + Frame(request);
     SessionServer server(bad, "test");
     ASSERT_EQ(server.ServeOne(directory), Status::kOk);
     EXPECT_EQ(server.ServeOne(directory), Status::kProtocolError);
-    EXPECT_EQ(bad.output, Frame("ready\tgallium/8\ttest"));
+    EXPECT_EQ(bad.output, Frame("ready\tgallium/9\ttest"));
   }
 }
 
@@ -437,21 +437,21 @@ TEST(SessionProtocolTest, RejectsInvalidLengthsBeforeReadingBody) {
 
 TEST(SessionProtocolTest, DistinguishesDisconnectFromInvalidReply) {
   Buffer truncated;
-  truncated.input = Frame("ready\tgallium/8\ttest");
+  truncated.input = Frame("ready\tgallium/9\ttest");
   truncated.input.pop_back();
   SessionClient disconnected(truncated, "test");
   EXPECT_EQ(disconnected.Handshake(), Status::kDisconnected);
 
   for (auto reply : {"names\t", "names\ta\ta", "names\t\xff", "created"}) {
     Buffer stream;
-    stream.input = Frame("ready\tgallium/8\ttest") + Frame(reply);
+    stream.input = Frame("ready\tgallium/9\ttest") + Frame(reply);
     SessionClient client(stream, "test");
     ASSERT_EQ(client.Handshake(), Status::kOk);
     auto result = client.List();
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), Status::kProtocolError);
     EXPECT_EQ(client.Create("later"), Status::kProtocolError);
-    EXPECT_EQ(stream.output, Frame("hello\tgallium/8\ttest") + Frame("list"));
+    EXPECT_EQ(stream.output, Frame("hello\tgallium/9\ttest") + Frame("list"));
   }
 }
 

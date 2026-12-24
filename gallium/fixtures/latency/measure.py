@@ -73,8 +73,8 @@ def run(args, connection):
     def save(name):
         screenshot.with_name(name + '.png').write_bytes(screenshot.read_bytes())
 
-    wait('fresh fixture', lambda state: state['step'] == (0, 96, 224) and
-         state['top'] == state['bottom'] == TEAL and state['grid'] == BACKGROUND)
+    wait('fresh fixture', lambda state: state['top'] == state['bottom'] == TEAL and
+         (args.warm or (state['step'] == (0, 96, 224) and state['grid'] == BACKGROUND)))
     save('ready')
     rpc('input.move', x=args.x + 160, y=args.y + 64)
     for number in range(1, args.count + 1):
@@ -83,7 +83,11 @@ def run(args, connection):
         measure('scroll', number, lambda: rpc('input.scroll', dx=0, dy=120 if down else -120),
                 lambda state: state[edge] == color)
         wait('scroll endpoint', lambda state: state['top'] == state['bottom'] == color)
+        if args.warm and number == 1:
+            save('down')
     save('scroll')
+    if args.warm:
+        return summarize(args.count, samples, captures, ('scroll',))
 
     def change():
         click(144)
@@ -113,12 +117,16 @@ def run(args, connection):
     click(304)
     wait('updates stopped', lambda state: state['grid'] == BACKGROUND)
 
+    summarize(args.count, samples, captures, ('scroll', 'click', 'typing', 'burst'))
+
+
+def summarize(count, samples, captures, kinds):
     summary = {'capture_ms': percentiles(captures)}
-    for kind in ('scroll', 'click', 'typing', 'burst'):
+    for kind in kinds:
         group = [sample for sample in samples if sample['kind'] == kind]
         summary[kind] = {key: percentiles([sample[key] for sample in group])
                          for key in ('upper_ms', 'injection_ms', 'final_capture_ms', 'polls')}
-    print(json.dumps(dict(count_each=args.count, summary=summary)))
+    print(json.dumps(dict(count_each=count, summary=summary)))
 
 
 if __name__ == '__main__':
@@ -128,6 +136,7 @@ if __name__ == '__main__':
     parser.add_argument('x', type=int, help='page origin X')
     parser.add_argument('y', type=int, help='page origin Y')
     parser.add_argument('--count', type=int, default=40)
+    parser.add_argument('--warm', action='store_true', help='warm.html root wheel only')
     args = parser.parse_args()
     if args.count < 1:
         parser.error('count must be positive')

@@ -130,6 +130,30 @@ bool SendImages(SessionServer& server,
   return json && server.SendSnapshot(*json);
 }
 
+// Visibility culling can add or remove leading lines without changing the
+// remaining layer-local commands. Compare only already composed, live paint.
+void SetPaint(base::DictValue& change,
+              const base::ListValue& ops,
+              const base::ListValue* prior) {
+  size_t suffix = 0;
+  while (prior && suffix < prior->size() && suffix < ops.size() &&
+         (*prior)[prior->size() - 1 - suffix] == ops[ops.size() - 1 - suffix]) {
+    ++suffix;
+  }
+  // A single short command can cost less than the suffix field.
+  if (suffix < 2) {
+    change.Set("ops", ops.Clone());
+    return;
+  }
+  base::ListValue prefix;
+  prefix.reserve(ops.size() - suffix);
+  for (size_t index = 0; index < ops.size() - suffix; ++index) {
+    prefix.Append(ops[index].Clone());
+  }
+  change.Set("ops", std::move(prefix));
+  change.Set("suffix", static_cast<int>(suffix));
+}
+
 // Compare against what this socket actually sent, never the previous capture.
 // `order` is authoritative: absent layers and unreferenced assets retire now.
 std::string Update(const Frame& frame,
@@ -162,13 +186,15 @@ std::string Update(const Frame& frame,
     const auto* prior =
         previous ? old.FindDict("layers")->FindDict(key) : nullptr;
     base::DictValue change;
-    for (const char* field : {"geometry", "ops"}) {
-      if (!prior || *prior->Find(field) != *layer.Find(field)) {
-        change.Set(field, layer.Find(field)->Clone());
-        (std::string_view(field) == "ops" ? paint : geometry)
-            .append(key)
-            .append(",");
-      }
+    if (!prior || *prior->Find("geometry") != *layer.Find("geometry")) {
+      change.Set("geometry", layer.Find("geometry")->Clone());
+      geometry.append(key).append(",");
+    }
+    const auto* old_ops = prior ? prior->FindList("ops") : nullptr;
+    const auto& ops = *layer.FindList("ops");
+    if (!old_ops || *old_ops != ops) {
+      SetPaint(change, ops, old_ops);
+      paint.append(key).append(",");
     }
     if (!change.empty()) {
       change.Set("id", *layer.FindInt("id"));

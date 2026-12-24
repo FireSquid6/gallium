@@ -177,7 +177,7 @@ gallium/deploy.sh --out "$out" --server me@browser --client workstation \
   `--restart` **loses all live sessions**. Only runtime files are replaced;
   profile, cache, existing unit and drop-ins stay in place. A missing unit
   is installed, not enabled. The server is started even on first install.
-  The script verifies service state, socket ownership/modes and a `gallium/8`
+  The script verifies service state, socket ownership/modes and a `gallium/9`
   hello from the client host. No session is selected or created.
 - `--launch` requests the native picker through the client's existing
   Wayland systemd user environment. It neither injects display credentials

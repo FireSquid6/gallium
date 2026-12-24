@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Warm root scroll</title>
+<link rel="icon" href="data:,">
+<style>
+  html { scrollbar-width: none; }
+  body { height: 665px; margin: 0; display: flow-root; background: #102238;
+         font: 20px/64px sans-serif; }
+  aside { width: 320px; height: 64px; margin: 32px; text-align: center; }
+  aside div { height: 64px; background: #16b6ac; }
+  aside div + div { background: #ffb435; }
+  pre { position: absolute; left: 480px; top: 20px; font: 16px/21px sans-serif;
+        color: white; will-change: transform; }
+</style>
+<aside><div>Scroll down</div><div>Scroll up</div></aside>
+<pre></pre>
+<script>
+  document.querySelector('pre').textContent =
+      'The quick brown fox jumps over the lazy dog, 0123456789.\n'.repeat(26);
+</script>

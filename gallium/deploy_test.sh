@@ -33,10 +33,10 @@ case $2 in
 esac
 if [[ $3 == '~/gallium/gallium_bridge' ]]; then
   [[ -x $HOME/gallium/gallium_bridge ]]
-  printf '\0\033hello\tgallium/8\trelease-001' >"$root/hello"
+  printf '\0\033hello\tgallium/9\trelease-001' >"$root/hello"
   cmp -n 29 "$root/hello" -
   if [[ -e $root/mismatch ]]; then exit 1; fi
-  printf '\0\033ready\tgallium/8\trelease-001'
+  printf '\0\033ready\tgallium/9\trelease-001'
   exit
 fi
 exec bash -c "$3"

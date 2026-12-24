@@ -423,6 +423,53 @@ TEST(SnapshotTest, LostAndForcedBaselinesDiscardInFlightDeltasUntilReset) {
   }
 }
 
+std::string PaintDelta(std::string_view fields) {
+  return base::StrCat({R"({"commit":2,"base":1,"width":960,"height":540,
+    "assets":{},"layers":[{"id":1,)",
+                       fields, "}]}"});
+}
+
+TEST(SnapshotTest, RetainedSuffixReplaysUnderNewClipAndTransform) {
+  const auto assets = base::StrCat({Id(kPath), ":", kPath});
+  const auto tail = base::StrCat(
+      {R"(["path",0,0,"FF00FF00",)", Id(kPath), R"(],["restore"])"});
+  RenderStream stream;
+  ASSERT_TRUE(
+      stream.Apply(Full(base::StrCat({kRed, R"(,["save"],)", tail}), assets))
+          .has_value());
+  constexpr std::string_view prefix =
+      R"(["save"],["clip",8,8,10,12],["matrix",1,0,0,1,4,5])";
+  auto actual = stream.Apply(
+      PaintDelta(base::StrCat({R"("suffix":2,"ops":[)", prefix, "]"})));
+  auto full =
+      RenderStream().Apply(Full(base::StrCat({prefix, ",", tail}), assets));
+  ASSERT_TRUE(actual.has_value());
+  ASSERT_TRUE(full.has_value());
+  EXPECT_EQ(actual->bitmap.getColor(10, 10), SK_ColorGREEN);
+  for (int y = 0; y < full->bitmap.height(); ++y) {
+    for (int x = 0; x < full->bitmap.width(); ++x) {
+      ASSERT_EQ(actual->bitmap.getColor(x, y), full->bitmap.getColor(x, y));
+    }
+  }
+}
+
+TEST(SnapshotTest, RejectsMalformedOrUnbalancedSuffix) {
+  for (auto fields : {R"("ops":[],"suffix":0)", R"("ops":[],"suffix":-1)",
+                      R"("ops":[],"suffix":3)", R"("ops":[],"suffix":1.5)",
+                      R"("ops":[],"suffix":1)",
+                      R"("geometry":[0,0,1,1,1,0,0,1,0,0,1,1,1],"suffix":2)"}) {
+    RenderStream stream;
+    ASSERT_TRUE(stream.Apply(Full(R"(["save"],["restore"])")).has_value());
+    EXPECT_EQ(stream.Apply(PaintDelta(fields)).error(), PageError::kInvalid);
+  }
+  EXPECT_EQ(RenderStream()
+                .Apply(R"({"commit":1,"base":0,"width":1,"height":1,
+    "order":[1],"assets":{},"layers":[{"id":1,"ops":[],"suffix":1,
+    "geometry":[0,0,1,1,1,0,0,1,0,0,1,1,1]}]})")
+                .error(),
+            PageError::kInvalid);
+}
+
 TEST(SnapshotTest, RejectsStaleCommitsAndMalformedLayerUpdates) {
   for (
       auto json :
@@ -507,7 +554,12 @@ TEST(SnapshotTest, BoundsUniqueAndExpandedVerbsSeparately) {
   auto op =
       base::StrCat({R"(["shape",)", Id(path), R"(,"ff000000",0,0,0,0,4,3])"});
   auto ops = base::StrCat({op, ",", op, ",", op, ",", op});
-  ASSERT_TRUE(RenderStream().Apply(Full(ops, assets)).has_value());
+  RenderStream stream;
+  ASSERT_TRUE(stream.Apply(Full(ops, assets)).has_value());
+  EXPECT_EQ(
+      stream.Apply(PaintDelta(base::StrCat({R"("suffix":4,"ops":[)", op, "]"})))
+          .error(),
+      PageError::kInvalid);
   EXPECT_EQ(RenderStream().Apply(Full(ops + "," + op, assets)).error(),
             PageError::kInvalid);
   auto clip = base::StrCat({R"(,["clipPath",)", Id(kPath), ",false,true]"});
@@ -655,6 +707,13 @@ TEST(SnapshotTest, BoundsSizeDepthAndRetainedOperationCount) {
     ops += R"(["save"],["restore"],)";
   }
   ops.pop_back();
+  RenderStream retained;
+  ASSERT_TRUE(retained.Apply(Full(ops)).has_value());
+  EXPECT_EQ(retained
+                .Apply(PaintDelta(
+                    base::StrCat({R"("suffix":8192,"ops":[)", kRed, "]"})))
+                .error(),
+            PageError::kInvalid);
   RenderStream stream;
   ASSERT_TRUE(stream.Apply(Full(ops)).has_value());
   EXPECT_EQ(

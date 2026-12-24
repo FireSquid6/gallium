@@ -47,7 +47,7 @@ whitespace. At most 128 names; the complete list fits in one frame.
 
 | Request (tab-separated fields) | Reply |
 | --- | --- |
-| `hello`, `gallium/8`, build ID | `ready`, `gallium/8`, same ID; or `incompatible` then close |
+| `hello`, `gallium/9`, build ID | `ready`, `gallium/9`, same ID; or `incompatible` then close |
 | `list` | `names` followed by zero or more name fields |
 | `create`, name | `created`, `exists` or `full` |
 | `select`, name | `selected`, reconnect ID; or `missing` or `full` |
@@ -125,8 +125,11 @@ renderable update must reset. Invalid updates close the connection.
 * `layers` contains changes keyed by `id`. A new layer needs both `geometry`
   and `ops`; otherwise omitted fields persist. Geometry is `[clipX,clipY,w,h,
   a,b,c,d,e,f,width,height,opacity]`: screen clip, affine transform (including
-  scroll), local bounds clip, then group alpha in [0,1]. Ops replace the whole
-  paint list and have balanced save/restore state per layer.
+  scroll), local bounds clip, then group alpha in [0,1]. `ops` replaces the
+  paint list. Only alongside `ops` on an existing layer, `suffix:N` appends
+  the last N commands of that same layer at `base` to the supplied prefix.
+  N must be a positive integer no larger than the old list. The reconstructed
+  list must balance save/restore and counts in full against all replay limits.
 * `assets` maps lowercase SHA-256 hex IDs of compact `base::WriteJson` values
   to `["image",width,height,base64RGBA]` (unpremultiplied), `["path",verbs]`
   (winding) or `["path",verbs,true]` (even-odd). Verbs are M/L/Q/C/Z plus
