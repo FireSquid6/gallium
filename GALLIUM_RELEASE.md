@@ -48,6 +48,51 @@ alone provides `nix develop` for release tools, **not** a preselected binary:
 the archive hash does not exist when tagging. Before the first release use
 [GALLIUM_BUILD.md](GALLIUM_BUILD.md) and the Gallium targets below.
 
+## Deploy the latest release
+
+From a trusted checkout, as a normal user:
+
+```sh
+gallium/deploy.sh --server me@browser --client local
+# If the client knows the server by another SSH name:
+gallium/deploy.sh --server me@browser --client workstation --connect browser-lan
+```
+
+Use `local` or a trusted OpenSSH alias / `user@host`. Configure noninteractive
+SSH and pin host keys first, including client → server. `--connect` names the
+server from the client. A local server or identical destinations use a direct
+server-side bridge probe unless `--connect` is given to test client SSH;
+the picker itself still uses SSH. Both hosts need private, trusted homes,
+Linux x86-64, Bash, coreutils, ldd, Python 3.8+, systemd 254+ user managers
+and the runtime libraries. Log in graphically on the client first. The machine
+running the script also needs curl and jq.
+
+The script resolves GitHub's latest public FireSquid6/gallium release once.
+No release means no target changes. SHA256SUMS detects corruption, not a
+compromised publisher. Both complete bundles are staged and checked under
+`~/.local/opt/gallium-releases/` before switching `~/.local/bin/gallium` and
+the server's `~/gallium/gallium_bridge` symlinks. Put `~/.local/bin` on PATH.
+It starts `gallium server` in `gallium-deploy.service`, checks notify readiness
+and the matching bridge handshake, then requests `gallium desktop` through the
+client user manager. Choose the host in the picker. Launch doesn't verify a
+visible window. No service is enabled at login.
+
+**Before repeating**, close the desktop and stop the transient server with
+`systemctl --user stop gallium.service` on the server (live sessions are lost).
+Wait for both transient units to unload. Never deploy concurrently. No existing
+unit is replaced. Failures can leave staged directories, switched links or a
+running server; inspect `journalctl --user -u gallium-deploy -u gallium`.
+Prune printed release directories manually only when no links or processes use them.
+
+**Migrating from provisioning:** inspect `systemctl --user cat gallium.service`
+and its drop-ins first. Only if you recognize your old Gallium unit and consent
+to losing live sessions, run `systemctl --user disable --now gallium.service`,
+move the unit and any drop-ins from `~/.config/systemd/user/` to a private backup,
+then `systemctl --user daemon-reload`. Back up the old `~/gallium/gallium_bridge`
+and any existing non-deploy CLI instead of overwriting them. Leave `~/gallium/`
+(including `profile/`) and the old `~/.local/opt/gallium` runtime intact.
+If another unit owns that name, stop here and use another account.
+
 ## Two ways to run a server
 
 * `gallium server [Chromium arguments...]` starts the **local** bundled binary
@@ -60,9 +105,9 @@ the archive hash does not exist when tagging. Before the first release use
   Use a trusted, private home directory. The command never installs a service,
   restarts an existing one or contacts another host.
 * For managed provisioning, use **the unpatched Linux archive**. From its
-  extracted root, `./provision/deploy.sh --out "$PWD" --server HOST --client local --restart`
+  extracted root, `./provision/provision.sh --out "$PWD" --server HOST --client local --restart`
   stages the matched pair and restarts the server. **All live sessions are lost.**
-  This is `gallium/deploy.sh` from the tag, not a wrapper around `gallium server`.
+  This is `gallium/provision.sh` from the tag, not a wrapper around `gallium server`.
   Stop any transient unit first. Read the tagged [deployment requirements and
   recovery steps](gallium/server/README.md) before running it. For an installed
   unit use `systemctl --user start gallium.service`, not `gallium server`.

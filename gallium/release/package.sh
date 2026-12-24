@@ -24,7 +24,7 @@ cp -L "$out"/{gallium_client,gallium_server,chrome_crashpad_handler,LICENSES.txt
   "$out"/{content_shell,headless_command_resources,headless_lib_data,headless_lib_strings}.pak "$bundle/"
 cp "$out/$flags" "$bundle/$flags"
 cp gallium/release/gallium LICENSE GALLIUM_RELEASE.md "$bundle/"
-cp gallium/deploy.sh "$bundle/provision/"
+cp gallium/provision.sh "$bundle/provision/"
 cp gallium/server/{gallium.service,gallium_bridge.py} "$bundle/provision/server/"
 cp gallium/protocol/session.cc "$bundle/provision/protocol/"
 printf '%s\n' "$build" > "$bundle/VERSION"

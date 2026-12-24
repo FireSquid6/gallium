@@ -11,7 +11,7 @@ case ${1-} in
 
 Desktop opens the connection picker. Server runs locally as a transient
 systemd user service and waits. Stop with systemctl --user stop gallium.service.
-For a persistent installation use provision/deploy.sh instead.'
+For a persistent installation use provision/provision.sh instead.'
     exit ;;
   --version)
     read -r version < "$dir/VERSION"

@@ -38,7 +38,7 @@ gn gen "$out" --fail-on-unused-args
 autoninja -C "$out" -j 32 gallium
 for suite in client server protocol; do "$out/gallium_${suite}_unittests"; done
 python3 gallium/server/bridge_test.py
-gallium/deploy_test.sh
+gallium/provision_test.sh
 gallium/release/test.sh
 python3 tools/licenses/licenses.py license_file --gn-out-dir "$out" --gn-target //gallium:gallium "$out/LICENSES.txt"
 gallium/release/package.sh "$out" "$GITHUB_REF_NAME" "$build" ../dist

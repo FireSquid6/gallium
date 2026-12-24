@@ -137,7 +137,8 @@ Changes solely inside such external resources have no supported paint update.
 
 ## Deploy a matching Linux pair
 
-Run [deploy.sh](../deploy.sh) from your **normal login**, not the isolated
+For the latest published CLI, use [deploy.sh](../../GALLIUM_RELEASE.md#deploy-the-latest-release).
+For local GN builds and persistent service provisioning, run [provision.sh](../provision.sh) from your **normal login**, not the isolated
 build HOME. It accepts a trusted, completed, non-component `--out`, not a
 source checkout. To produce one, start with a clean committed tree and the
 [baseline](../../GALLIUM_BUILD.md) workspace under exclusive ownership.
@@ -154,9 +155,9 @@ This catches stale builds, not falsified provenance or reused IDs.
 
 ```sh
 out=/data/gallium/workspace/src/out/Gallium
-gallium/deploy.sh --out "$out" --server me@browser --client local --restart
+gallium/provision.sh --out "$out" --server me@browser --client local --restart
 # From a third machine, using the workstation's own SSH alias for the server:
-gallium/deploy.sh --out "$out" --server me@browser --client workstation \
+gallium/provision.sh --out "$out" --server me@browser --client workstation \
   --connect browser-from-workstation --restart --launch
 ```
 
@@ -194,7 +195,7 @@ completed upgrade, from each nonempty backup run
 with no backup (not the profile or cache). Remove the unit only if
 `created-unit` exists, then `systemctl --user daemon-reload`. Restart if
 `was-active` exists. Remove a stale `.deploy-lock` symlink only after checking
-its target. Prune backups manually once verified. Run `gallium/deploy_test.sh`
+its target. Prune backups manually once verified. Run `gallium/provision_test.sh`
 for an isolated fake-host check, not a live smoke test.
 
 ## Stage manually (not part of connecting)

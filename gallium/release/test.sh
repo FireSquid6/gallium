@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Test the extracted archive without opening a display or contacting systemd.
 set -euo pipefail
+repo=$PWD
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 export HOME="$root/test home" XDG_RUNTIME_DIR=$root/run PATH=$root/bin:$PATH
@@ -30,14 +31,14 @@ cat > "$root/bin/systemctl" <<'SH'
 #!/usr/bin/env bash
 echo "${UNIT_STATE:-not-found}"
 SH
-chmod +x "$out"/gallium_* "$root/bin"/*
+chmod +x "$out/chrome_crashpad_handler" "$out"/gallium_* "$root/bin"/*
 GITHUB_REPOSITORY=example/gallium gallium/release/package.sh "$out" v1.2.3 v1.2.3-fixture "$root"
 cd "$root"
 sha256sum -c SHA256SUMS
 for file in *.tar.gz; do tar -xzf "$file"; done
 bundle=$root/gallium-v1.2.3-linux-x86_64
 [[ $(jq -r .sha256 gallium-v1.2.3-flake/release.json) == "$(sha256sum < "$bundle.tar.gz" | cut -d' ' -f1)" ]]
-[[ -x $bundle/provision/deploy.sh && -f $bundle/provision/server/gallium.service && -f $bundle/provision/server/gallium_bridge.py ]]
+[[ -x $bundle/provision/provision.sh && -f $bundle/provision/server/gallium.service && -f $bundle/provision/server/gallium_bridge.py ]]
 ln -s "$bundle/gallium" bin/gallium
 [[ $(gallium --help) == *desktop*server* ]]
 [[ $(gallium --version) == 'Gallium v1.2.3-fixture' ]]
@@ -46,3 +47,4 @@ ln -s "$bundle/gallium" bin/gallium
 [[ $(gallium desktop 'a b' '') == 'gallium_client:2<a b><>' ]]
 [[ $(gallium server '--flag=a b' "\$HOME") == "gallium_server:3<--user-data-dir=$HOME/gallium/profile><--flag=a b><\$HOME>" ]]
 if UNIT_STATE=loaded gallium server; then exit 1; fi
+"$repo/gallium/deploy_test.sh" "$root"

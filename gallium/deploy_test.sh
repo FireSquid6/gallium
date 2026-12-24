@@ -1,116 +1,115 @@
 #!/usr/bin/env bash
-# Copyright 2026 The Chromium Authors
-# Use of this source code is governed by a BSD-style license that can be
-# found in the LICENSE file.
+# Run via release/test.sh to use its real packaged fixture.
 set -euo pipefail
 script=$(cd "$(dirname "$0")" && pwd)/deploy.sh
+if (($# == 0)); then exec "${script%/*}/release/test.sh"; fi
+export fixture=$1
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
-export root HOME=$root/desktop PATH=$root/bin:$PATH
-out="$root/build output"
-server=$root/box/gallium
-client=$HOME/.local/opt/gallium
-unit=$root/box/.config/systemd/user/gallium.service
-mkdir -p "$root/bin" "$server/profile" "$client" "$out/gen/gallium/protocol"
-echo 'gallium_build_id = "release-001"' >"$out/args.gn"
-echo '#define BUILDFLAG_INTERNAL_GALLIUM_BUILD_ID() ("release-001")' >"$out/gen/gallium/protocol/buildflags.h"
-for file in gallium_{server,client} chrome_crashpad_handler icudtl.dat snapshot_blob.bin \
-  v8_context_snapshot.bin libEGL.so libGLESv2.so libvk_swiftshader.so libvulkan.so.1 \
-  vk_swiftshader_icd.json headless_{command_resources,lib_data,lib_strings}.pak content_shell.pak; do
-  echo "release-001 $file" >"$out/$file"
-done
-chmod +x "$out"/gallium_* "$out/chrome_crashpad_handler"
-
+export root HOME="$root/client home" PATH=$root/bin:$PATH XDG_RUNTIME_DIR=$root/run
+mkdir "$root/bin" "$HOME" "$root/server"
+cat >"$root/bin/curl" <<'SH'
+#!/usr/bin/env bash
+set -eu
+url=${!#}
+echo "$url" >>"$root/urls"
+case $url in
+  https://api.github.com/repos/FireSquid6/gallium/releases/latest)
+    [[ ${FAIL-} != missing ]] || exit 22
+    echo '{"tag_name":"v1.2.3"}' ;;
+  https://github.com/FireSquid6/gallium/releases/download/v1.2.3/SHA256SUMS) cat "$fixture/SHA256SUMS" ;;
+  https://github.com/FireSquid6/gallium/releases/download/v1.2.3/gallium-v1.2.3-linux-x86_64.tar.gz)
+    if [[ ${FAIL-} == checksum ]]; then echo corrupt; else cat "$fixture/${url##*/}"; fi ;;
+  *) exit 1 ;;
+esac
+SH
 cat >"$root/bin/ssh" <<'SH'
 #!/usr/bin/env bash
 set -eu
-[[ $* == *'-oBatchMode=yes -oStrictHostKeyChecking=yes -oUpdateHostKeys=no'* ]]
+[[ $* == *'-oBatchMode=yes -oStrictHostKeyChecking=yes'* ]]
 while [[ $1 != -- ]]; do shift; done
-case $2 in
-  me@box) export HOME=$root/box ;;
-  desktop) export HOME=$root/desktop ;;
-  *) exit 1 ;;
+[[ $2 == me@box || $2 == lan ]]
+export HOME=$root/server
+case $3 in
+  '~/gallium/gallium_bridge')
+    [[ $2 == lan && -x $HOME/gallium/gallium_bridge ]]
+    [[ ${FAIL-} != handshake ]] || exit 1
+    exec python3 -c 'import sys
+stream = sys.stdin.buffer
+size = stream.read(2)
+hello = stream.read(int.from_bytes(size, "big"))
+assert hello.startswith(b"hello\tgallium/") and hello.endswith(b"\tv1.2.3-fixture")
+sys.stdout.buffer.write(size + b"ready" + hello[5:])' ;;
+  *) exec bash -c "$3" ;;
 esac
-if [[ $3 == '~/gallium/gallium_bridge' ]]; then
-  [[ -x $HOME/gallium/gallium_bridge ]]
-  printf '\0\033hello\tgallium/9\trelease-001' >"$root/hello"
-  cmp -n 29 "$root/hello" -
-  if [[ -e $root/mismatch ]]; then exit 1; fi
-  printf '\0\033ready\tgallium/9\trelease-001'
-  exit
-fi
-exec bash -c "$3"
-SH
-cat >"$root/bin/systemctl" <<'SH'
-#!/usr/bin/env bash
-set -eu
-echo "$*" >>"$root/events"
-case $2 in
-  show-environment) echo WAYLAND_DISPLAY=wayland-0 ;;
-  show)
-    if [[ $3 == --property=LoadState ]]; then
-      if [[ -f $HOME/.config/systemd/user/gallium.service ]]; then echo loaded; else echo not-found; fi
-    elif [[ -e $root/active ]]; then echo active; else echo inactive; fi ;;
-  daemon-reload) ;;
-  stop) rm -f "$root/active" ;;
-  start)
-    if [[ -e $root/fail && $(<"$HOME/gallium/gallium_server") != old ]]; then exit 1; fi
-    touch "$root/active" ;;
-  is-active) test -e "$root/active" ;;
-  *) exit 1 ;;
-esac
-SH
-cat >"$root/bin/stat" <<'SH'
-#!/usr/bin/env bash
-if [[ $3 == */server.sock ]]; then echo "$UID:600:socket"; else echo "$UID:700:directory"; fi
 SH
 cat >"$root/bin/ldd" <<'SH'
 #!/usr/bin/env bash
-if [[ $1 == new/gallium_client && -e $root/missing ]]; then echo 'libmissing.so => not found'; fi
+if [[ ${FAIL-} == deps && $HOME != "$root/server" ]]; then echo 'libtest => not found'; fi
 SH
-cat >"$root/bin/mv" <<'SH'
+cat >"$root/bin/systemctl" <<'SH'
 #!/usr/bin/env bash
-if [[ $2 == new/headless_lib_data.pak && -e $root/partial ]]; then exit 1; fi
-PATH=${PATH#*:} exec mv "$@"
+case $* in
+  *LoadState*) if [[ -e $root/active ]]; then echo loaded; else echo not-found; fi ;;
+  *Type*) echo notify ;;
+  *show-environment*) echo WAYLAND_DISPLAY=wayland-1 ;;
+  *is-active*) [[ -e $root/active ]] ;;
+  *) exit 1 ;;
+esac
 SH
 cat >"$root/bin/systemd-run" <<'SH'
 #!/usr/bin/env bash
-[[ $* == *"$HOME/.local/opt/gallium/gallium_client --ozone-platform=wayland" ]] && touch "$root/launched"
+set -eu
+if [[ $* == *--unit=gallium.service* ]]; then
+  [[ $* == *--service-type=notify* && $HOME == "$root/server" ]]
+  if [[ ${FAIL-} != notify ]]; then touch "$root/active"; fi
+  exit
+fi
+while [[ $1 != -- ]]; do shift; done
+shift
+[[ $1 == "$HOME/.local/bin/gallium" ]]
+echo "$2" >>"$root/launched"
+exec "$@"
 SH
-chmod +x "$root/bin/"*
-
-reject() {
-  if "$@" >"$root/log" 2>&1; then echo "unexpected success: $*" >&2; exit 1; fi
-}
-deploy=("$script" --out "$out" --server me@box --client local)
+chmod +x "$root/bin"/*
+deploy=("$script" --server me@box --client local --connect lan)
+reject() { if "$@" >"$root/error" 2>&1; then echo 'unexpected success' >&2; exit 1; fi; }
+reject "${deploy[@]}" --server bad
+reject "$script" --server '-oProxyCommand=x' --client local
+[[ ! -e $root/urls ]]
+FAIL=missing reject "${deploy[@]}"
+grep -q 'latest public' "$root/error"
+FAIL=checksum reject "${deploy[@]}"
+grep -q 'checksum mismatch' "$root/error"
+[[ ! -e $root/server/.local && ! -e $HOME/.local ]]
+bad=$root/bad
+mkdir "$bad"
+archive=gallium-v1.2.3-linux-x86_64.tar.gz
+(cd "$bad" && tar czf "$archive" -C "$fixture" SHA256SUMS && sha256sum "$archive" >SHA256SUMS)
+fixture=$bad reject "${deploy[@]}"
+grep -q 'unexpected archive member' "$root/error"
+mkdir -p "$root/server/gallium"
+echo keep >"$root/server/gallium/gallium_bridge"
 reject "${deploy[@]}"
-reject "${deploy[@]}" --restart --client 'bad;host'
-touch "$root/missing"
-reject "${deploy[@]}" --restart
-grep -q 'libmissing' "$root/log"
-[[ ! -e $unit && ! -e $root/active ]]
-rm "$root/missing"
-
-echo keep >"$server/profile/data"
-touch "$root/fail"
-reject "${deploy[@]}" --restart
-[[ ! -e $unit && ! -e $server/gallium_server && ! -e $client/gallium_client ]]
-rm "$root/fail"
-"${deploy[@]}" --restart --client desktop --launch
-[[ -e $root/active && -e $root/launched && -e $unit ]]
-[[ -e $client/content_shell.pak && ! -e $server/content_shell.pak ]]
-[[ -e $server/headless_lib_data.pak && ! -e $client/headless_lib_data.pak ]]
-for file in "$server/gallium_server" "$server/gallium_bridge" "$client/gallium_client" "$unit"; do
-  echo old >"$file"
+grep -q 'move existing' "$root/error"
+[[ $(<"$root/server/gallium/gallium_bridge") == keep ]]
+rm "$root/server/gallium/gallium_bridge"
+FAIL=deps reject "${deploy[@]}"
+grep -q 'missing runtime libraries' "$root/error"
+[[ ! -e $root/server/.local/bin/gallium && ! -e $HOME/.local/bin/gallium ]]
+FAIL=notify reject "${deploy[@]}"
+grep -q 'server not ready' "$root/error"
+FAIL=handshake reject "${deploy[@]}"
+grep -q 'handshake failed' "$root/error"
+[[ $(<"$root/launched") == $'server\nserver' ]]
+rm "$root/active" "$root/launched" "$root/urls"
+touch "$root/server/gallium/profile/keep"
+"${deploy[@]}"
+[[ $(wc -l <"$root/urls") == 3 && $(<"$root/launched") == $'server\ndesktop' ]]
+for home in "$HOME" "$root/server"; do
+  [[ -L $home/.local/bin/gallium && $("$home/.local/bin/gallium" --version) == 'Gallium v1.2.3-fixture' ]]
 done
-for failure in partial fail mismatch; do
-  touch "$root/$failure"
-  reject "${deploy[@]}" --restart
-  grep -q 'Rolling back server' "$root/log"
-  [[ -e $root/active && $(<"$server/profile/data") == keep ]]
-  for file in "$server/gallium_server" "$server/gallium_bridge" "$client/gallium_client" "$unit"; do
-    [[ $(<"$file") == old ]]
-  done
-  rm "$root/$failure"
-done
-echo 'Deployment tests passed'
+[[ -f $root/server/gallium/profile/keep ]]
+cmp "$root/server/gallium/gallium_bridge" "$fixture/gallium-v1.2.3-linux-x86_64/provision/server/gallium_bridge.py"
+reject "${deploy[@]}"
+grep -q 'existing gallium.service' "$root/error"
