@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Gallium isolated child omission</title>
+<style>
+  body { margin: 32px; background: #122040; color: white; font: 20px/32px sans-serif; }
+  button { font: inherit; }
+  main { position: absolute; top: 128px; left: 32px; width: 320px; height: 152px;
+         overflow: hidden; background: #506080; }
+  main + main { left: 400px; }
+  iframe { display: block; border: 0; transform: translate(16px, 8px); }
+  aside { position: absolute; left: 240px; top: 232px; width: 144px; line-height: 40px;
+          background: #ffbd40; color: #122040; text-align: center; }
+</style>
+<header>Parent · 127.0.0.1</header>
+<button id="update">Update left</button>
+<button id="fail">Block left</button>
+<button id="restore">Restore left</button>
+<button id="sibling">Update right</button>
+<button id="toggle">Remove left</button>
+<main><iframe title="Left" src="http://localhost:38785/child.html" width="360" height="224"></iframe></main>
+<main><iframe title="Right" src="http://localhost:38785/child.html" width="360" height="224"></iframe></main>
+<aside>Parent on top</aside>
+<script>
+  const [left, right] = document.querySelectorAll('iframe');
+  const send = (frame, action) => frame.contentWindow.postMessage(action, 'http://localhost:38785');
+  for (const action of ['update', 'fail', 'restore']) {
+    document.getElementById(action).onclick = () => send(left, action);
+  }
+  document.querySelector('#sibling').onclick = () => send(right, 'update');
+  document.querySelector('#toggle').onclick = event => {
+    if (left.isConnected) left.remove();
+    else document.querySelector('main').append(left);
+    event.target.textContent = left.isConnected ? 'Remove left' : 'Reinsert left';
+    for (const action of ['update', 'fail', 'restore']) {
+      document.getElementById(action).disabled = !left.isConnected;
+    }
+  };
+</script>

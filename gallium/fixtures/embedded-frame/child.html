@@ -14,8 +14,13 @@
   if (nested) document.querySelector('header').textContent = 'Leaf · 127.0.0.1';
   let revision = 0;
   window.onmessage = event => {
-    if (event.source !== parent || event.origin !== parentOrigin ||
-        event.data !== 'update') return;
-    document.querySelector('div').textContent = `Revision ${++revision}`;
+    if (event.source !== parent || event.origin !== parentOrigin) return;
+    if (event.data === 'update') {
+      document.querySelector('div').textContent = `Revision ${++revision}`;
+    } else if (event.data === 'fail') {
+      document.body.style.backgroundImage = 'radial-gradient(red, blue)';
+    } else if (event.data === 'restore') {
+      document.body.style.backgroundImage = 'none';
+    }
   };
 </script>

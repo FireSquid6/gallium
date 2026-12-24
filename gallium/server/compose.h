@@ -17,6 +17,8 @@ namespace gallium {
 struct Frame {
   int source;
   base::DictValue state;
+  // Only the encoder's exact unsupported response, never a validation failure.
+  bool explicitly_unsupported = false;
 };
 
 inline constexpr int kMaxFrameHops = 2;
@@ -26,6 +28,8 @@ struct ChildFrame {
   viz::SurfaceId parent;
   raw_ptr<const Frame> frame;
   base::flat_map<int, viz::SurfaceId> slots;
+  int width = 0;
+  int height = 0;
 };
 
 bool ValidViewport(const base::DictValue& value);

@@ -113,6 +113,71 @@ TEST_F(ComposeTest, RequiresExactBrowserEdgeAtEveryHop) {
   EXPECT_TRUE(compose()->state.contains("error"));
 }
 
+TEST_F(ComposeTest, OnlyKnownCurrentEmptySlotsCanBeOmitted) {
+  ChildFrame edge{main, nullptr, {}, 40, 30};
+  auto compose = [&] {
+    return Compose(main, root, {{1, surface}}, {{surface, edge}});
+  };
+  auto pending = compose();
+  auto* paint = pending->state.FindListByDottedPath("layers.1.ops");
+  ASSERT_TRUE(paint);
+  EXPECT_EQ(*paint, base::ListValue().Append(base::ListValue()
+                                                 .Append("missing-frame")
+                                                 .Append(0)
+                                                 .Append(0)
+                                                 .Append(40)
+                                                 .Append(30)));
+  EXPECT_TRUE(root.state.FindListByDottedPath("layers.1.ops")->empty());
+  edge.frame = &child;
+  auto present = compose();
+  ASSERT_FALSE(present->state.contains("error"));
+  EXPECT_NE(pending->state, present->state);
+  Frame unsupported{2, base::DictValue().Set("error", "unsupported"), true};
+  edge.frame = &unsupported;
+  EXPECT_EQ(compose()->state, pending->state);
+  edge.frame = &child;
+  EXPECT_EQ(compose()->state, present->state);
+
+  auto invalid = Unsupported();
+  edge.frame = invalid.get();
+  EXPECT_TRUE(compose()->state.contains("error"));
+  edge.frame = nullptr;
+  edge.parent = leaf;
+  EXPECT_TRUE(compose()->state.contains("error"));
+  edge.parent = main;
+  edge.width = 41;
+  EXPECT_TRUE(compose()->state.contains("error"));
+  edge.width = 40;
+  edge.slots = {{1, leaf}};
+  EXPECT_TRUE(compose()->state.contains("error"));
+  edge.slots.clear();
+  auto* geometry = root.state.FindListByDottedPath("layers.1.geometry");
+  (*geometry)[4] = base::Value(0);
+  EXPECT_TRUE(compose()->state.contains("error"));
+  (*geometry)[4] = base::Value(1);
+  auto* occupied = root.state.FindListByDottedPath("layers.1.ops");
+  occupied->Append(base::ListValue().Append("save"));
+  occupied->Append(base::ListValue().Append("restore"));
+  EXPECT_TRUE(compose()->state.contains("error"));
+  EXPECT_FALSE(ValidFrame(pending->state));
+}
+
+TEST_F(ComposeTest, NestedOmissionStillRequiresExactGeneration) {
+  ChildFrame middle{main, &child, {{1, leaf}}};
+  ChildFrame pending{surface, nullptr, {}, 40, 30};
+  auto compose = [&] {
+    return Compose(main, root, {{1, surface}},
+                   {{surface, middle}, {leaf, pending}});
+  };
+  auto result = compose();
+  const auto* paint = result->state.FindListByDottedPath("layers.1.ops");
+  ASSERT_TRUE(paint);
+  ASSERT_EQ(paint->size(), 8u);
+  EXPECT_EQ((*paint)[5].GetList()[0], "missing-frame");
+  middle.slots.at(1) = viz::SurfaceId({1, 3}, {1, 2, token});
+  EXPECT_TRUE(compose()->state.contains("error"));
+}
+
 TEST_F(ComposeTest, ChargesNestedGroupsAndOffscreenWork) {
   Frame grandchild = Example();
   auto* paint = grandchild.state.FindListByDottedPath("layers.1.ops");

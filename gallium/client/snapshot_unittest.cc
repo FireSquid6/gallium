@@ -424,6 +424,32 @@ TEST(SnapshotTest, ProtectedCropAllowsOpacityButNeverAnEnclosingMask) {
   EXPECT_EQ(RenderStream().Apply(Full(mask)).error(), PageError::kInvalid);
 }
 
+TEST(SnapshotTest, IsolatedMissingFrameTracksRetainedPaint) {
+  RenderStream stream;
+  auto page = stream.Apply(Full(base::StrCat(
+      {kRed,
+       R"(,["layer",1,3],["clip",10,10,15,15],["missing-frame",0,0,30,30],["restore"])"})));
+  ASSERT_TRUE(page.has_value());
+  EXPECT_TRUE(page->missing_content);
+  EXPECT_FALSE(page->protected_images);
+  EXPECT_EQ(page->bitmap.getColor(15, 15), SK_ColorLTGRAY);
+  EXPECT_EQ(page->bitmap.getColor(5, 5), SK_ColorRED);
+  page = stream.Apply(R"({"commit":2,"base":1,"width":960,"height":540,
+                         "assets":{},"layers":[]})");
+  ASSERT_TRUE(page.has_value());
+  EXPECT_TRUE(page->missing_content);
+  page = stream.Apply(R"({"commit":3,"base":2,"width":960,"height":540,
+    "assets":{},"layers":[{"id":1,"ops":[["rect",0,0,80,80,"ffff0000"]]}]})");
+  ASSERT_TRUE(page.has_value());
+  EXPECT_FALSE(page->missing_content);
+  EXPECT_EQ(page->bitmap.getColor(15, 15), SK_ColorRED);
+  for (auto op : {R"(["missing-frame",0,0,0,10])",
+                  R"(["invert"],["missing-frame",0,0,10,10],["restore"])",
+                  R"(["layer",1,6],["missing-frame",0,0,10,10],["restore"])"}) {
+    EXPECT_EQ(RenderStream().Apply(Full(op)).error(), PageError::kInvalid);
+  }
+}
+
 TEST(SnapshotTest, ProtectedImageWarningFollowsRetainedPaint) {
   RenderStream stream;
   auto page = stream.Apply(

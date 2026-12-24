@@ -428,11 +428,11 @@ bool Draw(SkCanvas& canvas,
     return true;
   }
   if ((name == "protected-image" || name == "budget-image" ||
-       name == "missing-glyph") &&
+       name == "missing-glyph" || name == "missing-frame") &&
       op.size() == 5 && !rect.isEmpty()) {
     if (replay.mask_depth ||
-        (name != "protected-image" && !replay.layer_depths.empty() &&
-         replay.layer_depths.back() > floor)) {
+        (name != "protected-image" && name != "missing-frame" &&
+         !replay.layer_depths.empty() && replay.layer_depths.back() > floor)) {
       return false;
     }
     replay.protected_images |= name == "protected-image";

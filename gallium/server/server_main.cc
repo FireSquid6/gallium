@@ -254,13 +254,16 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
       return;
     }
     auto state = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC, 12);
-    if (!state || !ValidFrame(*state)) {
+    const bool unsupported =
+        slots.empty() && json == R"({"error":"unsupported"})";
+    if (!state || (!unsupported && !ValidFrame(*state))) {
       Publish(receivers_.current_context(), surface, Unsupported(), {}, 0);
       return;
     }
-    Publish(receivers_.current_context(), surface,
-            std::make_shared<const Frame>(commit, std::move(*state)), slots,
-            json.size());
+    Publish(
+        receivers_.current_context(), surface,
+        std::make_shared<const Frame>(commit, std::move(*state), unsupported),
+        slots, json.size());
   }
 
  private:

@@ -5,6 +5,7 @@
 #include "gallium/server/compose.h"
 
 #include <algorithm>
+#include <cmath>
 #include <set>
 #include <vector>
 
@@ -45,6 +46,13 @@ bool ValidFrame(const Dict& state) {
         !layer->FindList("ops") || !layer->FindList("geometry") ||
         layer->FindList("geometry")->size() != 13) {
       return false;
+    }
+    // Only the browser can attest that a frame slot is isolated.
+    for (const auto& item : *layer->FindList("ops")) {
+      const auto* op = item.GetIfList();
+      if (op && !op->empty() && (*op)[0] == "missing-frame") {
+        return false;
+      }
     }
     for (const auto& value : *layer->FindList("geometry")) {
       if (!value.is_double() && !value.is_int()) {
@@ -96,10 +104,44 @@ bool Balanced(const List& ops, bool opacity, size_t& groups) {
   return depth == 0;
 }
 
+bool ValidSlot(const Dict& slot) {
+  const auto& geometry = *slot.FindList("geometry");
+  for (size_t index = 0; index < geometry.size(); ++index) {
+    const double limit = index >= 4 && index < 8 ? 128 : 262144;
+    if (std::abs(geometry[index].GetDouble()) > limit) {
+      return false;
+    }
+  }
+  return slot.FindList("ops")->empty() && geometry[2].GetDouble() >= 0 &&
+         geometry[3].GetDouble() >= 0 && geometry[12].GetDouble() >= 0 &&
+         geometry[12].GetDouble() <= 1 &&
+         geometry[4].GetDouble() * geometry[7].GetDouble() !=
+             geometry[5].GetDouble() * geometry[6].GetDouble();
+}
+
+bool MarkMissing(Dict& slot, const ChildFrame& child) {
+  const auto& bounds = *slot.FindList("geometry");
+  if (!child.slots.empty() || child.width <= 0 || child.width > 2048 ||
+      child.height <= 0 || child.height > 2048 ||
+      bounds[10].GetIfInt() != child.width ||
+      bounds[11].GetIfInt() != child.height) {
+    return false;
+  }
+  slot.FindList("ops")->Append(List()
+                                   .Append("missing-frame")
+                                   .Append(0)
+                                   .Append(0)
+                                   .Append(child.width)
+                                   .Append(child.height));
+  VLOG(1) << "gallium partial frame: "
+          << (child.frame ? "unsupported" : "pending");
+  return true;
+}
+
 bool AppendChild(Dict& slot, const Dict& child) {
   const auto& bounds = *slot.FindList("geometry");
   auto& ops = *slot.FindList("ops");
-  if (!ops.empty() || bounds[10].GetIfInt() != child.FindInt("width") ||
+  if (bounds[10].GetIfInt() != child.FindInt("width") ||
       bounds[11].GetIfInt() != child.FindInt("height")) {
     return false;
   }
@@ -230,13 +272,20 @@ struct Composition {
     for (const auto& [id, surface] : slots) {
       auto* slot = state.FindDict("layers")->FindDict(base::NumberToString(id));
       auto found = children->find(surface);
-      if (!slot || !surface.is_valid() || found == children->end() ||
-          found->second.parent != parent || !used.insert(surface).second) {
+      if (!slot || !ValidSlot(*slot) || !surface.is_valid() ||
+          found == children->end() || found->second.parent != parent ||
+          !used.insert(surface).second) {
         VLOG(1) << "gallium missing or invalid direct frame edge";
         return false;
       }
       const auto& child = found->second;
-      if (!child.frame || !ValidFrame(child.frame->state) ||
+      if (!child.frame || child.frame->explicitly_unsupported) {
+        if (!MarkMissing(*slot, child)) {
+          return false;
+        }
+        continue;
+      }
+      if (!ValidFrame(child.frame->state) ||
           !WithinBudget(child.frame->state, false)) {
         return false;
       }

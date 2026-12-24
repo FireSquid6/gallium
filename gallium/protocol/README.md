@@ -153,6 +153,12 @@ renderable update must reset. Invalid updates close the connection.
   have a contained source crop or enclosing SrcOver opacity groups, never
   a mask. Other placeholders require no enclosing paint group. The client
   draws gray boxes and reports partial rendering while retained.
+* `["missing-frame",0,0,w,h]` is a browser-generated gray rectangle covering
+  one authenticated child slot while its capture is pending or explicitly
+  unsupported. It inherits clips, transforms and SrcOver opacity, never a
+  mask or filter. It carries no frame identity or previous paint. The client
+  reports partial rendering while the command is retained; a normal ops
+  replacement or layer removal clears it.
 * Per replay: 8192 ops, 4096 incoming assets, save depth 64, 32768 unique path verbs, 131072
   expanded verbs, 1 MiB RGBA (each dimension at most 1024), counting repeated
   draws even on cache hits. Up to eight nested groups and 32 Mi pixels of

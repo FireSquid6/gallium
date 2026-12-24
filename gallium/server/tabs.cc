@@ -121,7 +121,7 @@ class Tab final : public content::WebContentsObserver {
   void Render(const Client& client, bool reset);
   void Update(std::shared_ptr<const Frame> frame);
   void Receive(Host* host, Capture capture);
-  void Refresh();
+  void Refresh(Host* deleted = nullptr);
   void Copy(const Client& client, int intent, bool cut);
   void Release(const Client& client);
 
@@ -332,40 +332,49 @@ void Tab::Receive(Host* host, Capture capture) {
   Refresh();
 }
 
-void Tab::Refresh() {
+void Tab::Refresh(Host* deleted) {
   auto* main = web_contents()->GetPrimaryMainFrame();
   std::map<viz::SurfaceId, ChildFrame> children;
   bool ambiguous = false;
   std::set<content::GlobalRenderFrameHostId> live;
   size_t bytes = 0;
   main->ForEachRenderFrameHost([&](Host* host) {
+    if (host == deleted || ambiguous) {
+      return;
+    }
     const auto surface = Current(host);
     if (!surface.is_valid() || !InScope(host, main)) {
       return;
     }
     auto found = captures_.find(host->GetGlobalId());
-    if (found == captures_.end() || surface != found->second.surface) {
-      // The previous child size may never have produced a Viz ACK. Push the
-      // latest browser-owned properties even if its old export was discarded.
-      if (host != main) {
-        Widget::From(host->GetRenderWidgetHost())
-            ->SynchronizeVisualPropertiesIgnoringPendingAck();
-      }
+    const bool current =
+        found != captures_.end() && surface == found->second.surface;
+    if (current) {
+      live.insert(found->first);
+      bytes += found->second.bytes;
+    }
+    if (host == main) {
       return;
     }
-    const auto& capture = found->second;
-    live.insert(found->first);
-    bytes += capture.bytes;
-    if (host != main && Widget::From(host->GetRenderWidgetHost())
-                                ->GetView()
-                                ->GetDeviceScaleFactor() == 1) {
-      auto parent = Current(EmbeddingRoot(host));
-      ambiguous |=
-          !children
-               .emplace(surface,
-                        ChildFrame{parent, capture.frame.get(), capture.slots})
-               .second;
+    auto* widget = Widget::From(host->GetRenderWidgetHost());
+    if (!current) {
+      // The previous child size may never have produced a Viz ACK.
+      widget->SynchronizeVisualPropertiesIgnoringPendingAck();
     }
+    auto* child_view = widget->GetView();
+    if (!child_view || child_view->GetDeviceScaleFactor() != 1 ||
+        Current(host) != surface) {
+      return;
+    }
+    auto size = child_view->GetCompositorViewportPixelSize();
+    ChildFrame child{
+        Current(EmbeddingRoot(host)), nullptr, {}, size.width(), size.height()};
+    if (current) {
+      child.frame = found->second.frame.get();
+      child.slots = found->second.slots;
+    }
+    ambiguous = children.size() >= 128 ||
+                !children.emplace(surface, std::move(child)).second;
   });
   std::erase_if(captures_,
                 [&](const auto& item) { return !live.contains(item.first); });
@@ -389,8 +398,9 @@ void Tab::Refresh() {
 }
 
 void Tab::RenderFrameDeleted(Host* host) {
-  if (captures_.erase(host->GetGlobalId())) {
-    Refresh();
+  // A pending widget can already have a visible placeholder without a capture.
+  if (captures_.erase(host->GetGlobalId()) || host->GetParent()) {
+    Refresh(host);
   }
 }
 

@@ -7,7 +7,7 @@ python3 -u -m http.server 38785 --bind 127.0.0.1 --directory gallium/fixtures/em
 ```
 
 After the listening message, launch a fresh browser with `--site-per-process`
-(on the server for Gallium, also use `--vmodule=tabs=1` for this test). Open `http://127.0.0.1:38785/` at 100% zoom.
+(on the server for Gallium, also use `--vmodule=tabs=1,compose=1` for this test). Open `http://127.0.0.1:38785/` at 100% zoom.
 Keep the literal hosts: `http://localhost:38785/child.html` is a different
 site despite using the same listener. No security exceptions are needed.
 
@@ -56,6 +56,21 @@ titles or logs. Coordinates are CSS pixels from the content viewport origin.
    **Reinsert middle** restores both frames at Revision 0. Return to `/`
    and require the original direct-child fixture at Revision 0.
 
+8. Open `http://127.0.0.1:38785/partial.html` wide. Two green children
+   should reach Revision 0. The log can show `partial frame: pending` before
+   the first matching export; this transition is also tested without timing
+   dependencies in `OnlyKnownCurrentEmptySlotsCanBeOmitted`.
+9. **Update left** to Revision 1, then **Block left**. The child uses an
+   unsupported radial gradient. Require `partial frame: unsupported`, a
+   **Partial rendering** status, and gray replacing only the left green
+   rectangle. No child text, old green, or red strip may remain there. The
+   parent label must still cross the gray edge. **Update right** twice; the
+   right revision must advance to 2 without affecting the gray slot. Reset
+   with Ctrl+Shift+R; verify the same partial page and status at `base=0`.
+10. **Restore left**: green Revision 1 and no partial warning. Block again,
+    then **Remove left**: only slate remains under the label; the warning
+    clears. **Reinsert left**: green Revision 0. The right stays at 2.
+
 Stop the fixture with Ctrl-C. Run `out/Gallium/gallium_server_unittests`
 for generation, clip containment and aggregate budget checks. This checks
 ordinary embedding, not provider challenges or cross-frame input.
@@ -64,7 +79,8 @@ Gallium resolves up to two direct widget edges in the live primary tree.
 The browser matches the authenticated renderer and exact LocalSurfaceId
 (token and both sequences) to one widget, then supplies its FrameSinkId.
 At each hop the private slot's range end must match a direct child of the
-embedding widget. Missing, stale, deeper or mismatched contributions fail
-closed; a fresh matching
-export restores the view. The initial scope is DSF 1, matching bounds and
+embedding widget. A pending or explicitly unsupported capture can leave a
+marked gray slot only if the live child viewport also matches. Missing,
+stale, deeper or mismatched edges fail closed; a fresh matching export
+restores the view. The initial scope is DSF 1, matching bounds and
 ordinary flat layers. No surface IDs or page pixels go to the client.

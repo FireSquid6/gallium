@@ -121,8 +121,11 @@ can occupy an empty flat `kSurface` slot up to two widget hops below the
 primary frame. The browser matches the exporting process and exact live
 LocalSurfaceId to one widget. Each slot must name a current direct widget
 child in that tab by full SurfaceId, with matching dimensions at DSF 1.
-Only paint and assets enter the wire state. Missing edges, deeper nesting
-and budget overflow fail visibly. Per tab, at most 129 captures and 4 MiB of
+Only paint and assets enter the wire state. If an authenticated widget's
+capture is pending or explicitly unsupported, the browser can mark just
+its empty slot gray after checking the live compositor viewport. Missing
+edges, invalid captures or geometry, deeper nesting and aggregate budget
+overflow still fail the entire composition. Per tab, at most 129 captures and 4 MiB of
 capture JSON are retained; the final 129-layer and 2 MiB limits apply to the
 whole tree. The browser bounds group and shadow work by the enclosing root
 layer clips; the client independently charges actual device clips.
