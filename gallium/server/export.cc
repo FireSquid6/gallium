@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <deque>
 #include <map>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -44,16 +46,22 @@
 #include "gallium/protocol/session.h"
 #include "gallium/server/export.mojom.h"
 #include "mojo/public/cpp/bindings/shared_remote.h"
+#include "third_party/skia/include/codec/SkPngRustDecoder.h"
 #include "third_party/skia/include/core/SkBlurTypes.h"
 #include "third_party/skia/include/core/SkColorFilter.h"
+#include "third_party/skia/include/core/SkFont.h"
+#include "third_party/skia/include/core/SkFourByteTag.h"
 #include "third_party/skia/include/core/SkImage.h"
 #include "third_party/skia/include/core/SkImageFilter.h"
 #include "third_party/skia/include/core/SkPath.h"
 #include "third_party/skia/include/core/SkPathBuilder.h"
 #include "third_party/skia/include/core/SkPixmap.h"
+#include "third_party/skia/include/core/SkStream.h"
+#include "third_party/skia/include/core/SkTypeface.h"
 #include "third_party/skia/include/utils/SkNoDrawCanvas.h"
 #include "third_party/skia/src/core/SkMaskFilterBase.h"  // nogncheck
-#include "third_party/skia/src/shaders/SkShaderBase.h"   // nogncheck
+#include "third_party/skia/src/ports/fontations/src/ffi.rs.h"
+#include "third_party/skia/src/shaders/SkShaderBase.h"  // nogncheck
 #include "ui/gfx/geometry/skia_conversions.h"
 // Pinned Skia: the public Iter does not distinguish horizontal from full
 // positioning, so its experimental point buffer is unsafe for shaped runs.
@@ -674,6 +682,77 @@ class Encoder {
     return true;
   }
 
+  bool BitmapGlyph(const SkFont& font, SkGlyphID id, SkPoint origin) {
+    // Only a single CBDT strike is independent of the eventual device scale.
+    const auto* face = font.getTypeface();
+    constexpr auto kCblc = SkSetFourByteTag('C', 'B', 'L', 'C');
+    constexpr std::array<uint8_t, 8> kSingleStrike = {0, 3, 0, 0, 0, 0, 0, 1};
+    std::array<uint8_t, 8> header;
+    if (!face || font.getScaleX() != 1 || font.getSkewX() != 0 ||
+        font.isEmbolden() || !std::isfinite(font.getSize()) ||
+        font.getSize() <= 0 ||
+        face->getTableData(kCblc, 0, header.size(), header.data()) !=
+            header.size() ||
+        header != kSingleStrike ||
+        !face->getTableSize(SkSetFourByteTag('C', 'B', 'D', 'T')) ||
+        face->getTableSize(SkSetFourByteTag('s', 'b', 'i', 'x')) ||
+        face->getTableSize(SkSetFourByteTag('E', 'B', 'L', 'C')) ||
+        face->getTableSize(SkSetFourByteTag('C', 'O', 'L', 'R'))) {
+      return false;
+    }
+
+    // The Fontations reference, glyph and PNG all borrow the stream's bytes.
+    int index = 0;
+    auto stream = face->openExistingStream(&index);
+    if (!stream || index < 0 || !stream->getMemoryBase() ||
+        stream->getLength() > 32 * 1024 * 1024) {
+      return false;
+    }
+    const auto* data = static_cast<const uint8_t*>(stream->getMemoryBase());
+    auto ref =
+        fontations_ffi::make_font_ref({data, stream->getLength()}, index);
+    if (!fontations_ffi::font_ref_is_valid(*ref)) {
+      return false;
+    }
+    auto glyph = fontations_ffi::bitmap_glyph(*ref, id, font.getSize());
+    const auto png = fontations_ffi::png_data(*glyph);
+    const auto& metrics = fontations_ffi::bitmap_metrics(*glyph);
+    if (png.empty() || png.size() > 1024 * 1024 - glyph_png_bytes_ ||
+        metrics.ppem_y <= 0 || metrics.ppem_x != metrics.ppem_y ||
+        metrics.placement_origin_bottom_left || metrics.flip_horizontal) {
+      return false;
+    }
+    glyph_png_bytes_ += png.size();
+    auto codec = SkPngRustDecoder::Decode(
+        std::make_unique<SkMemoryStream>(png.data(), png.size()), nullptr);
+    if (!codec || codec->isAnimated() != SkCodec::IsAnimated::kNo) {
+      return false;
+    }
+    const auto size = codec->dimensions();
+    if (size.isEmpty() || size.width() > 1024 || size.height() > 1024) {
+      return false;
+    }
+    const float scale = font.getSize() / metrics.ppem_y;
+    const auto dst =
+        SkRect::MakeXYWH(origin.x() + scale * metrics.inner_bearing_x,
+                         origin.y() - scale * metrics.inner_bearing_y,
+                         scale * size.width(), scale * size.height());
+    const auto info =
+        SkImageInfo::Make(size, kRGBA_8888_SkColorType, kUnpremul_SkAlphaType,
+                          SkColorSpace::MakeSRGB());
+    if (!dst.isFinite() || dst.isEmpty() ||
+        info.computeMinByteSize() > 1024 * 1024 - image_bytes_) {
+      return false;
+    }
+    image_bytes_ += info.computeMinByteSize();
+    std::vector<uint8_t> pixels(info.computeMinByteSize());
+    SkCodec::Options options;
+    options.fMaxDecodeMemory = 1024 * 1024;
+    return codec->getPixels(info, pixels.data(), info.minRowBytes(),
+                            &options) == SkCodec::kSuccess &&
+           ImageAsset(info, dst, pixels);
+  }
+
   template <typename Text>
   bool Glyphs(const Text& text) {
     if (!text.blob) {
@@ -699,7 +778,10 @@ class Encoder {
                                                : positions[index * 2 + 1])};
         auto path = run.font().getPath(ids[index]);
         if (!path) {
-          // SkFont::getPath already disables embedded bitmaps and hinting.
+          if (text.flags.getAlphaf() == 1 &&
+              BitmapGlyph(run.font(), ids[index], origin)) {
+            continue;
+          }
           const auto bounds = run.font().getBounds(ids[index], nullptr);
           if (!bounds.isEmpty() &&
               !Placeholder("missing-glyph", bounds.makeOffset(origin),
@@ -1090,6 +1172,7 @@ class Encoder {
   size_t glyphs_ = 0;
   size_t images_ = 0;
   size_t image_bytes_ = 0;
+  size_t glyph_png_bytes_ = 0;
   ImageFrames frames_;
 };
 
