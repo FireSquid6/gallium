@@ -509,6 +509,7 @@ DownloadItemImpl::DownloadItemImpl(DownloadItemImplDelegate* delegate,
       allow_auto_open_after_completion_(info.allow_auto_open_after_completion)
 #endif  // BUILDFLAG(IS_ANDROID)
 {
+  request_info_.single_response = info.save_info->write_limit > 0;
   request_info_.fetched_via_service_worker = info.fetched_via_service_worker;
   request_info_.is_non_get_method =
       !info.method.empty() &&
@@ -1464,7 +1465,7 @@ void DownloadItemImpl::SimulateErrorForTesting(DownloadInterruptReason reason) {
 ResumeMode DownloadItemImpl::GetResumeMode() const {
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
 
-  if (request_info_.is_non_get_method) {
+  if (request_info_.is_non_get_method || request_info_.single_response) {
     return ResumeMode::INVALID;
   }
 

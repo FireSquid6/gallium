@@ -66,6 +66,22 @@ authentication and an already trusted host key. No multiplex reuse, agent or
 port forwarding, or service startup. Session names are protocol data, never
 command arguments.
 
+## Small files
+
+A click or key on the controlled HTTP(S) page can open Chromium's native
+Linux chooser. Check the site shown before selecting a file. A single ordinary
+HTML file input accepts a local regular file up to 64 KiB. Gallium sends the
+contents and a restricted display name (otherwise `upload.bin`), not its path.
+No directory, multiple selection, symlink traversal or File System Access API.
+
+For a supported same-origin `<a download>` (1–65,536 bytes), choose a **new**
+local filename. Gallium ignores site-suggested names, never overwrites or
+opens files, and publishes only complete mode-0600 files. This requires a
+local filesystem supporting `O_TMPFILE` and `linkat`, and `/proc/self/fd`.
+Unsupported destinations and unavailable dialogs fail closed. Downloads are
+untrusted; this headless embedder does not provide Chrome Safe Browsing.
+See [the fixture](../fixtures/file-transfer/README.md) for checks and limits.
+
 ## Checks
 
 Once the targets are reachable from GN, use the [baseline](../../GALLIUM_BUILD.md)

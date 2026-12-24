@@ -27,6 +27,7 @@
 #include "gallium/client/audio.h"
 #include "gallium/client/browser.h"
 #include "gallium/client/input.h"
+#include "gallium/client/local_file.h"
 #include "gallium/client/snapshot.h"
 #include "gallium/client/ssh_stream.h"
 #include "gallium/protocol/session.h"
@@ -40,6 +41,9 @@
 #include "ui/color/color_id.h"
 #include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/gfx/image/image_skia.h"
+#include "ui/shell_dialogs/select_file_dialog.h"
+#include "ui/shell_dialogs/select_file_policy.h"
+#include "ui/shell_dialogs/selected_file_info.h"
 #include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/background.h"
 #include "ui/views/controls/button/md_text_button.h"
@@ -54,6 +58,7 @@
 #include "ui/views/view.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_delegate.h"
+#include "url/origin.h"
 
 namespace gallium {
 namespace {
@@ -416,6 +421,7 @@ BEGIN_METADATA(PageView)
 END_METADATA
 
 class Picker final : public views::View,
+                     public ui::SelectFileDialog::Listener,
                      public views::TabbedPaneListener,
                      public views::TextfieldController {
   METADATA_HEADER(Picker, views::View)
@@ -451,6 +457,17 @@ class Picker final : public views::View,
   void TabSelectedAt(int index) override;
   void Close(std::u16string_view message);
 
+  void FileEvent(FileMessage message);
+  void FileSelected(const ui::SelectedFileInfo& file, int index) override;
+  void FileSelectionCanceled() override;
+  void ClearFile();
+  void Uploaded(int id, std::optional<base::DictValue> fields);
+  void Saved(bool ok);
+  scoped_refptr<ui::SelectFileDialog> dialog_;
+  base::TimeTicks gesture_;
+  int file_id_ = 0;
+  int file_size_ = 0;
+  base::FilePath save_path_;
   BrowserState state_;
   AudioPlayback audio_;
   int video_layer_ = 0;
@@ -529,6 +546,7 @@ Picker::Picker(views::WidgetDelegate& window) {
 }
 
 Picker::~Picker() {
+  ClearFile();
   if (connection_) {
     connection_->Shutdown();
   }
@@ -763,6 +781,10 @@ void Picker::Send(std::string_view op, base::DictValue fields) {
       op == "cut" || op == "paste") {
     fields.Set("presented", page_->presented());
   }
+  auto* type = fields.FindString("type");
+  if ((op == "mouse" || op == "key") && type && *type == "down") {
+    gesture_ = base::TimeTicks::Now();
+  }
   bool move = op == "mouse" && *fields.FindString("type") == "move";
   auto json = EncodeCommand(state_, op, std::move(fields));
   if (!json) {
@@ -787,6 +809,9 @@ void Picker::Send(std::string_view op, base::DictValue fields) {
   if (op == "reset" || op == "selectTab" || op == "navigate" ||
       op == "closeTab" || op == "newTab" || op == "destroySession" ||
       op == "reload" || op == "back" || op == "forward") {
+    if (op != "reset") {
+      ClearFile();
+    }
     video_layer_ = 0;
     audio_.Stop();
   }
@@ -868,6 +893,7 @@ void Picker::Close(std::u16string_view message) {
 }
 
 void Picker::ClearWork() {
+  ClearFile();
   video_layer_ = 0;
   audio_.Stop();
   pending_.clear();
@@ -904,6 +930,9 @@ void Picker::ShowState(BrowserState state) {
   }
   bool changed = state_.view != state.view;
   bool authority_changed = changed || state.claim != state_.claim;
+  if (authority_changed || state.url != state_.url) {
+    ClearFile();
+  }
   if (authority_changed) {
     video_layer_ = 0;
     audio_.Stop();
@@ -957,6 +986,113 @@ void Picker::ShowState(BrowserState state) {
   }
 }
 
+void Picker::ClearFile() {
+  if (dialog_) {
+    dialog_->ListenerDestroyed();
+    dialog_.reset();
+  }
+  file_id_ = 0;
+  save_path_.clear();
+  gesture_ = {};
+}
+
+void Picker::FileEvent(FileMessage message) {
+  if (message.action == "cancel") {
+    if (file_id_ == message.id) {
+      ClearFile();
+      status_->SetText(u"Transfer cancelled.");
+    }
+    return;
+  }
+  if (message.action == "data") {
+    if (file_id_ != message.id || save_path_.empty() ||
+        file_size_ != message.size) {
+      return;
+    }
+    auto path = std::move(save_path_);
+    ClearFile();
+    base::ThreadPool::PostTaskAndReplyWithResult(
+        FROM_HERE, {base::MayBlock()},
+        base::BindOnce(&SaveDownload, std::move(path),
+                       std::move(message.bytes)),
+        base::BindOnce(&Picker::Saved, weak_.GetWeakPtr()));
+    return;
+  }
+  GURL url(state_.url);
+  if (file_id_ || !GetWidget()->IsActive() || gesture_.is_null() ||
+      base::TimeTicks::Now() - gesture_ > base::Seconds(5) ||
+      !url.SchemeIsHTTPOrHTTPS() ||
+      url::Origin::Create(url).Serialize() != message.origin) {
+    Send("file",
+         base::DictValue().Set("id", message.id).Set("action", "cancel"));
+    return;
+  }
+  gesture_ = {};
+  file_id_ = message.id;
+  file_size_ = message.size;
+  using Dialog = ui::SelectFileDialog;
+  dialog_ = Dialog::Create(this, nullptr);
+  if (!dialog_) {
+    FileSelectionCanceled();
+    return;
+  }
+  std::u16string title =
+      file_size_ ? u"Save new file from " : u"Upload one file to ";
+  title += base::UTF8ToUTF16(message.origin);
+  status_->SetText(title);
+  dialog_->SelectFile(
+      file_size_ ? Dialog::SELECT_SAVEAS_FILE : Dialog::SELECT_OPEN_FILE, title,
+      {}, nullptr, 0, {}, GetWidget()->GetNativeWindow());
+}
+
+void Picker::FileSelectionCanceled() {
+  int id = file_id_;
+  ClearFile();
+  if (id) {
+    status_->SetText(u"File chooser cancelled or unavailable.");
+    Send("file", base::DictValue().Set("id", id).Set("action", "cancel"));
+  }
+}
+
+void Picker::FileSelected(const ui::SelectedFileInfo& file, int) {
+  if (!file_id_ || !dialog_ || !file.local_path.IsAbsolute() ||
+      file.local_path != file.file_path) {
+    FileSelectionCanceled();
+    return;
+  }
+  dialog_.reset();
+  if (file_size_) {
+    save_path_ = file.local_path;
+    Send("file", base::DictValue().Set("id", file_id_).Set("action", "save"));
+    return;
+  }
+  base::ThreadPool::PostTaskAndReplyWithResult(
+      FROM_HERE, {base::MayBlock()},
+      base::BindOnce(&ReadUpload, file.local_path),
+      base::BindOnce(&Picker::Uploaded, weak_.GetWeakPtr(), file_id_));
+}
+
+void Picker::Uploaded(int id, std::optional<base::DictValue> fields) {
+  if (id != file_id_) {
+    return;
+  }
+  if (!fields) {
+    FileSelectionCanceled();
+    status_->SetText(
+        u"Choose a readable regular file up to 64 KiB, without symlinks.");
+    return;
+  }
+  ClearFile();
+  fields->Set("id", id);
+  Send("file", std::move(*fields));
+}
+
+void Picker::Saved(bool ok) {
+  status_->SetText(
+      ok ? u"File saved."
+         : u"Save failed. Choose a new local file without symlinks.");
+}
+
 void Picker::ReadPage() {
   // One read/raster in flight, independent of the writer.
   reader_->PostTaskAndReplyWithResult(
@@ -971,6 +1107,13 @@ void Picker::Present(Update update) {
   }
   if (!writer_) {
     Retry();
+    return;
+  }
+  if (auto* file = std::get_if<FileMessage>(&update)) {
+    FileEvent(std::move(*file));
+    if (connection_) {
+      ReadPage();
+    }
     return;
   }
   if (auto* packet = std::get_if<AudioPacket>(&update)) {

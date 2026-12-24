@@ -48,6 +48,14 @@ struct BrowserState {
   std::vector<Tab> tabs;
 };
 
+struct FileMessage {
+  int id;
+  std::string action;
+  int size;
+  std::string origin;
+  std::string bytes;
+};
+
 struct ClipboardText {
   int view;
   int intent;
@@ -68,6 +76,7 @@ struct ImageProgress {
 using Update = std::variant<BrowserState,
                             AudioPacket,
                             ClipboardText,
+                            FileMessage,
                             PageResult,
                             ImageProgress,
                             SessionDestroyed>;
@@ -84,6 +93,8 @@ class BrowserStream {
  private:
   int view_ = 0;
   int claim_ = 0;
+  int last_file_id_ = 0;
+  int download_size_ = 0;
   int64_t audio_ticks_ = 0;
   std::unique_ptr<RenderStream> render_;
 };

@@ -195,7 +195,16 @@ class CONTENT_EXPORT DownloadManagerImpl
   GetRenameHandlerForDownload(
       download::DownloadItemImpl* download_item) override;
 
+  // Unlike DetermineDownloadTarget, this gate runs before any temporary
+  // download file is created. An empty path refuses the download.
+  using ApproveFile = base::OnceCallback<void(base::FilePath)>;
+  using FileGate =
+      base::RepeatingCallback<void(const download::DownloadCreateInfo&,
+                                   ApproveFile)>;
+  void SetFileGate(FileGate gate) { file_gate_ = std::move(gate); }
+
  private:
+  FileGate file_gate_;
   using DownloadSet = std::set<download::DownloadItem*>;
   using DownloadGuidMap = std::unordered_map<
       std::string,
@@ -226,6 +235,13 @@ class CONTENT_EXPORT DownloadManagerImpl
       download::DownloadUrlParameters::OnStartedCallback on_started,
       download::InProgressDownloadManager::StartDownloadItemCallback callback)
       override;
+
+  void FileApproved(
+      std::unique_ptr<download::DownloadCreateInfo> info,
+      download::DownloadUrlParameters::OnStartedCallback on_started,
+      download::InProgressDownloadManager::StartDownloadItemCallback callback,
+      uint32_t id,
+      base::FilePath path);
 
   // Creates a new download item and call |callback|.
   void CreateNewDownloadItemToStart(

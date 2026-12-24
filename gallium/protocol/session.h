@@ -12,6 +12,7 @@
 #include <atomic>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -64,6 +65,10 @@ inline constexpr std::array<float, 20> kInvertRGB = {
     -1, 0, 0, 0, 1, 0, -1, 0, 0, 1, 0, 0, -1, 0, 1, 0, 0, 0, 1, 0};
 
 inline constexpr size_t kMaxCommandBytes = 128 * 1024;
+// One complete file fits in one command, with no chunk queue or partial state.
+inline constexpr int kMaxFileBytes = 64 * 1024;
+bool ValidDisplayName(std::string_view name);
+std::optional<std::string> DecodeFile(int size, const std::string* encoded);
 
 // Handshake through Select or Resume on one sequence. After selection a single
 // reader and a single writer may run concurrently on a duplex stream.

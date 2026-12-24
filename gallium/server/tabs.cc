@@ -36,7 +36,9 @@
 #include "content/public/browser/web_contents_observer.h"
 #include "gallium/protocol/session.h"
 #include "gallium/server/compose.h"
+#include "gallium/server/files.h"
 #include "gallium/server/input.h"
+#include "headless/lib/browser/headless_browser_context_impl.h"
 #include "headless/lib/browser/headless_web_contents_impl.h"
 #include "headless/public/headless_browser_context.h"
 #include "ui/base/clipboard/scoped_clipboard_writer.h"
@@ -111,7 +113,7 @@ struct Capture {
 class Tab final : public content::WebContentsObserver {
  public:
   Tab(Session& session, content::WebContents* contents)
-      : WebContentsObserver(contents), session_(session) {}
+      : WebContentsObserver(contents), files(contents), session_(session) {}
 
   std::string Title() const {
     std::string title;
@@ -133,6 +135,7 @@ class Tab final : public content::WebContentsObserver {
   void Copy(const Client& client, int intent, bool cut);
   void Release(const Client& client);
 
+  Files files;
   const int view = ++g_next_view;
   std::weak_ptr<Attachment> controller;
   int claim = 0;
@@ -149,6 +152,11 @@ class Tab final : public content::WebContentsObserver {
   void RenderFrameDeleted(Host* host) override;
   void DidStartLoading() override;
   void DidStopLoading() override;
+  void DidStartNavigation(content::NavigationHandle* navigation) override {
+    if (navigation->IsInPrimaryMainFrame()) {
+      files.Cancel();
+    }
+  }
   void DidFinishNavigation(content::NavigationHandle*) override;
   void TitleWasSet(content::NavigationEntry*) override;
   void PrimaryMainFrameRenderProcessGone(base::TerminationStatus) override;
@@ -286,6 +294,7 @@ void Tab::State(const Client& client) {
   auto& pending = client->pending;
   if (controller.lock() != client) {
     pending.audio.clear();
+    pending.file.clear();
   }
   if (pending.view && pending.view != view) {
     pending = {};
@@ -327,6 +336,7 @@ void Tab::Select(const Client& client, bool claim_if_free) {
   Directory().Remember(client->reconnect_id, client->generation, view);
   if (controller.lock() == client) {
     CancelInput();
+    files.Cancel();
     ++claim;
     LOG(INFO) << "gallium control view=" << view << " claim=" << claim;
     web_contents()->Focus();
@@ -470,6 +480,10 @@ void Tab::Finish(Host* target, gfx::PointF point) {
       web_contents()->Paste();
     }
   } else {
+    auto* type = command.FindString("type");
+    if (type && *type == "down" && (*op == "mouse" || *op == "key")) {
+      files.Arm(owner, claim, target);
+    }
     input_.Forward(*web_contents(), *target, point, command);
   }
   commands_.pop_front();
@@ -480,6 +494,7 @@ void Tab::Finish(Host* target, gfx::PointF point) {
 
 void Tab::Release(const Client& client) {
   if (controller.lock() == client) {
+    files.Cancel();
     controller.reset();
     CancelInput();
     LOG(INFO) << "gallium release view=" << view << " claim=" << claim;
@@ -617,6 +632,7 @@ void Tab::DidFinishNavigation(content::NavigationHandle* navigation) {
     generation_ = 0;
     CancelInput();
     if (navigation->IsInPrimaryMainFrame()) {
+      files.NewDocument();
       captures_.clear();
     } else {
       captures_.erase(navigation->GetRenderFrameHost()->GetGlobalId());
@@ -629,6 +645,7 @@ void Tab::TitleWasSet(content::NavigationEntry*) {
   session_->Notify();
 }
 void Tab::PrimaryMainFrameRenderProcessGone(base::TerminationStatus) {
+  files.NewDocument();
   intent_ = 0;
   captures_.clear();
   Update(Unsupported());
@@ -685,6 +702,7 @@ void Tab::DidOpenRequestedURL(content::WebContents* child,
             auto& tab = session.Add(child.get());
             auto client = session.tabs.at(opener)->controller.lock();
             if (client && client->view == opener && !client->closed) {
+              session.tabs.at(opener)->files.Cancel();
               session.tabs.at(opener)->CancelInput();
               tab.Select(client);
             }
@@ -758,6 +776,18 @@ void Attachment::Wake() {
 
 void StartTabs(headless::HeadlessBrowserContext* context) {
   g_context = context;
+  Files::Install(
+      headless::HeadlessBrowserContextImpl::From(context),
+      [](Host* frame) -> Files* {
+        for (auto& [id, session] : Sessions()) {
+          for (auto& [view, tab] : session.tabs) {
+            if (tab->web_contents()->GetPrimaryMainFrame() == frame) {
+              return &tab->files;
+            }
+          }
+        }
+        return nullptr;
+      });
 }
 
 void Attach(Client client) {
@@ -849,6 +879,7 @@ void Dispatch(Client client, base::DictValue command) {
     if (auto* added = session.NewTab()) {
       if (client->view &&
           session.tabs.at(client->view)->controller.lock() == client) {
+        session.tabs.at(client->view)->files.Cancel();
         session.tabs.at(client->view)->CancelInput();
       }
       added->Select(client);
@@ -866,6 +897,7 @@ void Dispatch(Client client, base::DictValue command) {
     if (target != session.tabs.end() && target->first != client->view) {
       if (client->view &&
           session.tabs.at(client->view)->controller.lock() == client) {
+        session.tabs.at(client->view)->files.Cancel();
         session.tabs.at(client->view)->CancelInput();
       }
       target->second->Select(client);
@@ -892,6 +924,10 @@ void Dispatch(Client client, base::DictValue command) {
     return;
   }
   if (owner != client || command.FindInt("claim") != tab.claim) {
+    return;
+  }
+  if (*op == "file") {
+    tab.files.Reply(command);
     return;
   }
   auto* contents = tab.web_contents();

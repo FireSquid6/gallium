@@ -105,6 +105,9 @@ struct COMPONENTS_DOWNLOAD_EXPORT DownloadSaveInfo {
   // presented or can't be parse, set to 0.
   int64_t total_bytes = 0;
 
+  // Optional hard limit for an embedder-authorized, sequential download.
+  int64_t write_limit = 0;
+
   // The HTTP Last-Modified header value of the downloaded file, if present.
   std::string last_modified;
 };

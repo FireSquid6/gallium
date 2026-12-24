@@ -108,6 +108,27 @@ dispatch. Drop stale commands even if the same attachment regains control.
   printable `text` or CR on press, `mods`). Modifiers are Blink WebInputEvent
   bits, including held mouse buttons.
 
+### Small-file exchange
+
+A `kind: "file"` snapshot or `op: "file"` command always includes the
+controller's `view`, `claim`, positive request `id` and an `action`. IDs
+increase across prompts; they are not capabilities. Only one request per
+selected controller is outstanding. Neither direction accepts paths.
+
+* Server `open` (size zero) or `save` (size 1–65536) includes `origin` from
+  the primary document and `size`. The client checks the current origin and
+  a recent local input before showing its native chooser.
+* Client `upload` carries display `name` (1–128 ASCII letters, digits, spaces,
+  `_`, `-`, `.`; no leading dot), `size` (0–65536) and `data`. Client `save`
+  carries no path or payload. Only then may the server stage the response
+  and return `data` with matching `size` and `data`. Either end can `cancel`.
+* Each payload is one canonical padded base64 string for exactly `size` bytes,
+  at most 87,384 characters. No chunk streams, credits, resume or replay.
+  Normal command/snapshot limits apply. Cancellation invalidates outstanding
+  work on navigation, control loss, tab switch, disconnect or a two-minute
+  request timeout. The client requires its own outstanding save selection
+  before publishing anything locally.
+
 ## Render stream
 
 `commit` is a strictly increasing positive integer per attachment; gaps are

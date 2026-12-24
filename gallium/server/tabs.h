@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "base/containers/flat_map.h"
+#include "base/files/file_path.h"
 #include "base/files/scoped_file.h"
 #include "base/synchronization/lock.h"
 #include "base/values.h"
@@ -32,6 +33,7 @@ struct Outbox {
   bool destroyed = false;
   std::string state;
   std::string clipboard;
+  std::string file;
   int video_layer = 0;
   std::string audio;
   int64_t audio_ticks = 0;
@@ -64,6 +66,7 @@ struct Attachment {
 
 class SessionDirectory;
 SessionDirectory& Directory();
+base::FilePath RuntimeDirectory();
 void StartTabs(headless::HeadlessBrowserContext* context);
 void Attach(std::shared_ptr<Attachment> client);
 void Dispatch(std::shared_ptr<Attachment> client, base::DictValue command);

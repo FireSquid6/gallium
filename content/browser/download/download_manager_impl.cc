@@ -929,8 +929,10 @@ void DownloadManagerImpl::StartDownloadItem(
   download::DownloadItemImpl* download =
       static_cast<download::DownloadItemImpl*>(GetDownloadByGuid(info->guid));
   if (!info->is_new_download) {
-    if (!download || download->GetState() == download::DownloadItem::CANCELLED)
+    if (file_gate_ || !download ||
+        download->GetState() == download::DownloadItem::CANCELLED) {
       download = nullptr;
+    }
     std::move(callback).Run(std::move(info), download, base::FilePath(),
                             should_persist_new_download_);
     OnDownloadStarted(download, std::move(on_started));
@@ -947,11 +949,39 @@ void DownloadManagerImpl::StartDownloadItem(
   }
 }
 
+void DownloadManagerImpl::FileApproved(
+    std::unique_ptr<download::DownloadCreateInfo> info,
+    download::DownloadUrlParameters::OnStartedCallback on_started,
+    download::InProgressDownloadManager::StartDownloadItemCallback callback,
+    uint32_t id,
+    base::FilePath path) {
+  if (path.empty() || !info->save_info || info->total_bytes <= 0) {
+    std::move(callback).Run(std::move(info), nullptr, base::FilePath(), false);
+    OnDownloadStarted(nullptr, std::move(on_started));
+    return;
+  }
+  info->save_info->file_path = std::move(path);
+  info->save_info->write_limit = info->total_bytes;
+  info->save_info->disallow_parent_symlinks = true;
+  CreateNewDownloadItemToStart(std::move(info), std::move(on_started),
+                               std::move(callback), id, base::FilePath(),
+                               false);
+}
+
 void DownloadManagerImpl::OnNewDownloadIdRetrieved(
     std::unique_ptr<download::DownloadCreateInfo> info,
     download::DownloadUrlParameters::OnStartedCallback on_started,
     download::InProgressDownloadManager::StartDownloadItemCallback callback,
     uint32_t id) {
+  if (file_gate_) {
+    const auto& request = *info;
+    file_gate_.Run(
+        request,
+        base::BindOnce(&DownloadManagerImpl::FileApproved,
+                       weak_factory_.GetWeakPtr(), std::move(info),
+                       std::move(on_started), std::move(callback), id));
+    return;
+  }
 #if BUILDFLAG(IS_ANDROID)
   if (info->transient && info->allow_auto_open_after_completion &&
       delegate_->ShouldOpenPdfInline() &&

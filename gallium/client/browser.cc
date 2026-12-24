@@ -128,6 +128,40 @@ Update BrowserStream::Apply(std::string_view json) {
     }
     return ImageProgress{std::move(page)};
   }
+  if (kind && *kind == "file") {
+    int id = root->FindInt("id").value_or(0);
+    auto* action = root->FindString("action");
+    int size = root->FindInt("size").value_or(-1);
+    if (view != view_ || !claim_ || root->FindInt("claim") != claim_ ||
+        id <= 0 || !action) {
+      return invalid;
+    }
+    if (*action == "cancel" && root->size() == 5) {
+      if (id == last_file_id_) {
+        download_size_ = 0;
+      }
+      return FileMessage{id, *action, 0, {}, {}};
+    }
+    if (root->size() != 7 || size < 0 || size > kMaxFileBytes) {
+      return invalid;
+    }
+    if (*action == "data") {
+      auto bytes = DecodeFile(size, root->FindString("data"));
+      if (!bytes || !size || size != download_size_ || id != last_file_id_) {
+        return invalid;
+      }
+      download_size_ = 0;
+      return FileMessage{id, *action, size, {}, std::move(*bytes)};
+    }
+    auto* origin = root->FindString("origin");
+    if (id <= last_file_id_ || !ValidText(origin, 512) ||
+        *action != (size ? "save" : "open")) {
+      return invalid;
+    }
+    last_file_id_ = id;
+    download_size_ = size;
+    return FileMessage{id, *action, size, *origin, {}};
+  }
   if (kind && *kind == "clipboard") {
     const auto* text = root->FindString("text");
     int intent = root->FindInt("intent").value_or(0);
@@ -142,6 +176,9 @@ Update BrowserStream::Apply(std::string_view json) {
   auto state = ParseState(*root, view);
   if (!state) {
     return invalid;
+  }
+  if (view != view_ || claim_ != state->claim) {
+    download_size_ = 0;
   }
   claim_ = state->claim;
   if (view != view_) {

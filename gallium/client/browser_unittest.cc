@@ -4,10 +4,13 @@
 
 #include "gallium/client/browser.h"
 
+#include "base/files/file_util.h"
+#include "base/files/scoped_temp_dir.h"
 #include "base/json/json_reader.h"
 #include "base/strings/strcat.h"
 #include "base/test/bind.h"
 #include "base/test/task_environment.h"
+#include "gallium/client/local_file.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace gallium {
@@ -26,6 +29,57 @@ std::string State(std::string_view view,
                        control, R"(,"claim":)", claim,
                        R"(,"tabs":[{"view":1,"title":"A","claimed":true},
                        {"view":2,"title":"B","claimed":true}]})"});
+}
+
+TEST(BrowserTest, FileRequiresControllerAndFreshIdWithoutPaths) {
+  BrowserStream stream;
+  constexpr std::string_view prompt =
+      R"({"kind":"file","view":1,"claim":13,"id":1,"action":"save","origin":"http://localhost","size":2})";
+  auto rejected = [&](std::string_view json) {
+    EXPECT_EQ(std::get<PageResult>(stream.Apply(json)).error(),
+              PageError::kInvalid);
+  };
+  stream.Apply(State("1", "0", "false"));
+  rejected(prompt);
+  stream.Apply(State("1"));
+  constexpr std::string_view data =
+      R"({"kind":"file","view":1,"claim":13,"id":1,"action":"data","data":"AP8=","size":2})";
+  rejected(data);
+  EXPECT_EQ(std::get<FileMessage>(stream.Apply(prompt)).id, 1);
+  rejected(prompt);
+  rejected(
+      R"({"kind":"file","view":1,"claim":13,"id":2,"action":"open","path":"/etc/passwd","size":0})");
+  rejected(
+      R"({"kind":"file","view":1,"claim":13,"id":2,"action":"save","origin":"http://localhost","size":65537})");
+  rejected(
+      R"({"kind":"file","view":1,"claim":13,"id":1,"action":"data","data":"AP8=","size":3})");
+  EXPECT_EQ(std::get<FileMessage>(stream.Apply(data)).bytes,
+            std::string("\0\xff", 2));
+  rejected(data);
+}
+
+TEST(BrowserTest, LocalFilesNoOverwriteOrSymlinkTraversal) {
+  base::ScopedTempDir dir;
+  ASSERT_TRUE(dir.CreateUniqueTempDir());
+  auto file = dir.GetPath().Append("test.bin");
+  auto link = dir.GetPath().Append("link");
+  std::string bytes(65536, '\xff');
+  bytes.front() = '\0';
+  EXPECT_TRUE(SaveDownload(file, bytes));
+  EXPECT_FALSE(SaveDownload(file, "overwrite"));
+  std::string saved;
+  ASSERT_TRUE(base::ReadFileToString(file, &saved));
+  EXPECT_EQ(bytes, saved);
+  auto upload = ReadUpload(file);
+  ASSERT_TRUE(upload);
+  EXPECT_EQ(upload->FindInt("size"), 65536);
+  EXPECT_FALSE(ReadUpload(dir.GetPath()));
+  ASSERT_TRUE(base::CreateSymbolicLink(dir.GetPath(), link));
+  EXPECT_FALSE(ReadUpload(link.Append("test.bin")));
+  EXPECT_FALSE(SaveDownload(link.Append("new"), "bytes"));
+  EXPECT_FALSE(SaveDownload(link, "overwrite"));
+  ASSERT_TRUE(base::AppendToFile(file, "x"));
+  EXPECT_FALSE(ReadUpload(file));
 }
 
 TEST(BrowserTest, AudioRequiresCurrentControllerAndIncreasingClock) {

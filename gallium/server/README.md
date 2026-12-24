@@ -111,6 +111,32 @@ in-flight packet and a stop slot per renderer. The attachment mailbox replaces
 PCM, never queues behind an image credit. See [wire limits](../protocol/README.md)
 and the fixture for playback, teardown and residual limitations.
 
+## Small-file policy
+
+Only the controlled primary HTTP(S) document may request a transfer within
+five seconds of forwarded mouse/key down. Ordinary `kOpen` inputs go through
+`FileSelectListener`; Chromium grants access to that one random file, never a
+chosen directory. Chromium's normal renderer read grant is process-scoped,
+not a new per-document sandbox. The server checks the weak document, active
+frame, controller and attachment before handing off. Up to eight committed
+uploads remain per live document for subsequent form submission; navigating
+to a different document, renderer loss or tab close removes them.
+
+For `<a download>`, the browser binds a GUID before the HTTP request. The
+Gallium-only `DownloadManagerImpl` gate precedes Chromium's initial temporary
+write (`DetermineDownloadTarget` alone is too late). It requires a user
+activation, same-origin GET, one HTTP(S) URL, status 200, no service worker,
+no transfer/content encoding and a fixed positive length up to 64 KiB.
+Cross-origin redirects are denied; same-origin redirects may be fetched but
+cannot be saved. Navigation downloads, blob/data URLs and retries are not
+supported. Approval requires an explicit desktop save. Chromium writes to a
+server-created file with a hard byte limit and no automatic resumption.
+Only a complete, non-dangerous, non-insecure item of the declared size may
+return bytes. No auto-open or server-supplied destination. Staging directories
+are private and unique under the service's checked `RuntimeDirectory`;
+failed, cancelled and read-back transfers are removed on the download
+sequence, with systemd cleanup on service exit. See the [fixture](../fixtures/file-transfer/README.md).
+
 ## Retention and backpressure
 
 - One replacing pending capture per surface (32 pending per renderer), plus

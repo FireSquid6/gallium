@@ -19,7 +19,13 @@
 
 class SkBitmap;
 
+namespace blink::mojom {
+class FileChooserParams;
+}
+
 namespace content {
+class FileSelectListener;
+class RenderFrameHost;
 class WebContents;
 }
 
@@ -56,6 +62,14 @@ class HEADLESS_EXPORT HeadlessWebContentsImpl : public HeadlessWebContents,
 
   content::WebContents* web_contents() const;
   bool OpenURL(const GURL& url);
+
+  using FileChooser =
+      base::RepeatingCallback<void(content::RenderFrameHost*,
+                                   scoped_refptr<content::FileSelectListener>,
+                                   const blink::mojom::FileChooserParams&)>;
+  void SetFileChooser(FileChooser chooser) {
+    file_chooser_ = std::move(chooser);
+  }
 
   void Close() override;
 
@@ -112,6 +126,7 @@ class HEADLESS_EXPORT HeadlessWebContentsImpl : public HeadlessWebContents,
       viz::BeginFrameArgs::kStartingFrameNumber;
   bool begin_frame_control_enabled_ = false;
 
+  FileChooser file_chooser_;
   class Delegate;
   std::unique_ptr<Delegate> web_contents_delegate_;
   std::unique_ptr<HeadlessWindowTreeHost> window_tree_host_;

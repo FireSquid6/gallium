@@ -308,6 +308,11 @@ DownloadInterruptReason DownloadFileImpl::ValidateAndWriteDataToFile(
     base::span<const uint8_t> to_validate,
     base::span<const uint8_t> to_write) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  const int64_t limit = save_info_->write_limit;
+  if (limit && (offset < 0 || offset > limit || !to_validate.empty() ||
+                to_write.size() > static_cast<uint64_t>(limit - offset))) {
+    return DOWNLOAD_INTERRUPT_REASON_FILE_TOO_LARGE;
+  }
   // Check if some of the data is for validation purpose.
   bool should_validate = to_validate.size() > 0;
 #if BUILDFLAG(ENTERPRISE_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)

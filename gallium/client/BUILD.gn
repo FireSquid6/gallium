@@ -17,6 +17,8 @@ source_set("snapshot") {
   sources = [
     "browser.cc",
     "browser.h",
+    "local_file.cc",
+    "local_file.h",
     "snapshot.cc",
     "snapshot.h",
   ]
@@ -72,7 +74,9 @@ executable("gallium_client") {
     "//ui/events:events_base",
     "//ui/events/blink",
     "//ui/gfx",
+    "//ui/shell_dialogs",
     "//ui/views",
+    "//url",
   ]
   data_deps = [
     "//components/crash/core/app:chrome_crashpad_handler",

@@ -317,7 +317,8 @@ void Stream(int socket, SessionServer& server) {
       next = std::exchange(client->pending, {});
     }
     if ((!next.state.empty() && !server.SendSnapshot(next.state)) ||
-        (!next.clipboard.empty() && !server.SendSnapshot(next.clipboard))) {
+        (!next.clipboard.empty() && !server.SendSnapshot(next.clipboard)) ||
+        (!next.file.empty() && !server.SendSnapshot(next.file))) {
       break;
     }
     if (next.destroyed) {
@@ -506,10 +507,10 @@ void CheckPrivateDirectory(const std::string& path) {
 }
 
 void Listen() {
-  std::string runtime = "/run/user/" + base::NumberToString(getuid());
-  CheckPrivateDirectory(runtime);
-  CheckPrivateDirectory(runtime + "/gallium");
-  std::string path = runtime + "/gallium/server.sock";
+  const auto runtime = RuntimeDirectory();
+  CheckPrivateDirectory(runtime.DirName().value());
+  CheckPrivateDirectory(runtime.value());
+  std::string path = runtime.Append("server.sock").value();
   net::SockaddrStorage address;
   CHECK(net::FillUnixAddress(path, false, &address));
   auto listener = UnixSocket(SOCK_STREAM);
@@ -549,6 +550,12 @@ void OnBrowserStart(headless::HeadlessBrowser* browser) {
 }
 
 }  // namespace
+
+base::FilePath RuntimeDirectory() {
+  return base::FilePath("/run/user")
+      .Append(base::NumberToString(getuid()))
+      .Append("gallium");
+}
 }  // namespace gallium
 
 int main(int argc, const char** argv) {

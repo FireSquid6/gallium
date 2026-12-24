@@ -140,6 +140,9 @@ class COMPONENTS_DOWNLOAD_EXPORT DownloadItemImpl
     // True if the original HTTP request used a non-GET method (e.g., POST).
     // Such downloads must not be resumed because resumption issues a GET.
     bool is_non_get_method = false;
+
+    // An embedder's byte-limited authorization covers only one response.
+    bool single_response = false;
   };
 
   // Information about the current state of the download destination.

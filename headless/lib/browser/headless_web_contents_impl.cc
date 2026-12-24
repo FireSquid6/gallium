@@ -26,6 +26,7 @@
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/child_process_termination_info.h"
 #include "content/public/browser/document_picture_in_picture_window_controller.h"
+#include "content/public/browser/file_select_listener.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/picture_in_picture_window_controller.h"
@@ -115,6 +116,17 @@ class HeadlessWebContentsImpl::Delegate : public content::WebContentsDelegate {
  public:
   explicit Delegate(HeadlessWebContentsImpl* headless_web_contents)
       : headless_web_contents_(headless_web_contents) {}
+
+  void RunFileChooser(content::RenderFrameHost* frame,
+                      scoped_refptr<content::FileSelectListener> listener,
+                      const blink::mojom::FileChooserParams& params) override {
+    if (headless_web_contents_->file_chooser_) {
+      headless_web_contents_->file_chooser_.Run(frame, std::move(listener),
+                                                params);
+    } else {
+      WebContentsDelegate::RunFileChooser(frame, std::move(listener), params);
+    }
+  }
 
   Delegate(const Delegate&) = delete;
   Delegate& operator=(const Delegate&) = delete;

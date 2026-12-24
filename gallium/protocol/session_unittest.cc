@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 
+#include "base/base64.h"
 #include "base/numerics/byte_conversions.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/strings/strcat.h"
@@ -19,6 +20,18 @@ namespace gallium {
 namespace {
 
 using Status = SessionStatus;
+
+TEST(SessionProtocolTest, FileBoundAndCanonicalEncoding) {
+  const std::string bytes(kMaxFileBytes, '\xff');
+  const auto data = base::Base64Encode(bytes);
+  EXPECT_EQ(DecodeFile(kMaxFileBytes, &data), bytes);
+  EXPECT_FALSE(DecodeFile(kMaxFileBytes - 1, &data));
+  EXPECT_FALSE(DecodeFile(kMaxFileBytes + 1, &data));
+  EXPECT_FALSE(DecodeFile(0, nullptr));
+  const std::string malformed = "A===", noncanonical = "AB==";
+  EXPECT_FALSE(DecodeFile(1, &malformed));
+  EXPECT_FALSE(DecodeFile(1, &noncanonical));
+}
 
 std::string Frame(std::string_view body) {
   auto header = base::U16ToBigEndian(base::checked_cast<uint16_t>(body.size()));

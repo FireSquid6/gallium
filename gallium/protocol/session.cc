@@ -10,6 +10,7 @@
 #include <array>
 #include <cmath>
 
+#include "base/base64.h"
 #include "base/check.h"
 #include "base/numerics/byte_conversions.h"
 #include "base/numerics/safe_conversions.h"
@@ -24,6 +25,26 @@
 #include "gallium/protocol/buildflags.h"
 
 namespace gallium {
+
+bool ValidDisplayName(std::string_view name) {
+  constexpr std::string_view allowed =
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._- ";
+  return !name.empty() && name.size() <= 128 && name.front() != '.' &&
+         base::ContainsOnlyChars(name, allowed);
+}
+
+std::optional<std::string> DecodeFile(int size, const std::string* encoded) {
+  std::string bytes;
+  if (size < 0 || size > kMaxFileBytes || !encoded ||
+      encoded->size() != 4u * ((size + 2) / 3) ||
+      !base::Base64Decode(*encoded, &bytes) ||
+      bytes.size() != static_cast<size_t>(size) ||
+      base::Base64Encode(bytes) != *encoded) {
+    return std::nullopt;
+  }
+  return bytes;
+}
+
 namespace {
 
 using Status = SessionStatus;
