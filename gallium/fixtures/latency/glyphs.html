@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Glyph outline reuse</title>
+<style>
+  @font-face { font-family: Test; src: url(tinos-bold.ttf); }
+  body { margin: 0; font: 24px/64px Test; }
+  span { color: red; }
+  strong { font: 48px Test; }
+</style>
+<body hidden>88<span>8</span><strong>88</strong>8<script type="module">
+  await document.fonts.load('24px Test');
+  document.body.hidden = false;
+  document.body.onclick = () => {
+    document.body.style.font = '6px/7px Test';
+    document.body.style.overflowWrap = 'anywhere';
+    document.body.textContent = '8'.repeat(5000);
+  };
+</script>

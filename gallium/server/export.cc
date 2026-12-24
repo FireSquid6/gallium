@@ -621,6 +621,8 @@ class Encoder {
     return true;
   }
 
+  static constexpr size_t kMaxVerbs = 131072;
+
   std::string Path(const SkPath& path) {
     if (path.isInverseFillType()) {
       return {};
@@ -628,7 +630,7 @@ class Encoder {
     SkPath::RawIter iter(path);
     base::ListValue segments;
     while (auto segment = iter.next()) {
-      if (++verbs_ > 131072) {
+      if (++verbs_ > kMaxVerbs) {
         return {};
       }
       const auto points = segment->fPoints;
@@ -805,6 +807,43 @@ class Encoder {
            ImageAsset(info, dst, pixels);
   }
 
+  bool Glyph(const SkFont& font,
+             SkGlyphID glyph,
+             SkPoint origin,
+             const cc::PaintFlags& flags) {
+    auto outline = outlines_.find(glyph);
+    if (outline != outlines_.end()) {
+      verbs_ += outline->second.verbs;
+      if (verbs_ > kMaxVerbs) {
+        return false;
+      }
+    } else {
+      auto path = font.getPath(glyph);
+      if (!path) {
+        if (flags.getAlphaf() == 1 && BitmapGlyph(font, glyph, origin)) {
+          return true;
+        }
+        const auto bounds = font.getBounds(glyph, nullptr);
+        return bounds.isEmpty() ||
+               Placeholder("missing-glyph", bounds.makeOffset(origin),
+                           flags.getAlphaf());
+      }
+      if (path->isEmpty()) {
+        return true;
+      }
+      const size_t before = verbs_;
+      auto id = Path(*path);
+      if (id.empty()) {
+        return false;
+      }
+      Outline asset{std::move(id), verbs_ - before};
+      outline = outlines_.emplace(glyph, std::move(asset)).first;
+    }
+    ops_.Append(Command("path", origin.x(), origin.y(), Color(flags.getColor()),
+                        outline->second.id));
+    return true;
+  }
+
   template <typename Text>
   bool Glyphs(const Text& text) {
     if (!text.blob) {
@@ -817,6 +856,10 @@ class Encoder {
           run.positioning() != SkTextBlobRunIterator::kFull_Positioning) {
         return false;
       }
+      if (glyph_font_ != run.font()) {
+        outlines_.clear();
+        glyph_font_ = run.font();
+      }
       SkSpan<const SkGlyphID> ids(run.glyphs(), run.glyphCount());
       SkSpan<const float> positions(run.pos(),
                                     ids.size() * run.scalarsPerGlyph());
@@ -828,25 +871,8 @@ class Encoder {
         SkPoint origin = {text.x + positions[horizontal ? index : index * 2],
                           text.y + (horizontal ? run.offset().y()
                                                : positions[index * 2 + 1])};
-        auto path = run.font().getPath(ids[index]);
-        if (!path) {
-          if (text.flags.getAlphaf() == 1 &&
-              BitmapGlyph(run.font(), ids[index], origin)) {
-            continue;
-          }
-          const auto bounds = run.font().getBounds(ids[index], nullptr);
-          if (!bounds.isEmpty() &&
-              !Placeholder("missing-glyph", bounds.makeOffset(origin),
-                           text.flags.getAlphaf())) {
-            return false;
-          }
-        } else if (!path->isEmpty()) {
-          auto id = Path(*path);
-          if (id.empty()) {
-            return false;
-          }
-          ops_.Append(Command("path", origin.x(), origin.y(),
-                              Color(text.flags.getColor()), id));
+        if (!Glyph(run.font(), ids[index], origin, text.flags)) {
+          return false;
         }
       }
     }
@@ -1300,6 +1326,13 @@ class Encoder {
   size_t records_ = 0;
   size_t verbs_ = 0;
   size_t unique_verbs_ = 0;
+  // Only within this export and one exact SkFont. Charge verbs per draw.
+  struct Outline {
+    std::string id;
+    size_t verbs;
+  };
+  std::optional<SkFont> glyph_font_;
+  std::map<SkGlyphID, Outline> outlines_;
   size_t glyphs_ = 0;
   size_t images_ = 0;
   size_t image_bytes_ = 0;
