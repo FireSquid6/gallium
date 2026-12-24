@@ -12,12 +12,11 @@
 <p>A <span>😀</span> B</p>
 <p class="large">C <span>😀😀</span> D</p>
 <script>
-  // With CBDT Noto Color Emoji: three color faces, then three gray boxes
-  // and a partial-rendering warning while the green square is visible.
+  // Static images must not consume the inline bitmap glyph budget.
   const image = document.querySelector('img');
   const button = document.querySelector('button');
   const canvas = document.createElement('canvas');
-  canvas.width = canvas.height = 512; // One draw consumes the full 1 MiB.
+  canvas.width = canvas.height = 512;
   const context = canvas.getContext('2d');
   context.fillStyle = 'green';
   context.fillRect(0, 0, 512, 512);

@@ -318,7 +318,8 @@ class Encoder {
       snapshot.Set("layers", std::move(layers_));
       auto json = WriteSnapshot(snapshot);
       // Reserve space for the browser's commit and base fields.
-      if (json && json->size() <= kSnapshotLimit - 64) {
+      if (json && json->size() <= kCaptureLimit &&
+          json->size() <= kMaxSnapshotBytes - 64 + static_body_bytes_) {
         LOG(INFO) << "gallium export commit=" << commit.number
                   << " layers=" << commit.layers.size() << " glyphs=" << glyphs_
                   << " images=" << images_ << " bytes=" << json->size()
@@ -490,6 +491,9 @@ class Encoder {
       return {};
     }
     std::string id = base::HexEncodeLower(crypto::hash::Sha256(*json));
+    if (!assets_.contains(id) && asset[0] == "static") {
+      static_body_bytes_ += asset[3].GetString().size();
+    }
     if (!assets_.contains(id) && asset[0] == "path") {
       unique_verbs_ += asset[1].GetList().size();
       if (unique_verbs_ > 32768) {
@@ -596,12 +600,16 @@ class Encoder {
     auto info =
         SkImageInfo::Make(image.width(), image.height(), kRGBA_8888_SkColorType,
                           kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
-    if (info.computeMinByteSize() > 1024 * 1024 - image_bytes_) {
-      LOG(INFO) << "gallium image byte budget used=" << image_bytes_
+    const bool deferred = is_static && !mask_depth_;
+    size_t& used = deferred ? static_draw_bytes_ : image_bytes_;
+    const size_t limit = deferred ? kStaticDrawBytes : kMaxImageBytes;
+    if (info.computeMinByteSize() > kMaxImageBytes ||
+        info.computeMinByteSize() > limit - used) {
+      LOG(INFO) << "gallium image byte budget used=" << used
                 << " size=" << image.width() << "x" << image.height();
       return is_static && Placeholder("budget-image", dst, alpha);
     }
-    image_bytes_ += info.computeMinByteSize();
+    used += info.computeMinByteSize();
     std::vector<uint8_t> pixels(info.computeMinByteSize());
     SkPixmap pixmap(info, pixels.data(), info.minRowBytes());
     if (!image.Decode(pixmap, frame, cc::AuxImage::kDefault,
@@ -626,8 +634,8 @@ class Encoder {
                  ? 3
                  : 2;
     }
-    return ImageAsset(info, dst, pixels, is_static && !mask_depth_, src.left(),
-                      src.top(), src.right(), src.bottom(), alpha, mode,
+    return ImageAsset(info, dst, pixels, deferred, src.left(), src.top(),
+                      src.right(), src.bottom(), alpha, mode,
                       constraint == SkCanvas::kStrict_SrcRectConstraint,
                       draw.flags.isAntiAlias());
   }
@@ -1449,6 +1457,8 @@ class Encoder {
   size_t glyphs_ = 0;
   size_t images_ = 0;
   size_t image_bytes_ = 0;
+  size_t static_draw_bytes_ = 0;
+  size_t static_body_bytes_ = 0;
   size_t glyph_png_bytes_ = 0;
   ImageFrames frames_;
 };

@@ -52,6 +52,10 @@ enum class SessionStatus {
 using SessionNames = std::vector<std::string>;
 inline constexpr size_t kMaxSnapshotBytes = 2 * 1024 * 1024;
 inline constexpr size_t kImageChunkBytes = 64 * 1024;
+inline constexpr size_t kMaxImageBytes = 1024 * 1024;
+inline constexpr size_t kStaticDrawBytes = 2 * kMaxImageBytes;
+// Internal capture only. Extra space is exclusively for static asset bodies.
+inline constexpr size_t kCaptureLimit = 2 * kMaxSnapshotBytes;
 inline constexpr size_t kMaxPaintOps = 8192;
 inline constexpr int kMaxShadowSigma = 48;
 bool ValidGradientMatrix(const std::array<float, 6>& matrix);

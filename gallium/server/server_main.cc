@@ -372,8 +372,7 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
                 const base::flat_map<int32_t, viz::SurfaceId>& slots,
                 SnapshotCallback receipt) override {
     base::ScopedClosureRunner received(std::move(receipt));
-    static_assert(kSnapshotLimit == kMaxSnapshotBytes);
-    if (commit < 0 || json.empty() || json.size() > kMaxSnapshotBytes ||
+    if (commit < 0 || json.empty() || json.size() > kCaptureLimit ||
         slots.size() > 128) {
       Publish(receivers_.current_context(), surface, Unsupported(), {}, 0);
       return;
@@ -381,7 +380,7 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
     auto state = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC, 12);
     const bool unsupported =
         slots.empty() && json == R"({"error":"unsupported"})";
-    if (!state || (!unsupported && !ValidFrame(*state))) {
+    if (!state || (!unsupported && !ValidCapture(*state, json.size()))) {
       Publish(receivers_.current_context(), surface, Unsupported(), {}, 0);
       return;
     }

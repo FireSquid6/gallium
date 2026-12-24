@@ -5,10 +5,7 @@
 #ifndef GALLIUM_SERVER_EXPORT_H_
 #define GALLIUM_SERVER_EXPORT_H_
 
-#include <cstddef>
-
 namespace gallium {
-inline constexpr size_t kSnapshotLimit = 2 * 1024 * 1024;
 void StartExport();
 }  // namespace gallium
 

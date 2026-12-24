@@ -1,7 +1,7 @@
 # Delayed ordinary image
 
 On a disposable Gallium server host run `python3 gallium/fixtures/delayed-image/server.py`.
-The server listens on loopback only. Restart it between runs to reset both gates.
+The server listens on loopback only. Restart it between runs to reset all gates.
 Use a matching client over strict SSH in an isolated desktop, at 100% zoom.
 
 1. Open `http://127.0.0.1:38794/first`. Wait for `holding /first.png` in
@@ -23,6 +23,33 @@ Use a matching client over strict SSH in an isolated desktop, at 100% zoom.
    credit, demands a click-driven yellow paint and a fresh reset, then
    verifies the restarted transfer's digest and every RGBA byte.
 
-The PNG occupies the full 1 MiB decoded replay budget. Cropping does not
-reduce that charge. The existing 1024-pixel per-axis cap and internal 2 MiB
-snapshot bound remain; the transfer path does not make oversized images eligible.
+## Two-image capacity gate
+
+Repeat steps 1–2 with `/heavy`, waiting for **both** `holding /heavy.png` and
+`holding /second.png`. Expect a second gray box at page (220,64). POST `/heavy`
+once to release both. Require magenta and cyan at (240,90) and (382,90) in
+addition to the first image, overlay and yellow click result. Navigate to
+`/reset`. Run `python3 -B gallium/server/image_test.py HOST BUILD_ID heavy`.
+The credit probe checks the click before returning the first credit, resets
+mid-transfer and compares both complete content IDs and every encoded byte.
+
+Each distinct PNG costs 1 MiB decoded, the per-image cap. The two together
+fill the 2 MiB deferred draw allowance. Repeats and crops still cost the full
+source on every draw. Inline assets have their own unchanged 1 MiB budget.
+Only static bodies can extend internal JSON (4 MiB hard cap); paint stays
+within the original 2 MiB wire envelope. Large mixed captures can still fail.
+
+### Verified pair
+
+`capacity.Pb72derCc` on `f18ec0def41eba4203e9ae6a7ed20d932db2d449` plus
+this overlay, Chromium workspace `403c7a6d1e95965897f43af8fd83f51db11316a7`.
+Evidence `/data/gallium/capacity.Pb72derC/`: `c.build` (GN check, 17 protocol,
+49 client, 11 server, 5 bridge), `c.pair`, `c.sha`, `c.ldd`, `c.sandbox`
+(renderer 2168374), `c.credit`, `c.first`, `c.lifecycle`, `c.pixels` and
+`c.apps.log`. Strict SSH to minibox-one, isolated Wayland client. `held`,
+`clicked`, `release`, `loaded` PNGs show commits 8 → 9 → 10, two completions
+on 10. `released.journal`: 2,811,120 internal bytes, 3,174-byte paint delta.
+`reset`, `before`, `after` PNGs are identical across navigation and canceled
+stale response. `overdone.png` shows three 400² draws, the fourth placeholder
+and warning; `restore.png` matches `late.png`. `glyph.png` shows three color
+glyphs alongside the 512² green image. See `teardown.journal` and `c.cleanup`.

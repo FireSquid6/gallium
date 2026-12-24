@@ -177,16 +177,35 @@ bool AppendChild(Dict& slot, const Dict& child) {
   return true;
 }
 
-bool WithinBudget(const Dict& state, bool composed) {
+bool WithinBudget(const Dict& state, bool composed, size_t bytes = 0) {
   const auto& assets = *state.FindDict("assets");
   if (assets.size() > 4096) {
     return false;
   }
-  size_t unique = 0, expanded = 0, pixels = 0, count = 0;
+  size_t unique = 0, expanded = 0, count = 0;
+  size_t static_bodies = 0, static_bytes = 0;
+  size_t deferred = kStaticDrawBytes, inline_bytes = kMaxImageBytes;
   for (auto [key, value] : assets) {
     auto* asset = value.GetIfList();
     if (!asset || asset->size() < 2) {
       return false;
+    }
+    if ((*asset)[0] == "static") {
+      if (asset->size() != 4 || key.size() != 64 || !(*asset)[3].is_string()) {
+        return false;
+      }
+      int width = (*asset)[1].GetIfInt().value_or(0);
+      int height = (*asset)[2].GetIfInt().value_or(0);
+      if (width <= 0 || width > 1024 || height <= 0 || height > 1024) {
+        return false;
+      }
+      size_t cost = width * height * 4;
+      if (cost > kMaxImageBytes || cost > kStaticDrawBytes - static_bytes ||
+          (*asset)[3].GetString().size() != (cost + 2) / 3 * 4) {
+        return false;
+      }
+      static_bytes += cost;
+      static_bodies += (*asset)[3].GetString().size();
     }
     if ((*asset)[0] == "path") {
       if (!(*asset)[1].is_list()) {
@@ -250,7 +269,12 @@ bool WithinBudget(const Dict& state, bool composed) {
         if (width <= 0 || height <= 0 || width > 1024 || height > 1024) {
           return false;
         }
-        pixels += width * height;
+        size_t& budget = (*asset)[0] == "static" ? deferred : inline_bytes;
+        size_t cost = width * height * 4;
+        if (cost > budget) {
+          return false;
+        }
+        budget -= cost;
       } else if ((*asset)[0] == "path") {
         expanded += (*asset)[1].GetList().size();
       } else {
@@ -258,7 +282,8 @@ bool WithinBudget(const Dict& state, bool composed) {
       }
     }
   }
-  return unique <= 32768 && expanded <= 131072 && pixels <= 1024 * 1024 / 4;
+  return unique <= 32768 && expanded <= 131072 && bytes <= kCaptureLimit &&
+         bytes <= kMaxSnapshotBytes - 64 + static_bodies;
 }
 
 struct Composition {
@@ -316,6 +341,10 @@ struct Composition {
 };
 }  // namespace
 
+bool ValidCapture(const Dict& state, size_t bytes) {
+  return ValidFrame(state) && WithinBudget(state, false, bytes);
+}
+
 std::shared_ptr<const Frame> Unsupported() {
   return std::make_shared<Frame>(0, Dict().Set("error", "unsupported"));
 }
@@ -332,13 +361,12 @@ std::shared_ptr<const Frame> Compose(
   auto state = root.state.Clone();
   Composition composition{
       raw_ref(children), raw_ref(*state.FindDict("assets")), {root_surface}};
-  if (!composition.Fill(state, root_surface, slots, 0) ||
-      !WithinBudget(state, true)) {
-    VLOG(1) << "gallium unsupported frame composition or aggregate budget";
+  if (!composition.Fill(state, root_surface, slots, 0)) {
     return Unsupported();
   }
   auto json = base::WriteJson(state);
-  if (!json || json->size() > kMaxSnapshotBytes - 64) {
+  if (!json || !WithinBudget(state, true, json->size())) {
+    VLOG(1) << "gallium unsupported frame composition or aggregate budget";
     return Unsupported();
   }
   return std::make_shared<Frame>(root.source, std::move(state));

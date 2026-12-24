@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Live credit probe after releasing /first: python3 image_test.py HOST BUILD_ID."""
+"""After releasing /first or /heavy: image_test.py HOST BUILD_ID [heavy]."""
 
 import base64
 import hashlib
@@ -14,7 +14,15 @@ from contextlib import ExitStack
 from lifecycle_test import Peer
 
 
-def check(host, build):
+def check(host, build, page='first'):
+    rows = [b'\xff\0\0\xff' * 256 + b'\0\xff\0\xff' * 256]
+    if page == 'heavy':
+        rows.append(b'\xff\0\xff\xff' * 256 + b'\0\xff\xff\xff' * 256)
+    expected = {}
+    for row in rows:
+        encoded = base64.b64encode(row * 512).decode()
+        asset = json.dumps(['static', 512, 512, encoded], separators=(',', ':'))
+        expected[hashlib.sha256(asset.encode()).hexdigest()] = encoded
     name = 'image-' + uuid.uuid4().hex
     with ExitStack() as stack:
         peer = Peer(stack, host, build)
@@ -24,17 +32,19 @@ def check(host, build):
         view = state['view']
         claim = state['claim']
         peer.command('navigate', view, claim=claim,
-                     url='http://127.0.0.1:38794/first')
-        while True:
+                     url='http://127.0.0.1:38794/' + page)
+        pending = set()
+        first = None
+        while not first or pending != expected.keys():
             event = peer.until(view=view)
-            assert event.get('kind') != 'images'
-            assets = event.get('assets', {})
-            pending = [key for key in assets if assets[key] == ['pending', 512, 512]]
-            if pending:
-                break
-        image, = pending
-        first = peer.until(kind='images', view=view)
-        assert len(first['chunks'][image]) == 65536
+            if event.get('kind') == 'images':
+                assert not first and event['chunks'].keys() <= pending
+                first = event
+                assert sum(map(len, first['chunks'].values())) == 65536
+            for key, asset in event.get('assets', {}).items():
+                if asset[0] == 'pending':
+                    assert key in expected and asset == ['pending', 512, 512]
+                    pending.add(key)
 
         # Withhold credit. Input and its resulting paint must pass the image.
         for action in ('down', 'up'):
@@ -51,22 +61,22 @@ def check(host, build):
         peer.command('reset', view)
         reset = peer.until(view=view, base=0)
         assert reset['commit'] > first['commit']
-        assert reset['assets'][image] == ['pending', 512, 512]
-        parts = []
-        encoded_size = (512 * 512 * 4 + 2) // 3 * 4
-        while encoded_size:
+        for image in expected:
+            assert reset['assets'][image] == ['pending', 512, 512]
+        remaining = sum(map(len, expected.values()))
+        offsets = dict.fromkeys(expected, 0)
+        while remaining:
             peer.command('imageAck', view)
             packet = peer.until(kind='images', view=view)
             assert packet['commit'] == reset['commit']
-            part = packet['chunks'][image]
-            assert len(part) == min(65536, encoded_size)
-            parts.append(part)
-            encoded_size -= len(part)
-        encoded = ''.join(parts)
-        asset = json.dumps(['static', 512, 512, encoded], separators=(',', ':'))
-        assert hashlib.sha256(asset.encode()).hexdigest() == image
-        row = b'\xff\0\0\xff' * 256 + b'\0\xff\0\xff' * 256
-        assert base64.b64decode(encoded, validate=True) == row * 512
+            count = sum(map(len, packet['chunks'].values()))
+            assert count == min(65536, remaining)
+            for image, part in packet['chunks'].items():
+                start = offsets[image]
+                offsets[image] += len(part)
+                assert part == expected[image][start:offsets[image]]
+            remaining -= count
+        print('PASS exact static RGBA bytes:', len(expected) * 512 * 512 * 4)
         peer.command('destroySession', view)
         peer.destroyed()
         print('PASS reset restarted transfer, exact RGBA, destroy bypassed credit')

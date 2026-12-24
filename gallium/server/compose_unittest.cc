@@ -257,6 +257,34 @@ TEST_F(ComposeTest, RejectsClipEscapeAndChargesBrowserCommands) {
   EXPECT_TRUE(Rejected());
 }
 
+TEST_F(ComposeTest, OnlyStaticBodiesExtendCaptureAndEachDrawCosts) {
+  const std::string id(64, 'a');
+  auto* assets = child.state.FindDict("assets");
+  auto* paint = child.state.FindListByDottedPath("layers.1.ops");
+  EXPECT_FALSE(ValidCapture(child.state, kMaxSnapshotBytes + 1));
+  const size_t encoded = (kMaxImageBytes + 2) / 3 * 4;
+  assets->Set(id,
+              base::ListValue().Append("static").Append(512).Append(512).Append(
+                  std::string(encoded, 'A')));
+  auto draw = base::ListValue()
+                  .Append("image")
+                  .Append(0)
+                  .Append(0)
+                  .Append(1)
+                  .Append(1)
+                  .Append(id);
+  paint->Append(draw.Clone());
+  paint->Append(draw.Clone());
+  EXPECT_TRUE(ValidCapture(child.state, kMaxSnapshotBytes + 1));
+  EXPECT_FALSE(ValidCapture(child.state, kMaxSnapshotBytes + encoded));
+  EXPECT_FALSE(Rejected());
+  paint->Append(std::move(draw));
+  EXPECT_TRUE(Rejected());
+  paint->clear();
+  (*assets->FindList(id))[3] = base::Value("short");
+  EXPECT_FALSE(ValidCapture(child.state, 100));
+}
+
 TEST_F(ComposeTest, ChargesRepeatedImageDrawsAndRejectsAssetCollision) {
   auto* assets = child.state.FindDict("assets");
   assets->Set(

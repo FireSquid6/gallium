@@ -98,6 +98,24 @@ TEST(SnapshotTest, PendingImageSurvivesPaintAndReplaysLatestOrder) {
             PageError::kInvalid);
 }
 
+TEST(SnapshotTest, ChargesDeferredDrawsSeparatelyEvenOnCacheHits) {
+  const auto id = Id("pending");
+  const auto draw = base::StrCat(
+      {R"(["image",0,0,20,20,)", id, R"(,0,0,512,512,1,0,true,false])"});
+  const auto assets =
+      base::StrCat({id, R"(:["pending",512,512],)", Id(kImage), ":", kImage});
+  const auto ops = base::StrCat({draw, ",", draw, ",", ImageOp(kImage)});
+  RenderStream stream;
+  ASSERT_TRUE(stream.Apply(Full(ops, assets)).has_value());
+  auto delta = base::StrCat({R"({"commit":2,"base":1,"width":960,"height":540,
+      "layers":[{"id":1,"ops":[)",
+                             draw, R"(],"suffix":3}],"assets":{}})"});
+  EXPECT_EQ(stream.Apply(delta).error(), PageError::kInvalid);
+  auto oversized = base::StrCat({id, R"(:["pending",513,512])"});
+  EXPECT_EQ(RenderStream().Apply(Full(draw, oversized)).error(),
+            PageError::kInvalid);
+}
+
 TEST(SnapshotTest, PendingImageRejectsBadBytesAndDropsOnReset) {
   const auto id = Id(R"(["static",1,1,"AAD//w=="])");
   const auto key = id.substr(1, 64);

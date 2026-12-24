@@ -16,11 +16,11 @@
 <p>Always visible</p>
 <div hidden id="late">
   <p>A <span id="emoji">😀</span> B</p>
-  <p>Repeated image: green then placeholder</p>
-  <img><img>
+  <p>Repeated image: three green then placeholder</p>
+  <img><img><img><img>
 </div>
 <script>
-  // Two draws of one 400² PNG exceed the per-replay RGBA budget.
+  // Four draws of one 400² PNG exceed the 2 MiB static draw budget.
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 400;
   const context = canvas.getContext('2d');

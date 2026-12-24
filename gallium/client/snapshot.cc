@@ -80,6 +80,7 @@ struct Asset {
   SkPath path;
   sk_sp<SkImage> image;
   SkISize dimensions = SkISize::MakeEmpty();
+  bool deferred = false;
   std::string pending;
   size_t cost = 0;
 };
@@ -153,7 +154,8 @@ bool DecodeAsset(const base::ListValue& data,
   asset.dimensions = SkISize::Make(width, height);
   asset.cost = bytes;
   if (pending) {
-    return bytes <= remaining;
+    asset.deferred = true;
+    return bytes <= kMaxImageBytes;
   }
   const auto* encoded = data[3].GetIfString();
   if (bytes > remaining || !encoded || encoded->size() != (bytes + 2) / 3 * 4) {
@@ -183,7 +185,8 @@ struct Replay {
   bool pending_images = false;
   size_t unique_verbs = 32768;
   size_t verbs = 131072;
-  size_t image_bytes = 1024 * 1024;
+  size_t image_bytes = kMaxImageBytes;
+  size_t static_bytes = kStaticDrawBytes;
   size_t offscreen_pixels = 32 * 1024 * 1024;
   std::vector<int> layer_depths = {};
   int mask_depth = 0;
@@ -220,7 +223,6 @@ struct Replay {
     if (!id || id->size() != 64) {
       return nullptr;
     }
-    size_t& remaining = image ? image_bytes : verbs;
     auto [entry, first] = used.try_emplace(*id);
     Asset& asset = entry->second;
     if (first) {
@@ -229,7 +231,7 @@ struct Replay {
         asset = std::move(cached.mapped());
       } else {
         const auto* data = incoming->FindList(*id);
-        size_t limit = image ? remaining : std::min(remaining, unique_verbs);
+        size_t limit = image ? image_bytes : std::min(verbs, unique_verbs);
         if (!data || !DecodeAsset(*data, image, limit, asset)) {
           return nullptr;
         }
@@ -246,6 +248,8 @@ struct Replay {
         ++introduced;
       }
     }
+    size_t& remaining =
+        asset.deferred ? static_bytes : (image ? image_bytes : verbs);
     if (asset.dimensions.isEmpty() == image || asset.cost > remaining) {
       return nullptr;
     }
@@ -563,10 +567,10 @@ bool Draw(SkCanvas& canvas,
     paint.setAlphaf(alpha);
     paint.setAntiAlias(op[13].GetBool());
   }
+  if (asset->deferred && (replay.mask_depth || op.size() != 14)) {
+    return false;
+  }
   if (!asset->image) {
-    if (replay.mask_depth || op.size() != 14) {
-      return false;
-    }
     replay.pending_images = true;
     paint.setColor(SkColorSetA(SK_ColorLTGRAY, paint.getAlpha()));
     canvas.drawRect(rect, paint);

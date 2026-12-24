@@ -34,6 +34,7 @@ struct ChildFrame {
 
 bool ValidViewport(const base::DictValue& value);
 bool ValidFrame(const base::DictValue& state);
+bool ValidCapture(const base::DictValue& state, size_t bytes);
 std::shared_ptr<const Frame> Unsupported();
 std::shared_ptr<const Frame> Compose(
     const viz::SurfaceId& root_surface,

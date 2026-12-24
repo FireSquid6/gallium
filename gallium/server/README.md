@@ -93,8 +93,9 @@ revoked bridge images fail visibly, never as child-frame slots or Viz readback.
 - Browser publication deduplicates identical state and replaces one immutable
   latest frame per tab. Each attachment has one pending state, clipboard reply
   and render target. A worker posts at most 128 outstanding UI commands before
-  disconnecting an overflowing sender. Full internal JSON is under 2 MiB; it never contains page
-  pixels. One nonblocking eventfd counter per subscriber, **not** a task or
+  disconnecting an overflowing sender. Internal capture JSON is at most 4 MiB,
+  including at most 2 MiB minus 64 bytes outside unique deferred static base64
+  bodies. It never contains page pixels. One nonblocking eventfd counter per subscriber, **not** a task or
   payload per publish. A blocked writer retains its last successful state,
   one target state and at most one serialized update; it holds no shared lock.
   On wake, it diffs the newest state directly against its own sent baseline.
@@ -129,8 +130,9 @@ capture is pending or explicitly unsupported, the browser can mark just
 its empty slot gray after checking the live compositor viewport. Missing
 edges, invalid captures or geometry, deeper nesting and aggregate budget
 overflow still fail the entire composition. Per tab, at most 129 captures and 4 MiB of
-capture JSON are retained; the final 129-layer and 2 MiB limits apply to the
-whole tree. The browser bounds group and shadow work by the enclosing root
+capture JSON are retained; the final 129-layer, internal capture and 2 MiB
+wire snapshot limits apply to the whole tree. Deferred static draws have a
+separate 2 MiB RGBA allowance, at most 1 MiB per draw before cropping. The browser bounds group and shadow work by the enclosing root
 layer clips; the client independently charges actual device clips.
 Accelerated canvas/WebGL can contribute
 `kTexture` or texture-backed paint; `kVideo`, UI resources, other scrollbars,

@@ -217,8 +217,9 @@ renderable update must reset. Invalid updates close the connection.
   reports partial rendering while the command is retained; a normal ops
   replacement or layer removal clears it.
 * Per replay: 8192 ops, 4096 incoming assets, save depth 64, 32768 unique path verbs, 131072
-  expanded verbs, 1 MiB RGBA (each dimension at most 1024), counting repeated
-  draws even on cache hits. Up to eight nested groups and 32 Mi pixels of
+  expanded verbs, 2 MiB deferred static RGBA plus 1 MiB inline RGBA. Each
+  source is at most 1 MiB and 1024 per axis. Charge the full source on every
+  draw, including crops and cache hits, even after deferred completion. Up to eight nested groups and 32 Mi pixels of
   cumulative device clips for groups and shadows. Coordinates within ±262144.
 
 ## Build and check
