@@ -53,6 +53,29 @@ TEST_F(ComposeTest, RequiresExactLiveSinkAndBothSequences) {
   EXPECT_TRUE(Rejected());
 }
 
+TEST_F(ComposeTest, HitRequiresCurrentComposedEdgeAndClippedTransform) {
+  auto* geometry = root.state.FindListByDottedPath("layers.1.geometry");
+  (*geometry)[4] = base::Value(2);
+  (*geometry)[8] = base::Value(10);
+  InputSlots slots;
+  Compose(main, root, {{1, surface}}, {{surface, {main, &child, {}}}}, &slots);
+  EXPECT_TRUE(AllowsHit(slots, main, surface, {30, 5}, {10, 5}));
+  EXPECT_FALSE(AllowsHit(slots, main, surface, {30, 5}, {20, 5}));
+  EXPECT_FALSE(AllowsHit(slots, main, surface, {40, 5}, {15, 5}));
+  EXPECT_FALSE(AllowsHit(slots, main, surface, {8, 5}, {-1, 5}));
+  EXPECT_FALSE(AllowsHit(slots, main, leaf, {30, 5}, {10, 5}));
+  EXPECT_FALSE(AllowsHit(slots, leaf, surface, {30, 5}, {10, 5}));
+  // A parent overlay hit by Blink wins over a ready child.
+  EXPECT_TRUE(AllowsHit(slots, main, main, {30, 5}, {30, 5}));
+  Compose(main, root, {{1, surface}}, {{surface, {main, nullptr, {}, 40, 30}}},
+          &slots);
+  EXPECT_FALSE(AllowsHit(slots, main, surface, {30, 5}, {10, 5}));
+  EXPECT_FALSE(AllowsHit(slots, main, main, {30, 5}, {30, 5}));
+  EXPECT_TRUE(AllowsHit(slots, main, main, {5, 5}, {5, 5}));
+  Compose(main, root, {{1, surface}}, {}, &slots);
+  EXPECT_TRUE(slots.empty());
+}
+
 TEST_F(ComposeTest, ReplacesOnlySlotPaintAndKeepsIndependentBackdrop) {
   auto* geometry = root.state.FindListByDottedPath("layers.1.geometry");
   (*geometry)[8] = base::Value(12);

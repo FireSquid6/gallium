@@ -44,7 +44,8 @@ def check(host, build):
 
         # Reusing one outline must not bypass the per-draw verb limit.
         for action in ('down', 'up'):
-            peer.command('mouse', view, claim=claim, x=10, y=30, type=action,
+            peer.command('mouse', view, claim=claim, presented=frame['commit'],
+                         x=10, y=30, type=action,
                          button=1, clicks=1, mods=0)
         while True:
             frame = peer.until(view=view)

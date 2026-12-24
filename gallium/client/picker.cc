@@ -235,7 +235,10 @@ class PageView final : public views::ImageView {
         gfx::ImageSkia::CreateFrom1xBitmap(page.bitmap)));
   }
 
+  int presented() const { return presented_; }
+
   void ClearPage() {
+    presented_ = 0;
     viewport_ = {};
     dragging_ = false;
     CancelClipboard();
@@ -246,6 +249,7 @@ class PageView final : public views::ImageView {
   void OnPaint(gfx::Canvas* canvas) override {
     ImageView::OnPaint(canvas);
     if (pending_commit_) {
+      presented_ = *pending_commit_;
       fprintf(stderr, "gallium present commit=%d\n", *pending_commit_);
       pending_commit_.reset();
     }
@@ -317,8 +321,10 @@ class PageView final : public views::ImageView {
   }
   void OnMouseCaptureLost() override { dragging_ = false; }
   bool OnMouseWheel(const ui::MouseWheelEvent& event) override {
-    auto point =
-        ViewportPoint(viewport_, GetImageBounds(), event.location(), false);
+    // RootView dispatches the original wheel event in root coordinates.
+    auto location = ConvertPointToTarget(GetWidget()->GetRootView(), this,
+                                         event.location());
+    auto point = ViewportPoint(viewport_, GetImageBounds(), location, false);
     if (!point || !controlled_) {
       return false;
     }
@@ -393,6 +399,7 @@ class PageView final : public views::ImageView {
   gfx::Size requested_;
   std::set<ui::DomCode> held_keys_;
   bool dragging_ = false;
+  int presented_ = 0;
   std::optional<int> pending_commit_;
   base::WeakPtrFactory<PageView> weak_{this};
 };
@@ -748,6 +755,10 @@ void Picker::TabSelectedAt(int index) {
 void Picker::Send(std::string_view op, base::DictValue fields) {
   if (!connection_ || !writer_) {
     return;
+  }
+  if (op == "mouse" || op == "wheel" || op == "key" || op == "copy" ||
+      op == "cut" || op == "paste") {
+    fields.Set("presented", page_->presented());
   }
   bool move = op == "mouse" && *fields.FindString("type") == "move";
   auto json = EncodeCommand(state_, op, std::move(fields));

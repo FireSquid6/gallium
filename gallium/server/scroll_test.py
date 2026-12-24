@@ -36,7 +36,8 @@ def check(host, build):
                 assert assets[op[4]][0] == 'path'
         previous = original
         for dy in (-120, 120):
-            peer.command('wheel', view, claim=claim, x=150, y=50, dx=0, dy=dy, mods=0)
+            peer.command('wheel', view, claim=claim, presented=frame['commit'],
+                         x=150, y=50, dx=0, dy=dy, mods=0)
             delta = peer.until(view=view, base=frame['commit'])
             assert not delta['assets']
             change, = [layer for layer in delta['layers'] if layer['id'] == original['id']]

@@ -49,7 +49,7 @@ def check(host, build, page='first'):
         # Withhold credit. Input and its resulting paint must pass the image.
         for action in ('down', 'up'):
             peer.command('mouse', view, claim=claim, x=50, y=32, type=action,
-                         button=1, clicks=1, mods=0)
+                         button=1, clicks=1, mods=0, presented=first['commit'])
         while True:
             event = peer.until(view=view)
             assert event.get('kind') != 'images' and 'error' not in event

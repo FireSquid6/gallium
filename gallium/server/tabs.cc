@@ -6,6 +6,7 @@
 
 #include <sys/eventfd.h>
 
+#include <deque>
 #include <map>
 #include <set>
 #include <utility>
@@ -19,7 +20,8 @@
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/time/time.h"
-// Only the implementation exposes paint holding and resize ACK control.
+#include "base/timer/timer.h"
+#include "components/input/render_input_router.h"
 #include "content/browser/renderer_host/render_widget_host_impl.h"  // nogncheck
 #include "content/browser/renderer_host/render_widget_host_view_base.h"  // nogncheck
 #include "content/public/browser/browser_thread.h"
@@ -56,15 +58,18 @@ struct Session;
 using Host = content::RenderFrameHost;
 using Widget = content::RenderWidgetHostImpl;
 
-Host* EmbeddingRoot(Host* host) {
-  // Same-widget local frames contribute to one export, not separate slots.
-  auto* parent = host->GetParent();
-  while (parent && parent->GetParent() &&
-         parent->GetParent()->GetRenderWidgetHost() ==
-             parent->GetRenderWidgetHost()) {
-    parent = parent->GetParent();
+// Same-widget local frames contribute to one export, not separate slots.
+Host* WidgetRoot(Host* host) {
+  while (host && host->GetParent() &&
+         host->GetParent()->GetRenderWidgetHost() ==
+             host->GetRenderWidgetHost()) {
+    host = host->GetParent();
   }
-  return parent;
+  return host;
+}
+
+Host* EmbeddingRoot(Host* host) {
+  return WidgetRoot(host->GetParent());
 }
 
 bool InScope(Host* host, Host* main) {
@@ -93,6 +98,7 @@ viz::SurfaceId Current(Host* host) {
 }
 
 struct Capture {
+  blink::DocumentToken document;
   viz::SurfaceId surface;
   std::shared_ptr<const Frame> frame;
   base::flat_map<int, viz::SurfaceId> slots;
@@ -114,12 +120,10 @@ class Tab final : public content::WebContentsObserver {
 
   void Select(const Client& client, bool claim_if_free = true);
   void CancelInput();
-  void Forward(const base::DictValue& command) {
-    input_.Forward(*web_contents(), command);
-  }
+  void Forward(base::DictValue command);
   void State(const Client& client);
   void Render(const Client& client, bool reset);
-  void Update(std::shared_ptr<const Frame> frame);
+  void Update(std::shared_ptr<const Frame> frame, InputSlots slots = {});
   void Receive(Host* host, Capture capture);
   void Refresh(Host* deleted = nullptr);
   void Copy(const Client& client, int intent, bool cut);
@@ -130,6 +134,14 @@ class Tab final : public content::WebContentsObserver {
   int claim = 0;
 
  private:
+  Host* Live(const viz::SurfaceId& surface);
+  void Dispatch();
+  void Query(const viz::SurfaceId& surface, gfx::PointF point);
+  void Hit(viz::SurfaceId parent,
+           gfx::PointF point,
+           const viz::FrameSinkId& sink,
+           const gfx::PointF& local);
+  void Finish(Host* target, gfx::PointF point);
   void RenderFrameDeleted(Host* host) override;
   void DidStartLoading() override;
   void DidStopLoading() override;
@@ -153,8 +165,15 @@ class Tab final : public content::WebContentsObserver {
   std::shared_ptr<const Frame> latest_;
   int commit_ = 0;
   InputState input_;
+  InputSlots slots_;
+  viz::SurfaceId root_;
+  // Earliest presentation still valid for the current documents and placements.
+  int generation_ = 0;
+  std::deque<base::DictValue> commands_;
+  base::OneShotTimer timeout_;
   int intent_ = 0;
   base::TimeTicks copy_deadline_;
+  base::WeakPtrFactory<Tab> queries_{this};
 };
 
 struct Session {
@@ -286,6 +305,7 @@ void Tab::Select(const Client& client, bool claim_if_free) {
   client->view = session_->selected = view;
   Directory().Remember(client->reconnect_id, client->generation, view);
   if (controller.lock() == client) {
+    CancelInput();
     ++claim;
     LOG(INFO) << "gallium control view=" << view << " claim=" << claim;
     web_contents()->Focus();
@@ -298,7 +318,143 @@ void Tab::Select(const Client& client, bool claim_if_free) {
 
 void Tab::CancelInput() {
   intent_ = 0;
-  input_.Cancel(*web_contents());
+  queries_.InvalidateWeakPtrs();
+  timeout_.Stop();
+  commands_.clear();
+  input_.Cancel();
+}
+
+Host* Tab::Live(const viz::SurfaceId& surface) {
+  auto* main = web_contents()->GetPrimaryMainFrame();
+  if (!surface.is_valid() || Current(main) != root_) {
+    return nullptr;
+  }
+  auto edge = slots_.find(surface);
+  if (surface != root_ && (edge == slots_.end() || !edge->second.ready)) {
+    return nullptr;
+  }
+  for (const auto& [id, capture] : captures_) {
+    if (capture.surface != surface) {
+      continue;
+    }
+    auto* host = Host::FromID(id);
+    if (!host || Current(host) != surface || host->GetMainFrame() != main ||
+        host->GetDocumentToken() != capture.document) {
+      return nullptr;
+    }
+    auto* widget_view = Widget::From(host->GetRenderWidgetHost())->GetView();
+    auto size = widget_view->GetCompositorViewportPixelSize();
+    if (widget_view->GetDeviceScaleFactor() != 1 ||
+        capture.frame->state.FindInt("width") != size.width() ||
+        capture.frame->state.FindInt("height") != size.height()) {
+      return nullptr;
+    }
+    if (host != main && (edge == slots_.end() ||
+                         Live(edge->second.parent) != EmbeddingRoot(host))) {
+      return nullptr;
+    }
+    return host;
+  }
+  return nullptr;
+}
+
+void Tab::Forward(base::DictValue command) {
+  auto presented = command.FindInt("presented").value_or(0);
+  if (!generation_ || presented < generation_ || presented > g_sequence ||
+      commands_.size() >= 64) {
+    CancelInput();
+    return;
+  }
+  commands_.push_back(std::move(command));
+  if (commands_.size() == 1) {
+    Dispatch();
+  }
+}
+
+void Tab::Dispatch() {
+  const auto& command = commands_.front();
+  auto* op = command.FindString("op");
+  if (*op == "key" || *op == "copy" || *op == "cut" || *op == "paste") {
+    auto* focused = web_contents()->GetFocusedFrame();
+    auto* root = WidgetRoot(focused);
+    Finish(root && Live(Current(root)) == root ? focused : nullptr, {});
+    return;
+  }
+  int x = command.FindInt("x").value_or(-1);
+  int y = command.FindInt("y").value_or(-1);
+  if (!gfx::Rect(web_contents()->GetContainerBounds().size()).Contains(x, y)) {
+    Finish(nullptr, {});
+    return;
+  }
+  // No submitted Viz hit-test data: ask Blink and fail closed.
+  timeout_.Start(FROM_HERE, base::Seconds(2), this, &Tab::CancelInput);
+  Query(root_, gfx::PointF(x, y));
+}
+
+void Tab::Query(const viz::SurfaceId& surface, gfx::PointF point) {
+  auto* host = Live(surface);
+  auto* router =
+      host ? Widget::From(host->GetRenderWidgetHost())->GetRenderInputRouter()
+           : nullptr;
+  if (!router || !router->input_target_client().is_bound() ||
+      !router->input_target_client().is_connected()) {
+    Finish(nullptr, {});
+    return;
+  }
+  router->input_target_client()->FrameSinkIdAt(
+      point, 0,
+      base::BindOnce(&Tab::Hit, queries_.GetWeakPtr(), surface, point));
+}
+
+void Tab::Hit(viz::SurfaceId parent,
+              gfx::PointF point,
+              const viz::FrameSinkId& sink,
+              const gfx::PointF& local) {
+  auto* host = Live(parent);
+  if (host && sink == parent.frame_sink_id() &&
+      AllowsHit(slots_, parent, parent, point, local)) {
+    Finish(host, point);
+    return;
+  }
+  for (const auto& [surface, slot] : slots_) {
+    if (host && surface.frame_sink_id() == sink && slot.parent == parent &&
+        AllowsHit(slots_, parent, surface, point, local)) {
+      Query(surface, local);
+      return;
+    }
+  }
+  Finish(nullptr, {});
+}
+
+void Tab::Finish(Host* target, gfx::PointF point) {
+  timeout_.Stop();
+  auto owner = controller.lock();
+  const auto& command = commands_.front();
+  if (!target || !owner || owner->closed || owner->view != view ||
+      command.FindInt("claim") != claim) {
+    CancelInput();
+    return;
+  }
+  auto* op = command.FindString("op");
+  if (*op == "copy" || *op == "cut") {
+    Copy(owner, command.FindInt("intent").value_or(0), *op == "cut");
+  } else if (*op == "paste") {
+    auto* text = command.FindString("text");
+    if (text && !text->empty() && text->size() <= kMaxText &&
+        !text->contains('\0')) {
+      {
+        ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);
+        writer.WriteText(base::UTF8ToUTF16(*text));
+      }
+      web_contents()->Paste();
+    }
+  } else {
+    input_.Forward(*web_contents(), *target, point, command);
+  }
+  commands_.pop_front();
+  if (!commands_.empty()) {
+    Dispatch();
+  }
 }
 
 void Tab::Release(const Client& client) {
@@ -309,8 +465,16 @@ void Tab::Release(const Client& client) {
   }
 }
 
-void Tab::Update(std::shared_ptr<const Frame> frame) {
-  if (latest_ && latest_->state == frame->state) {
+void Tab::Update(std::shared_ptr<const Frame> frame, InputSlots slots) {
+  auto root = frame->state.contains("error")
+                  ? viz::SurfaceId()
+                  : Current(web_contents()->GetPrimaryMainFrame());
+  if (root != root_ || slots != slots_ || !generation_) {
+    CancelInput();
+    root_ = root;
+    slots_ = std::move(slots);
+    generation_ = g_sequence + 1;
+  } else if (latest_ && latest_->state == frame->state) {
     return;
   }
   latest_ = std::move(frame);
@@ -347,8 +511,9 @@ void Tab::Refresh(Host* deleted) {
       return;
     }
     auto found = captures_.find(host->GetGlobalId());
-    const bool current =
-        found != captures_.end() && surface == found->second.surface;
+    const bool current = found != captures_.end() &&
+                         surface == found->second.surface &&
+                         host->GetDocumentToken() == found->second.document;
     if (current) {
       live.insert(found->first);
       bytes += found->second.bytes;
@@ -394,7 +559,10 @@ void Tab::Refresh(Host* deleted) {
     Update(capture.frame);
     return;
   }
-  Update(Compose(capture.surface, *capture.frame, capture.slots, children));
+  InputSlots approved;
+  auto frame = Compose(capture.surface, *capture.frame, capture.slots, children,
+                       &approved);
+  Update(std::move(frame), std::move(approved));
 }
 
 void Tab::RenderFrameDeleted(Host* host) {
@@ -414,6 +582,8 @@ void Tab::DidStopLoading() {
 void Tab::DidFinishNavigation(content::NavigationHandle* navigation) {
   if (navigation->HasCommitted() && !navigation->IsSameDocument() &&
       navigation->GetRenderFrameHost()->IsActive()) {
+    generation_ = 0;
+    CancelInput();
     if (navigation->IsInPrimaryMainFrame()) {
       captures_.clear();
     } else {
@@ -694,6 +864,10 @@ void Dispatch(Client client, base::DictValue command) {
   }
   auto* contents = tab.web_contents();
   auto& history = contents->GetController();
+  if (*op == "resize" || *op == "navigate" || *op == "back" ||
+      *op == "forward" || *op == "reload" || *op == "closeTab") {
+    tab.CancelInput();
+  }
   if (*op == "resize" && ValidViewport(command)) {
     Page::From(contents)->SetBounds(
         gfx::Rect(*command.FindInt("width"), *command.FindInt("height")));
@@ -719,21 +893,9 @@ void Dispatch(Client client, base::DictValue command) {
     history.GoForward();
   } else if (*op == "reload") {
     history.Reload(content::ReloadType::NORMAL, true);
-  } else if (*op == "copy" || *op == "cut") {
-    tab.Copy(client, command.FindInt("intent").value_or(0), *op == "cut");
-  } else if (*op == "paste") {
-    auto* text = command.FindString("text");
-    if (!text || text->empty() || text->size() > kMaxText ||
-        text->contains('\0') || !contents->GetFocusedFrame()) {
-      return;
-    }
-    {
-      ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);
-      writer.WriteText(base::UTF8ToUTF16(*text));
-    }
-    contents->Paste();
-  } else {
-    tab.Forward(command);
+  } else if (*op == "mouse" || *op == "wheel" || *op == "key" ||
+             *op == "copy" || *op == "cut" || *op == "paste") {
+    tab.Forward(std::move(command));
   }
 }
 
@@ -773,6 +935,7 @@ void Publish(content::ChildProcessId process,
           << " slots=" << slots.size()
           << " size=" << frame->state.FindInt("width").value_or(0) << "x"
           << frame->state.FindInt("height").value_or(0);
-  owner->Receive(match, {Current(match), std::move(frame), slots, bytes});
+  owner->Receive(match, {match->GetDocumentToken(), Current(match),
+                         std::move(frame), slots, bytes});
 }
 }  // namespace gallium

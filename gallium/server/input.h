@@ -10,6 +10,7 @@
 
 #include "base/values.h"
 #include "components/input/native_web_keyboard_event.h"
+#include "content/public/browser/weak_document_ptr.h"
 #include "third_party/blink/public/common/input/web_mouse_event.h"
 
 namespace content {
@@ -21,12 +22,17 @@ class InputState {
  public:
   InputState();
   ~InputState();
-  void Forward(content::WebContents& contents, const base::DictValue& command);
-  void Cancel(content::WebContents& contents);
+  void Forward(content::WebContents& contents,
+               content::RenderFrameHost& target,
+               gfx::PointF position,
+               const base::DictValue& command);
+  void Cancel();
 
  private:
   std::map<int, input::NativeWebKeyboardEvent> keys_;
   std::set<blink::WebMouseEvent::Button> buttons_;
+  content::WeakDocumentPtr pointer_;
+  content::WeakDocumentPtr keyboard_;
   gfx::PointF position_;
 };
 }  // namespace gallium

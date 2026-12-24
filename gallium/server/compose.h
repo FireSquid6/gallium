@@ -12,6 +12,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/values.h"
 #include "components/viz/common/surfaces/surface_id.h"
+#include "ui/gfx/geometry/point_f.h"
 
 namespace gallium {
 struct Frame {
@@ -32,6 +33,22 @@ struct ChildFrame {
   int height = 0;
 };
 
+struct InputSlot {
+  viz::SurfaceId parent;
+  base::ListValue geometry;
+  bool ready;
+  bool operator==(const InputSlot&) const = default;
+};
+using InputSlots = std::map<viz::SurfaceId, InputSlot>;
+
+// Blink decides stacking and pointer-events; the approved slot bounds its
+// answer.
+bool AllowsHit(const InputSlots& slots,
+               const viz::SurfaceId& parent,
+               const viz::SurfaceId& target,
+               gfx::PointF point,
+               gfx::PointF local);
+
 bool ValidViewport(const base::DictValue& value);
 bool ValidFrame(const base::DictValue& state);
 bool ValidCapture(const base::DictValue& state, size_t bytes);
@@ -40,7 +57,8 @@ std::shared_ptr<const Frame> Compose(
     const viz::SurfaceId& root_surface,
     const Frame& root,
     const base::flat_map<int, viz::SurfaceId>& slots,
-    const std::map<viz::SurfaceId, ChildFrame>& children);
+    const std::map<viz::SurfaceId, ChildFrame>& children,
+    InputSlots* approved = nullptr);
 }  // namespace gallium
 
 #endif  // GALLIUM_SERVER_COMPOSE_H_

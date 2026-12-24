@@ -1,0 +1,55 @@
+<!doctype html>
+<title>Frame input</title>
+<style>
+  body { margin: 0; height: 1200px; font: 18px sans-serif; background: #dee; }
+  input, button { font: inherit; width: 120px; height: 32px; }
+  input:focus { background: gold; }
+  iframe { border: none; width: 660px; height: 360px; }
+  section { position: absolute; left: 40px; top: 80px; overflow: hidden; width: 580px; height: 300px; }
+  #cover { position: absolute; left: 440px; top: 80px; }
+  footer { position: absolute; top: 875px; }
+</style>
+<button id="count">Click</button> <input> <span></span>
+<footer></footer>
+<script>
+const level = location.search.slice(1) || 'root';
+document.body.style.background = {root:'#dee', direct:'#cfc', nested:'#fce'}[level];
+const statusLine = document.querySelector('span');
+document.querySelector('footer').textContent = `${level} bottom`;
+let clicks = 0;
+if (level === 'root') {
+  const states = {};
+  addEventListener('message', ({data}) => {
+    states[data.level] = data.status;
+    document.title = ['root', 'direct', 'nested'].map(name => states[name]).join('|');
+  });
+}
+function report(event) {
+  const status = `${level} ${event} ${clicks} y=${scrollY}`;
+  statusLine.textContent = status;
+  top.postMessage({level, status}, 'http://127.0.0.1:38785');
+  fetch(`input.html?log=${level}-${event}-${clicks}-${scrollY}`);
+}
+count.onmousedown = () => report('down');
+count.onclick = () => { ++clicks; report('click'); };
+document.querySelector('input').onfocus = () => report('focus');
+document.querySelector('input').oninput = event => report(`type${event.target.value.length}`);
+addEventListener('wheel', event => report(`wheel${event.clientX},${event.clientY}`), {passive:true});
+addEventListener('scroll', () => report('scroll'));
+if (level !== 'nested') {
+  const site = level === 'root' ? 'localhost:38785/input.html?direct' : '127.0.0.1:38785/input.html?nested';
+  document.body.insertAdjacentHTML('beforeend', `<section><iframe src="http://${site}"></iframe></section><button id="cover">Cover</button>`);
+  document.querySelector('#cover').onclick = () => report('cover');
+  if (level === 'root') {
+    const replace = document.createElement('button');
+    replace.textContent = 'Replace';
+    replace.onclick = () => {
+      const old = document.querySelector('iframe');
+      old.replaceWith(old.cloneNode());
+      report('replace');
+    };
+    document.body.append(replace);
+  }
+}
+report('ready');
+</script>

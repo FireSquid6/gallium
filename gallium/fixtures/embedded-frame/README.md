@@ -72,9 +72,26 @@ titles or logs. Coordinates are CSS pixels from the content viewport origin.
     then **Remove left**: only slate remains under the label; the warning
     clears. **Reinsert left**: green Revision 0. The right stays at 2.
 
-Stop the fixture with Ctrl-C. Run `out/Gallium/gallium_server_unittests`
-for generation, clip containment and aggregate budget checks. This checks
-ordinary embedding, not provider challenges or cross-frame input.
+## Cross-site input
+
+With that server still running, open `http://127.0.0.1:38785/input.html`.
+The three rows are root (blue), direct (green) and nested (pink). Click
+**Click** once in each, focus its field and type distinct text. Check the
+gold focus highlight, each row's own count and text, and the aggregate tab
+title. Click the two **Cover** buttons over the child rows: only the root
+then direct status should change to `cover`. Wheel down inside pink, then
+inside the green strip above pink. Expect `nested bottom`, then `direct
+bottom`, with the root still at zero. Reverse in the opposite order.
+**Replace** must restore empty child fields without clearing the root.
+
+Run `python3 -B gallium/server/frame_input_test.py HOST BUILD_ID` against
+the disposable matched pair for the same routes, replacement, held press,
+observer and takeover checks. It synchronizes on wire paint and fixture
+reports, not elapsed time. The loopback fixture logs event names, lengths
+and scroll offsets, not typed text. Stop the fixture with Ctrl-C. Run
+`out/Gallium/gallium_server_unittests` for generation, pending and omitted
+slots, clip containment and aggregate budget checks. This checks ordinary
+embedding, not provider challenges.
 
 Gallium resolves up to two direct widget edges in the live primary tree.
 The browser matches the authenticated renderer and exact LocalSurfaceId

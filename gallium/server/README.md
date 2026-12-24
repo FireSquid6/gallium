@@ -39,6 +39,19 @@ It observes the saved view with a new render baseline or receives view zero
 and the current list if that tab closed. Only a fresh selection can open the
 initial blank page. See the [M7 smoke check](../../GALLIUM_M7_SMOKE.md).
 
+Mouse, wheel, key and clipboard commands include the client's last painted
+`presented` commit, never a target or surface ID. Older presentations stop
+qualifying when the tab's document, surface or composed slot placement changes.
+Because the export path never submits a Viz frame, the browser asks Blink's
+`InputTargetClient::FrameSinkIdAt` for stacking, pointer events and local
+coordinates at each widget hop. Each answer must match the browser's live
+widget, document and viewport and an approved direct slot, clip and inverse
+transform. Pending and omitted slots block input. No query result, invalid
+geometry or a changed claim cancels input rather than retrying on the parent.
+One query chain runs per tab (64 commands including the active one, two-second
+fail-closed timeout). Keys and explicit clipboard actions use Chromium focus.
+A held press is cancelled rather than dragged across widgets.
+
 A renderer-opened child joins its opener's session (32 tabs
 maximum); its own Chromium history, focus and DOM stay on the server.
 Copy/cut arms one bounded reply for the requesting controller, cleared on

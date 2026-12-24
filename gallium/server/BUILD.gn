@@ -26,6 +26,8 @@ test("gallium_server_unittests") {
     "//components/viz/common",
     "//gallium/protocol",
     "//testing/gtest",
+    "//ui/gfx/geometry",
+    "//ui/gfx/geometry:geometry_skia",
   ]
 }
 
@@ -68,6 +70,7 @@ executable("gallium_server") {
     "//services/viz/public/mojom:surfaces",
     "//ui/base/clipboard",
     "//ui/events:dom_keycode_converter",
+    "//ui/gfx/geometry",
     "//ui/gfx/geometry:geometry_skia",
     "//url",
   ]

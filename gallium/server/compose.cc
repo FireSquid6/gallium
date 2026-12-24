@@ -14,6 +14,8 @@
 #include "base/memory/raw_ref.h"
 #include "base/strings/string_number_conversions.h"
 #include "gallium/protocol/session.h"
+#include "ui/gfx/geometry/rect_f.h"
+#include "ui/gfx/geometry/transform.h"
 
 namespace gallium {
 namespace {
@@ -290,6 +292,7 @@ struct Composition {
   raw_ref<const std::map<viz::SurfaceId, ChildFrame>> children;
   raw_ref<Dict> assets;
   std::set<viz::SurfaceId> used;
+  InputSlots approved = {};
   size_t layers = 0;
 
   bool Fill(Dict& state,
@@ -311,7 +314,11 @@ struct Composition {
         return false;
       }
       const auto& child = found->second;
-      if (!child.frame || child.frame->explicitly_unsupported) {
+      bool ready = child.frame && !child.frame->explicitly_unsupported;
+      approved.emplace(
+          surface,
+          InputSlot{parent, slot->FindList("geometry")->Clone(), ready});
+      if (!ready) {
         if (!MarkMissing(*slot, child)) {
           return false;
         }
@@ -341,6 +348,43 @@ struct Composition {
 };
 }  // namespace
 
+bool AllowsHit(const InputSlots& slots,
+               const viz::SurfaceId& parent,
+               const viz::SurfaceId& target,
+               gfx::PointF point,
+               gfx::PointF local) {
+  bool allowed = parent == target && point == local;
+  for (const auto& [surface, slot] : slots) {
+    if (slot.parent != parent || (slot.ready && surface != target)) {
+      continue;
+    }
+    const auto& bounds = slot.geometry;
+    gfx::RectF clip(bounds[0].GetDouble(), bounds[1].GetDouble(),
+                    bounds[2].GetDouble(), bounds[3].GetDouble());
+    if (!clip.Contains(point)) {
+      continue;
+    }
+    auto transform = gfx::Transform::Affine(
+        bounds[4].GetDouble(), bounds[5].GetDouble(), bounds[6].GetDouble(),
+        bounds[7].GetDouble(), bounds[8].GetDouble(), bounds[9].GetDouble());
+    auto mapped = transform.InverseMapPoint(point);
+    gfx::RectF viewport(0, 0, bounds[10].GetDouble(), bounds[11].GetDouble());
+    if (!mapped) {
+      return false;
+    }
+    if (!viewport.Contains(*mapped)) {
+      continue;
+    }
+    if (!slot.ready) {
+      return false;
+    }
+    allowed = bounds[12].GetDouble() > 0 && viewport.Contains(local) &&
+              std::abs(mapped->x() - local.x()) < 1 &&
+              std::abs(mapped->y() - local.y()) < 1;
+  }
+  return allowed;
+}
+
 bool ValidCapture(const Dict& state, size_t bytes) {
   return ValidFrame(state) && WithinBudget(state, false, bytes);
 }
@@ -353,7 +397,11 @@ std::shared_ptr<const Frame> Compose(
     const viz::SurfaceId& root_surface,
     const Frame& root,
     const base::flat_map<int, viz::SurfaceId>& slots,
-    const std::map<viz::SurfaceId, ChildFrame>& children) {
+    const std::map<viz::SurfaceId, ChildFrame>& children,
+    InputSlots* approved) {
+  if (approved) {
+    approved->clear();
+  }
   if (!root_surface.is_valid() || !ValidFrame(root.state) ||
       !WithinBudget(root.state, false)) {
     return Unsupported();
@@ -368,6 +416,9 @@ std::shared_ptr<const Frame> Compose(
   if (!json || !WithinBudget(state, true, json->size())) {
     VLOG(1) << "gallium unsupported frame composition or aggregate budget";
     return Unsupported();
+  }
+  if (approved) {
+    *approved = std::move(composition.approved);
   }
   return std::make_shared<Frame>(root.source, std::move(state));
 }

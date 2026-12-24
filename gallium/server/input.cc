@@ -70,6 +70,7 @@ void Key(std::map<int, input::NativeWebKeyboardEvent>& keys,
 void Scroll(content::RenderWidgetHost& host,
             const base::DictValue& command,
             gfx::PointF position,
+            gfx::PointF screen,
             int mods) {
   auto dx = command.FindInt("dx");
   auto dy = command.FindInt("dy");
@@ -79,7 +80,7 @@ void Scroll(content::RenderWidgetHost& host,
   }
   Wheel event(Type::kMouseWheel, mods, base::TimeTicks::Now());
   event.SetPositionInWidget(position);
-  event.SetPositionInScreen(position);
+  event.SetPositionInScreen(screen);
   event.delta_x = *dx;
   event.delta_y = *dy;
   event.wheel_ticks_x = (*dx > 0) - (*dx < 0);
@@ -99,6 +100,8 @@ InputState::InputState() = default;
 InputState::~InputState() = default;
 
 void InputState::Forward(content::WebContents& contents,
+                         content::RenderFrameHost& target,
+                         gfx::PointF position,
                          const base::DictValue& command) {
   auto* op = command.FindString("op");
   int mods = command.FindInt("mods").value_or(-1);
@@ -106,21 +109,23 @@ void InputState::Forward(content::WebContents& contents,
   if (!op || (mods & ~(0x1fff | blink::WebInputEvent::kAltGrKey))) {
     return;
   }
+  auto& host = *target.GetRenderWidgetHost();
   if (*op == "key") {
-    if (auto* focused = contents.GetFocusedFrame()) {
-      Key(keys_, *focused->GetRenderWidgetHost(), command, mods);
+    if (!keys_.empty() && keyboard_.AsRenderFrameHostIfValid() != &target) {
+      Cancel();
     }
+    keyboard_ = target.GetWeakDocumentPtr();
+    Key(keys_, host, command, mods);
     return;
   }
-  int x = command.FindInt("x").value_or(-1);
-  int y = command.FindInt("y").value_or(-1);
-  if (!gfx::Rect(contents.GetContainerBounds().size()).Contains(x, y)) {
+  if (!buttons_.empty() && pointer_.AsRenderFrameHostIfValid() != &target) {
+    Cancel();
     return;
   }
-  gfx::PointF position(x, y);
-  auto& host = *contents.GetPrimaryMainFrame()->GetRenderWidgetHost();
+  pointer_ = target.GetWeakDocumentPtr();
+  gfx::PointF screen(*command.FindInt("x"), *command.FindInt("y"));
   if (*op == "wheel") {
-    Scroll(host, command, position, mods);
+    Scroll(host, command, position, screen, mods);
     return;
   }
   auto* action = command.FindString("type");
@@ -147,24 +152,26 @@ void InputState::Forward(content::WebContents& contents,
     return;
   }
   position_ = position;
-  host.ForwardMouseEvent(blink::WebMouseEvent(type, position, position,
+  host.ForwardMouseEvent(blink::WebMouseEvent(type, position, screen,
                                               buttons[button], clicks, mods,
                                               base::TimeTicks::Now()));
 }
-void InputState::Cancel(content::WebContents& contents) {
-  if (!buttons_.empty()) {
-    auto* host = contents.GetPrimaryMainFrame()->GetRenderWidgetHost();
-    // Zero click count ends pointer capture without activating the target.
-    for (auto button : buttons_) {
-      host->ForwardMouseEvent(blink::WebMouseEvent(Type::kMouseUp, position_,
-                                                   position_, button, 0, 0,
-                                                   base::TimeTicks::Now()));
-    }
-    buttons_.clear();
+void InputState::Cancel() {
+  auto* owner = pointer_.AsRenderFrameHostIfValid();
+  if (!buttons_.empty() && owner && owner->IsActive() &&
+      owner->IsRenderFrameLive()) {
+    auto* host = owner->GetRenderWidgetHost();
+    // Blink resets drag and capture on a buttonless leave. Even a zero-count
+    // mouseup can activate the pressed element after control has changed.
+    host->ForwardMouseEvent(blink::WebMouseEvent(Type::kMouseLeave, position_,
+                                                 position_, Button::kNoButton,
+                                                 0, 0, base::TimeTicks::Now()));
     content::RenderWidgetHostImpl::From(host)->LostCapture();
     host->DragSourceSystemDragEnded();
   }
-  if (auto* frame = contents.GetFocusedFrame()) {
+  buttons_.clear();
+  auto* frame = keyboard_.AsRenderFrameHostIfValid();
+  if (frame && frame->IsActive() && frame->IsRenderFrameLive()) {
     for (auto& [code, event] : keys_) {
       event.SetType(Type::kKeyUp);
       event.SetModifiers(0);
