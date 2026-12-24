@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Gallium frame child</title>
+<style>
+  body { margin: 24px; background: #127052; color: white; font: 24px/36px sans-serif; }
+  aside { position: absolute; top: 192px; left: 0; width: 100%; background: red; }
+</style>
+<header>Child · localhost</header>
+<div>Revision 0</div>
+<aside>Outside clip</aside>
+<script>
+  let revision = 0;
+  window.onmessage = event => {
+    if (event.source !== parent || event.origin !== 'http://127.0.0.1:38785' ||
+        event.data !== 'update') return;
+    document.querySelector('div').textContent = `Revision ${++revision}`;
+  };
+</script>

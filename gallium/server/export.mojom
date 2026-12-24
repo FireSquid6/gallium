@@ -4,9 +4,12 @@
 
 module gallium.mojom;
 
-import "mojo/public/mojom/base/unguessable_token.mojom";
+import "services/viz/public/mojom/compositing/local_surface_id.mojom";
+import "services/viz/public/mojom/compositing/surface_id.mojom";
 
 interface PageExport {
   // Browser receipt frees the single encoder slot; never waits for a client.
-  Snapshot(mojo_base.mojom.UnguessableToken surface, int32 commit, string json) => ();
+  // The browser supplies the owning FrameSinkId from the authenticated view.
+  Snapshot(viz.mojom.LocalSurfaceId surface, int32 commit, string json,
+           map<int32, viz.mojom.SurfaceId> slots) => ();
 };

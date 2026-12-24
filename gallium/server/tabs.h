@@ -11,10 +11,11 @@
 #include <memory>
 #include <string>
 
+#include "base/containers/flat_map.h"
 #include "base/files/scoped_file.h"
 #include "base/synchronization/lock.h"
-#include "base/unguessable_token.h"
 #include "base/values.h"
+#include "components/viz/common/surfaces/surface_id.h"
 #include "content/public/common/child_process_id.h"
 
 namespace headless {
@@ -22,16 +23,7 @@ class HeadlessBrowserContext;
 }
 
 namespace gallium {
-inline bool ValidViewport(const base::DictValue& value) {
-  int width = value.FindInt("width").value_or(0);
-  int height = value.FindInt("height").value_or(0);
-  return width > 0 && width <= 2048 && height > 0 && height <= 2048;
-}
-
-struct Frame {
-  int source;
-  base::DictValue state;
-};
+struct Frame;
 
 struct Outbox {
   int view = 0;
@@ -71,8 +63,10 @@ void Attach(std::shared_ptr<Attachment> client);
 void Dispatch(std::shared_ptr<Attachment> client, base::DictValue command);
 void Detach(std::shared_ptr<Attachment> client);
 void Publish(content::ChildProcessId process,
-             const base::UnguessableToken& surface,
-             std::shared_ptr<const Frame> frame);
+             const viz::LocalSurfaceId& surface,
+             std::shared_ptr<const Frame> frame,
+             const base::flat_map<int, viz::SurfaceId>& slots,
+             size_t bytes);
 }  // namespace gallium
 
 #endif  // GALLIUM_SERVER_TABS_H_

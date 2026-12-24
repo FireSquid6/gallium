@@ -38,6 +38,7 @@
 // Linked by content/public/common; :switches itself is content-private.
 #include "content/public/common/content_switches.h"  // nogncheck
 #include "gallium/protocol/session.h"
+#include "gallium/server/compose.h"
 #include "gallium/server/export.h"
 #include "gallium/server/export.mojom.h"
 #include "headless/lib/browser/headless_browser_context_impl.h"
@@ -148,23 +149,6 @@ std::string Update(const Frame& frame,
   return base::WriteJson(message).value_or("");
 }
 
-bool ValidFrame(const base::DictValue& state) {
-  const auto* layers = state.FindDict("layers");
-  if (!ValidViewport(state) || !layers || layers->size() > 129 ||
-      !state.FindList("order") || !state.FindDict("assets")) {
-    return false;
-  }
-  for (auto [key, value] : *layers) {
-    const auto* layer = value.GetIfDict();
-    if (!layer || !layer->FindInt("id") || !layer->FindList("geometry") ||
-        !layer->FindList("ops") ||
-        key != base::NumberToString(*layer->FindInt("id"))) {
-      return false;
-    }
-  }
-  return true;
-}
-
 void Stream(int socket, SessionServer& server) {
   auto client = std::make_shared<Attachment>(server);
   auto ui = content::GetUIThreadTaskRunner();
@@ -220,6 +204,10 @@ void Stream(int socket, SessionServer& server) {
     }
     auto json =
         Update(*next.frame, next.commit, previous.get(), base_id, next.view);
+    if (json.empty() || json.size() > kMaxSnapshotBytes) {
+      next.frame = Unsupported();
+      json = Update(*next.frame, next.commit, nullptr, 0, next.view);
+    }
     if (!server.SendSnapshot(json)) {
       break;
     }
@@ -253,21 +241,26 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
     }
   }
 
-  void Snapshot(const base::UnguessableToken& surface,
+  void Snapshot(const viz::LocalSurfaceId& surface,
                 int32_t commit,
                 const std::string& json,
+                const base::flat_map<int32_t, viz::SurfaceId>& slots,
                 SnapshotCallback receipt) override {
     base::ScopedClosureRunner received(std::move(receipt));
     static_assert(kSnapshotLimit == kMaxSnapshotBytes);
-    if (commit < 0 || json.empty() || json.size() > kMaxSnapshotBytes) {
+    if (commit < 0 || json.empty() || json.size() > kMaxSnapshotBytes ||
+        slots.size() > 128) {
+      Publish(receivers_.current_context(), surface, Unsupported(), {}, 0);
       return;
     }
     auto state = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC, 12);
     if (!state || !ValidFrame(*state)) {
-      state = base::DictValue().Set("error", "unsupported");
+      Publish(receivers_.current_context(), surface, Unsupported(), {}, 0);
+      return;
     }
     Publish(receivers_.current_context(), surface,
-            std::make_shared<const Frame>(commit, std::move(*state)));
+            std::make_shared<const Frame>(commit, std::move(*state)), slots,
+            json.size());
   }
 
  private:

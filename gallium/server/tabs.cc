@@ -21,19 +21,20 @@
 #include "base/time/time.h"
 // Only the implementation exposes paint holding and resize ACK control.
 #include "content/browser/renderer_host/render_widget_host_impl.h"  // nogncheck
+#include "content/browser/renderer_host/render_widget_host_view_base.h"  // nogncheck
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/render_widget_host.h"
-#include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "gallium/protocol/session.h"
+#include "gallium/server/compose.h"
 #include "gallium/server/input.h"
 #include "headless/lib/browser/headless_web_contents_impl.h"
 #include "headless/public/headless_browser_context.h"
-#include "ui/aura/window.h"
 #include "ui/base/clipboard/scoped_clipboard_writer.h"
 #include "url/gurl.h"
 
@@ -51,6 +52,39 @@ headless::HeadlessBrowserContext* g_context = nullptr;
 int g_next_view = 0;
 int g_sequence = 0;
 struct Session;
+
+using Host = content::RenderFrameHost;
+using Widget = content::RenderWidgetHostImpl;
+
+bool DirectChild(Host* host, Host* main) {
+  // A local subframe shares its ancestor's widget. Only a distinct widget
+  // embedded by this root can occupy one of its surface slots.
+  return host->GetParent() && host->GetMainFrame() == main &&
+         host->GetParent()->GetRenderWidgetHost() ==
+             main->GetRenderWidgetHost();
+}
+
+viz::SurfaceId Current(Host* host) {
+  if (!host->IsActive() || !host->IsRenderFrameLive()) {
+    return {};
+  }
+  auto* widget = Widget::From(host->GetRenderWidgetHost());
+  if (host->GetParent() && host->GetParent()->GetRenderWidgetHost() == widget) {
+    return {};
+  }
+  auto* view = widget->GetView();
+  if (!view || view->GetFrameSinkId() != widget->GetFrameSinkId()) {
+    return {};
+  }
+  return viz::SurfaceId(view->GetFrameSinkId(), view->GetLocalSurfaceId());
+}
+
+struct Capture {
+  viz::SurfaceId surface;
+  std::shared_ptr<const Frame> frame;
+  base::flat_map<int, viz::SurfaceId> slots;
+  size_t bytes;
+};
 
 class Tab final : public content::WebContentsObserver {
  public:
@@ -73,6 +107,8 @@ class Tab final : public content::WebContentsObserver {
   void State(const Client& client);
   void Render(const Client& client, bool reset);
   void Update(std::shared_ptr<const Frame> frame);
+  void Receive(Host* host, Capture capture);
+  void Refresh();
   void Copy(const Client& client, int intent, bool cut);
   void Release(const Client& client);
 
@@ -81,6 +117,7 @@ class Tab final : public content::WebContentsObserver {
   int claim = 0;
 
  private:
+  void RenderFrameDeleted(Host* host) override;
   void DidStartLoading() override;
   void DidStopLoading() override;
   void DidFinishNavigation(content::NavigationHandle*) override;
@@ -99,6 +136,7 @@ class Tab final : public content::WebContentsObserver {
                                const std::u16string& text) override;
 
   const base::raw_ref<Session> session_;
+  std::map<content::GlobalRenderFrameHostId, Capture> captures_;
   std::shared_ptr<const Frame> latest_;
   int commit_ = 0;
   InputState input_;
@@ -240,6 +278,7 @@ void Tab::Select(const Client& client, bool claim_if_free) {
     web_contents()->Focus();
     web_contents()->GetPrimaryMainFrame()->GetRenderWidgetHost()->Focus();
   }
+  Refresh();
   State(client);
   Render(client, true);
 }
@@ -272,6 +311,70 @@ void Tab::Update(std::shared_ptr<const Frame> frame) {
   }
 }
 
+void Tab::Receive(Host* host, Capture capture) {
+  auto* widget = Widget::From(host->GetRenderWidgetHost());
+  widget->ForceFirstFrameAfterNavigationTimeout();
+  widget->SynchronizeVisualPropertiesIgnoringPendingAck();
+  captures_.insert_or_assign(host->GetGlobalId(), std::move(capture));
+  Refresh();
+}
+
+void Tab::Refresh() {
+  auto* main = web_contents()->GetPrimaryMainFrame();
+  std::map<viz::SurfaceId, const Frame*> children;
+  std::set<content::GlobalRenderFrameHostId> live;
+  size_t bytes = 0;
+  main->ForEachRenderFrameHost([&](Host* host) {
+    const auto surface = Current(host);
+    if (!surface.is_valid() || (host != main && !DirectChild(host, main))) {
+      return;
+    }
+    auto found = captures_.find(host->GetGlobalId());
+    if (found == captures_.end() || surface != found->second.surface) {
+      // The previous child size may never have produced a Viz ACK. Push the
+      // latest browser-owned properties even if its old export was discarded.
+      if (host != main) {
+        Widget::From(host->GetRenderWidgetHost())
+            ->SynchronizeVisualPropertiesIgnoringPendingAck();
+      }
+      return;
+    }
+    const auto& capture = found->second;
+    live.insert(found->first);
+    bytes += capture.bytes;
+    if (host != main && capture.slots.empty() &&
+        Widget::From(host->GetRenderWidgetHost())
+                ->GetView()
+                ->GetDeviceScaleFactor() == 1) {
+      children.emplace(capture.surface, capture.frame.get());
+    }
+  });
+  std::erase_if(captures_,
+                [&](const auto& item) { return !live.contains(item.first); });
+  if (bytes > 2 * kMaxSnapshotBytes || captures_.size() > 129) {
+    captures_.clear();
+  }
+  auto root = captures_.find(main->GetGlobalId());
+  if (root == captures_.end()) {
+    if (latest_) {
+      Update(Unsupported());
+    }
+    return;
+  }
+  const auto& capture = root->second;
+  if (capture.slots.empty()) {
+    Update(capture.frame);
+    return;
+  }
+  Update(Compose(*capture.frame, capture.slots, children));
+}
+
+void Tab::RenderFrameDeleted(Host* host) {
+  if (captures_.erase(host->GetGlobalId())) {
+    Refresh();
+  }
+}
+
 void Tab::DidStartLoading() {
   intent_ = 0;
   session_->Notify();
@@ -279,7 +382,16 @@ void Tab::DidStartLoading() {
 void Tab::DidStopLoading() {
   session_->Notify();
 }
-void Tab::DidFinishNavigation(content::NavigationHandle*) {
+void Tab::DidFinishNavigation(content::NavigationHandle* navigation) {
+  if (navigation->HasCommitted() && !navigation->IsSameDocument() &&
+      navigation->GetRenderFrameHost()->IsActive()) {
+    if (navigation->IsInPrimaryMainFrame()) {
+      captures_.clear();
+    } else {
+      captures_.erase(navigation->GetRenderFrameHost()->GetGlobalId());
+    }
+    Refresh();
+  }
   session_->Notify();
 }
 void Tab::TitleWasSet(content::NavigationEntry*) {
@@ -287,8 +399,8 @@ void Tab::TitleWasSet(content::NavigationEntry*) {
 }
 void Tab::PrimaryMainFrameRenderProcessGone(base::TerminationStatus) {
   intent_ = 0;
-  Update(std::make_shared<Frame>(
-      0, base::DictValue().Set("error", "unsupported")));
+  captures_.clear();
+  Update(Unsupported());
 }
 
 void Tab::WebContentsDestroyed() {
@@ -535,6 +647,7 @@ void Dispatch(Client client, base::DictValue command) {
   }
   auto& tab = *session.tabs.at(client->view);
   if (*op == "reset") {
+    tab.Refresh();
     tab.Render(client, true);
     return;
   }
@@ -559,6 +672,7 @@ void Dispatch(Client client, base::DictValue command) {
     content::RenderWidgetHostImpl::From(
         contents->GetPrimaryMainFrame()->GetRenderWidgetHost())
         ->SynchronizeVisualPropertiesIgnoringPendingAck();
+    tab.Refresh();
   } else if (*op == "closeTab") {
     Page::From(contents)->Close();
   } else if (*op == "navigate") {
@@ -595,25 +709,41 @@ void Dispatch(Client client, base::DictValue command) {
 }
 
 void Publish(content::ChildProcessId process,
-             const base::UnguessableToken& surface,
-             std::shared_ptr<const Frame> frame) {
+             const viz::LocalSurfaceId& surface,
+             std::shared_ptr<const Frame> frame,
+             const base::flat_map<int, viz::SurfaceId>& slots,
+             size_t bytes) {
+  Tab* owner = nullptr;
+  Host* match = nullptr;
+  bool ambiguous = false;
   for (auto& [name, session] : Sessions()) {
     for (auto& [id, tab] : session.tabs) {
       auto* main = tab->web_contents()->GetPrimaryMainFrame();
-      if (main->GetProcess()->GetID() != process) {
-        continue;
-      }
-      auto* view = main->GetRenderWidgetHost()->GetView();
-      if (view && view->GetNativeView() &&
-          view->GetNativeView()->GetLocalSurfaceId().embed_token() == surface) {
-        // No Viz frame will arrive to release Chromium's input hold. Release
-        // it when this widget's exported tree is ready, before publication.
-        content::RenderWidgetHostImpl::From(main->GetRenderWidgetHost())
-            ->ForceFirstFrameAfterNavigationTimeout();
-        tab->Update(std::move(frame));
-        return;
-      }
+      main->ForEachRenderFrameHost([&](Host* host) {
+        if (host->GetProcess()->GetID() != process ||
+            host->GetMainFrame() != main ||
+            Current(host).local_surface_id() != surface) {
+          return;
+        }
+        ambiguous |= match != nullptr;
+        match = host;
+        owner = tab.get();
+      });
     }
   }
+  if (!match || ambiguous || !surface.is_valid()) {
+    return;
+  }
+  auto* main = owner->web_contents()->GetPrimaryMainFrame();
+  if (match != main && !DirectChild(match, main)) {
+    return;
+  }
+  VLOG(1) << "gallium widget view=" << owner->view
+          << " pid=" << match->GetProcess()->GetProcess().Pid()
+          << " origin=" << match->GetLastCommittedOrigin().Serialize()
+          << " slots=" << slots.size()
+          << " size=" << frame->state.FindInt("width").value_or(0) << "x"
+          << frame->state.FindInt("height").value_or(0);
+  owner->Receive(match, {Current(match), std::move(frame), slots, bytes});
 }
 }  // namespace gallium

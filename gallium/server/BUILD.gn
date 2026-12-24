@@ -3,17 +3,37 @@
 # found in the LICENSE file.
 
 import("//mojo/public/tools/bindings/mojom.gni")
+import("//testing/test.gni")
 
 assert(is_linux)
 
 mojom("page_export") {
   sources = [ "export.mojom" ]
-  public_deps = [ "//mojo/public/mojom/base" ]
+  public_deps = [ "//services/viz/public/mojom:surfaces" ]
+}
+
+test("gallium_server_unittests") {
+  public = []
+  sources = [
+    "compose.cc",
+    "compose.h",
+    "compose_unittest.cc",
+  ]
+  deps = [
+    "//base",
+    "//base/test:run_all_unittests",
+    "//base/test:test_support",
+    "//components/viz/common",
+    "//gallium/protocol",
+    "//testing/gtest",
+  ]
 }
 
 executable("gallium_server") {
   public = []
   sources = [
+    "compose.cc",
+    "compose.h",
     "export.cc",
     "export.h",
     "input.cc",
@@ -29,6 +49,7 @@ executable("gallium_server") {
     "//cc",
     "//cc/paint",
     "//components/input",
+    "//components/viz/common",
     "//content/public/browser",
     "//content/public/renderer",
     "//content/public/app",
@@ -43,7 +64,7 @@ executable("gallium_server") {
     "//skia",
     "//skia:skia_core_public_headers",
     "//third_party/blink/public/common",
-    "//ui/aura",
+    "//services/viz/public/mojom:surfaces",
     "//ui/base/clipboard",
     "//ui/events:dom_keycode_converter",
     "//ui/gfx/geometry:geometry_skia",

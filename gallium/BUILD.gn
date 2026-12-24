@@ -12,5 +12,6 @@ group("gallium") {
     "//gallium/client:gallium_client_unittests",
     "//gallium/protocol:gallium_protocol_unittests",
     "//gallium/server:gallium_server",
+    "//gallium/server:gallium_server_unittests",
   ]
 }

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "base/base64.h"
+#include "base/containers/flat_map.h"
 #include "base/functional/bind.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
@@ -20,11 +21,11 @@
 #include "base/strings/stringprintf.h"
 #include "base/synchronization/lock.h"
 #include "base/task/thread_pool.h"
-#include "base/unguessable_token.h"
 #include "base/values.h"
 #include "cc/layers/painted_scrollbar_layer_impl.h"
 #include "cc/layers/picture_layer_impl.h"
 #include "cc/layers/render_surface_impl.h"
+#include "cc/layers/surface_layer_impl.h"
 #include "cc/paint/display_item_list.h"
 #include "cc/paint/draw_looper.h"
 #include "cc/paint/frame_metadata.h"
@@ -48,9 +49,9 @@
 #include "third_party/skia/include/core/SkPathBuilder.h"
 #include "third_party/skia/include/core/SkPixmap.h"
 #include "third_party/skia/include/utils/SkNoDrawCanvas.h"
-#include "ui/gfx/geometry/skia_conversions.h"
 #include "third_party/skia/src/core/SkMaskFilterBase.h"  // nogncheck
 #include "third_party/skia/src/shaders/SkShaderBase.h"   // nogncheck
+#include "ui/gfx/geometry/skia_conversions.h"
 // Pinned Skia: the public Iter does not distinguish horizontal from full
 // positioning, so its experimental point buffer is unsafe for shaped runs.
 #include "third_party/skia/src/core/SkTextBlobPriv.h"  // nogncheck
@@ -77,17 +78,18 @@ struct Layer {
 using ImageFrames = std::map<cc::PaintImage::Id, size_t>;
 
 struct Commit {
-  base::UnguessableToken surface;
+  viz::LocalSurfaceId surface;
   int number;
   gfx::Rect viewport;
   SkColor background;
   std::vector<Layer> layers;
   bool supported = true;
   ImageFrames frames = {};
+  base::flat_map<int, viz::SurfaceId> slots = {};
 };
 
 Commit Capture(cc::LayerTreeImpl& tree) {
-  Commit commit{tree.local_surface_id_from_parent().embed_token(),
+  Commit commit{tree.local_surface_id_from_parent(),
                 tree.source_frame_number(),
                 tree.GetDeviceViewport(),
                 tree.background_color().toSkColor(),
@@ -209,6 +211,16 @@ Commit Capture(cc::LayerTreeImpl& tree) {
       if (bar->thumb_color()) {
         item.thumb_color = bar->thumb_color()->toSkColor();
       }
+    } else if (layer->GetLayerType() == cc::mojom::LayerType::kSurface) {
+      const auto* surface = static_cast<cc::SurfaceLayerImpl*>(layer);
+      if (!root || tree.device_scale_factor() != 1 ||
+          !surface->range().IsValid() || surface->is_reflection() ||
+          surface->override_child_paint_flags() ||
+          surface->stretch_content_to_fill_bounds()) {
+        commit.supported = false;
+        break;
+      }
+      commit.slots.emplace(layer->id() + 1, surface->range().end());
     } else if (layer->GetLayerType() != cc::mojom::LayerType::kSolidColor) {
       LOG(ERROR) << "gallium unsupported layer type="
                  << static_cast<int>(layer->GetLayerType());
@@ -292,7 +304,7 @@ class Encoder {
         AddLayer(layer.id + 1, layer.clip, gfx::Transform(), view.size(),
                  layer.opacity);
       } else {
-        if (!PaintLayer(layer)) {
+        if (!commit.slots.contains(layer.id + 1) && !PaintLayer(layer)) {
           return false;
         }
         AddLayer(layer.id + 1, layer.clip, layer.transform, layer.bounds,
@@ -1052,7 +1064,7 @@ void EncodeLatest() {
     queue.pending.pop_front();
   }
   queue.sink->Snapshot(commit.surface, commit.number, Encoder().Encode(commit),
-                       base::BindOnce(&EncodeLatest));
+                       commit.slots, base::BindOnce(&EncodeLatest));
 }
 
 void Enqueue(cc::LayerTreeImpl& tree) {
@@ -1062,8 +1074,9 @@ void Enqueue(cc::LayerTreeImpl& tree) {
   auto commit = Capture(tree);
   auto& queue = Queue();
   base::AutoLock lock(queue.lock);
-  auto slot =
-      std::ranges::find(queue.pending, commit.surface, &Commit::surface);
+  auto slot = std::ranges::find(
+      queue.pending, commit.surface.embed_token(),
+      [](const Commit& item) { return item.surface.embed_token(); });
   if (slot != queue.pending.end()) {
     *slot = std::move(commit);
   } else {
