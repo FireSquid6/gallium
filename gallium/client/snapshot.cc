@@ -34,6 +34,7 @@
 #include "third_party/skia/include/core/SkPathBuilder.h"
 #include "third_party/skia/include/core/SkPixmap.h"
 #include "third_party/skia/include/effects/SkGradient.h"
+#include "third_party/skia/include/effects/SkLumaColorFilter.h"
 
 namespace gallium {
 namespace {
@@ -186,6 +187,7 @@ struct Replay {
   size_t offscreen_pixels = 32 * 1024 * 1024;
   std::vector<int> layer_depths = {};
   int mask_depth = 0;
+  int dst_in_depth = 0;
 
   bool ChargeClip(SkCanvas& canvas) {
     const auto clip = canvas.getDeviceClipBounds();
@@ -203,6 +205,9 @@ struct Replay {
     }
     canvas.saveLayer(nullptr, &paint);
     layer_depths.push_back(canvas.getSaveCount());
+    if (!dst_in_depth && paint.asBlendMode() == SkBlendMode::kDstIn) {
+      dst_in_depth = canvas.getSaveCount();
+    }
     if (!mask_depth && (paint.getColorFilter() ||
                         paint.asBlendMode() != SkBlendMode::kSrcOver)) {
       mask_depth = canvas.getSaveCount();
@@ -333,9 +338,10 @@ bool Gradient(const base::ListValue& op, SkPaint& paint) {
                       interpolation);
   const bool radial = op[0] == "radial" || op[0] == "radialOval";
   SkMatrix matrix = SkMatrix::I();
-  if (radial || op[0] == "linearOval") {
+  if (radial || op[0] == "linearOval" || op[0] == "linearPath") {
     std::array<float, 6> affine;
-    const auto* local = op[radial ? 8 : 14].GetIfList();
+    const size_t linear_matrix = op[0] == "linearPath" ? 4 : 14;
+    const auto* local = op[radial ? 8 : linear_matrix].GetIfList();
     if (!local || local->size() != affine.size() ||
         !Coordinates(*local, affine, 0) || !ValidGradientMatrix(affine)) {
       return false;
@@ -375,6 +381,9 @@ bool Draw(SkCanvas& canvas,
   if (name == "restore" && op.size() == 1 && canvas.getSaveCount() > floor) {
     if (!replay.layer_depths.empty() &&
         replay.layer_depths.back() == canvas.getSaveCount()) {
+      if (replay.dst_in_depth == canvas.getSaveCount()) {
+        replay.dst_in_depth = 0;
+      }
       if (replay.mask_depth == canvas.getSaveCount()) {
         replay.mask_depth = 0;
       }
@@ -392,6 +401,11 @@ bool Draw(SkCanvas& canvas,
       canvas.getSaveCount() - floor < kMaxSaveDepth) {
     paint.setColorFilter(SkColorFilters::Matrix(kInvertRGB.data()));
     return replay.SaveLayer(canvas, paint);
+  }
+  if (name == "luma" && op.size() == 1 && replay.dst_in_depth &&
+      canvas.getSaveCount() - floor < kMaxSaveDepth) {
+    paint.setColorFilter(SkLumaColorFilter::Make());
+    return paint.getColorFilter() && replay.SaveLayer(canvas, paint);
   }
   if (name == "layer" && op.size() == 3) {
     double alpha = op[1].GetIfDouble().value_or(-1);
@@ -427,6 +441,18 @@ bool Draw(SkCanvas& canvas,
         return false;
       }
     }
+    canvas.drawPath(asset->path, paint);
+    return true;
+  }
+  if (name == "linearPath" && op.size() == 12 && !replay.mask_depth) {
+    const auto* asset = replay.Resolve(op[1], false);
+    const double alpha = op[2].GetIfDouble().value_or(-1);
+    if (!asset || !(alpha >= 0 && alpha <= 1) || !op[3].is_bool() ||
+        !Gradient(op, paint)) {
+      return false;
+    }
+    paint.setAlphaf(alpha);
+    paint.setAntiAlias(op[3].GetBool());
     canvas.drawPath(asset->path, paint);
     return true;
   }

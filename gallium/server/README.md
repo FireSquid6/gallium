@@ -113,11 +113,14 @@ contributions support rectangular clips, affine transforms (including realized
 scroll offsets) and per-layer opacity. A rounded-corner mask on a root-target
 solid is a target-space path clip. One contiguous, unfiltered SrcOver opacity
 surface under the root can group unmasked children. Its content clip and child
-transforms stay in surface space. Paint groups support exact RGB inversion,
-not arbitrary image filters. Other compositor masks or surfaces, unsupported
-paint/shaders, GPU-backed images and generic video paint fail visibly, not via a
-readback. An [out-of-process frame](../fixtures/embedded-frame/README.md)
-can occupy an empty flat `kSurface` slot up to two widget hops below the
+transforms stay in surface space. Paint groups support exact RGB inversion
+and [SVG luminance masks](../fixtures/m8/luma.html) (a unit-opacity SrcOver
+luma layer inside DstIn), not arbitrary filters. Plain SrcOver paths outside
+masks can use the same bounded linear gradients as ovals. Other compositor
+masks or surfaces, unsupported paint/shaders, GPU-backed images and generic
+video paint fail visibly, not via a readback. An
+[out-of-process frame](../fixtures/embedded-frame/README.md) can occupy an
+empty flat `kSurface` slot up to two widget hops below the
 primary frame. The browser matches the exporting process and exact live
 LocalSurfaceId to one widget. Each slot must name a current direct widget
 child in that tab by full SurfaceId, with matching dimensions at DSF 1.

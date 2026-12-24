@@ -41,6 +41,7 @@ class CC_PAINT_EXPORT ColorFilter : public SkRefCnt {
 
   SkColor4f FilterColor(const SkColor4f& color) const;
 
+  bool IsLuma() const { return type_ == Type::kLuma; }
   bool EqualsForTesting(const ColorFilter& other) const;
 
  protected:

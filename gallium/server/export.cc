@@ -934,7 +934,10 @@ class Encoder {
     return true;
   }
 
-  bool Gradient(const SkRect& rect, const cc::PaintFlags& flags, bool oval) {
+  bool Gradient(const SkRect& rect,
+                const cc::PaintFlags& flags,
+                bool oval,
+                const SkPath* path = nullptr) {
     using Type = cc::PaintShader::Type;
     const auto type = flags.getShader()->shader_type();
     // Blink builds CSS radials with two circles. Only accept them when Skia
@@ -942,8 +945,10 @@ class Encoder {
     const bool radial =
         type == Type::kRadialGradient || type == Type::kTwoPointConicalGradient;
     const float alpha = flags.getAlphaf();
+    const bool shaped = oval || path;
     if ((!radial && type != Type::kLinearGradient) || flags.getLooper() ||
-        (oval ? mask_depth_ || !(alpha >= 0 && alpha <= 1) : alpha != 1)) {
+        (path && radial) ||
+        (shaped ? mask_depth_ || !(alpha >= 0 && alpha <= 1) : alpha != 1)) {
       LOG(ERROR) << "gallium unsupported gradient type="
                  << static_cast<int>(type) << " alpha=" << alpha
                  << " looper=" << !!flags.getLooper()
@@ -963,7 +968,7 @@ class Encoder {
         as_SB(paint.getShader())->asGradient(&info, &matrix) !=
             (radial ? SkShaderBase::GradientType::kRadial
                     : SkShaderBase::GradientType::kLinear) ||
-        (!radial && !oval && !matrix.isTranslate()) || info.fColorCount < 2 ||
+        (!radial && !shaped && !matrix.isTranslate()) || info.fColorCount < 2 ||
         info.fColorCount > 32) {
       LOG(ERROR) << "gallium unsupported gradient shader="
                  << !!paint.getShader()
@@ -978,7 +983,7 @@ class Encoder {
                        .Append(Color(colors[index].toSkColor())));
     }
     base::ListValue local;
-    if (radial || oval) {
+    if (radial || shaped) {
       const auto* shader = as_SB(paint.getShader());
       auto inner = shader->makeAsALocalMatrixShader(nullptr);
       if (inner) {
@@ -1010,6 +1015,15 @@ class Encoder {
       command = Command(oval ? "radialOval" : "radial", rect.x(), rect.y(),
                         rect.width(), rect.height(), center.x(), center.y(),
                         radius, std::move(local));
+    } else if (path) {
+      auto id = Path(*path);
+      if (id.empty()) {
+        return false;
+      }
+      command =
+          Command("linearPath", id, alpha, flags.isAntiAlias(),
+                  std::move(local), info.fPoint[0].x(), info.fPoint[0].y(),
+                  info.fPoint[1].x(), info.fPoint[1].y());
     } else {
       // A nonuniform local transform cannot be folded into the two endpoints.
       const auto start =
@@ -1113,11 +1127,15 @@ class Encoder {
                             flags.getBlendMode() == SkBlendMode::kMultiply;
       if ((!shape && flags.getStyle() != cc::PaintFlags::kFill_Style) ||
           (flags.getShader() && op.GetType() != kDrawRect &&
-           op.GetType() != kDrawOval) ||
+           op.GetType() != kDrawOval && op.GetType() != kDrawPath) ||
           ((flags.getShader() || flags.getLooper()) &&
            (!shape || flags.getStyle() != cc::PaintFlags::kFill_Style ||
             flags.getBlendMode() != SkBlendMode::kSrcOver)) ||
-          flags.getColorFilter() ||
+          (flags.getColorFilter() &&
+           (op.GetType() != kSaveLayer || !dst_in_depth_ ||
+            flags.getBlendMode() != SkBlendMode::kSrcOver ||
+            flags.getAlphaf() != 1 || flags.getImageFilter() ||
+            !flags.getColorFilter()->IsLuma())) ||
           (flags.getImageFilter() &&
            (op.GetType() != kSaveLayer || !IsInvert(flags))) ||
           (flags.getPathEffect() && op.GetType() != kDrawLine) ||
@@ -1147,6 +1165,9 @@ class Encoder {
         break;
       case kRestore:
         if (layer_depth_) {
+          if (layer_depth_ == dst_in_depth_) {
+            dst_in_depth_ = 0;
+          }
           if (layer_depth_ == mask_depth_) {
             mask_depth_ = 0;
           }
@@ -1157,9 +1178,16 @@ class Encoder {
       case kSaveLayer: {
         ++layer_depth_;
         const auto& flags = static_cast<const cc::SaveLayerOp&>(op).flags;
+        if (!dst_in_depth_ && flags.getBlendMode() == SkBlendMode::kDstIn) {
+          dst_in_depth_ = layer_depth_;
+        }
         if (!mask_depth_ && (flags.getImageFilter() ||
                              flags.getBlendMode() != SkBlendMode::kSrcOver)) {
           mask_depth_ = layer_depth_;
+        }
+        if (flags.getColorFilter()) {
+          ops_.Append(Command("luma"));
+          break;
         }
         if (flags.getImageFilter()) {
           ops_.Append(Command("invert"));
@@ -1254,6 +1282,10 @@ class Encoder {
       }
       case kDrawPath: {
         const auto& draw = static_cast<const cc::DrawPathOp&>(op);
+        if (draw.flags.getShader()) {
+          return Gradient(draw.path.getBounds(), draw.flags, /*oval=*/false,
+                          &draw.path);
+        }
         return Shape(draw.path, draw.flags);
       }
       case kDrawLine: {
@@ -1322,6 +1354,7 @@ class Encoder {
   // Save depth relative to the outermost active saveLayer, zero outside.
   size_t layer_depth_ = 0;
   size_t mask_depth_ = 0;  // Outermost filtered or non-SrcOver group.
+  size_t dst_in_depth_ = 0;
   size_t placeholders_ = 0;
   size_t records_ = 0;
   size_t verbs_ = 0;

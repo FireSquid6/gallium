@@ -79,7 +79,8 @@ bool Balanced(const List& ops, bool opacity, size_t& groups) {
       return false;
     }
     const auto& name = (*op)[0];
-    if (name == "save" || name == "layer" || name == "invert") {
+    if (name == "save" || name == "layer" || name == "invert" ||
+        name == "luma") {
       if (++depth > 64) {
         return false;
       }
@@ -228,7 +229,8 @@ bool WithinBudget(const Dict& state, bool composed) {
         index = 5;
       } else if (name == "path") {
         index = 4;
-      } else if (name != "shape" && name != "shadow" && name != "clipPath") {
+      } else if (name != "shape" && name != "shadow" && name != "clipPath" &&
+                 name != "linearPath") {
         continue;
       }
       if (index >= op.size() || !op[index].is_string()) {

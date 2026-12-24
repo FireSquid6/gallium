@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Loading mask</title>
+<style>
+  body { margin: 0; background: white; }
+  img { display: block; margin-top: 900px; }
+  div { position: absolute; top: 900px; width: 10px; height: 10px; background: blue; }
+</style>
+<!-- Scroll to the bottom: white, red, pink, pale red; blue stays on top.
+     A red/blue gradient triangle follows the mask. ?blur adds an unsupported
+     image filter inside the mask; ?radial uses an unsupported path shader. -->
+<img width="240" height="80" alt="mask and gradient"><div></div>
+<script>
+  const image = document.querySelector('img');
+  const blur = location.search === '?blur';
+  const radial = location.search === '?radial';
+  image.onload = () => {
+    document.title = blur ? 'Reject blurred mask' : radial ? 'Reject radial path' : 'Luma mask';
+  };
+  image.src = 'data:image/svg+xml,' + encodeURIComponent(`
+    <svg xmlns="http://www.w3.org/2000/svg" width="240" height="80">
+      <mask id="m" mask-type="luminance">
+        <rect width="40" height="80" fill="black"/>
+        <rect x="40" width="40" height="80" fill="white" ${blur ? 'style="filter:blur(2px)"' : ''}/>
+        <rect x="80" width="40" height="80" fill="white" opacity="0.5"/>
+        <rect x="120" width="40" height="80" fill="red"/>
+      </mask>
+      <rect width="160" height="80" fill="red" mask="url(#m)"/>
+      <linearGradient id="line">
+        <stop stop-color="red"/><stop offset="1" stop-color="blue"/>
+      </linearGradient>
+      <radialGradient id="circle" href="#line"/>
+      <path d="M160 0H240L160 80Z" fill="url(#${radial ? 'circle' : 'line'})"/>
+    </svg>`);
+</script>

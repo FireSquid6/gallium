@@ -218,6 +218,29 @@ TEST(SnapshotTest, RadialUsesLocalEllipseAndPremultipliedAlpha) {
   }
 }
 
+TEST(SnapshotTest, LinearPathKeepsCoverageMatrixAndPaintAlpha) {
+  const auto assets = base::StrCat({Id(kPath), ":", kPath});
+  auto draw = [](std::string_view options) {
+    return base::StrCat({R"(["linearPath",)", Id(kPath), ",", options,
+                         R"(,0,0,1,0,0,true,[[0,"ffff0000"],[0.5,"ffff0000"],
+                          [0.5,"ff0000ff"],[1,"ff0000ff"]]])"});
+  };
+  auto op = draw("0.5,true,[0,40,-20,0,20,0]");
+  auto page = RenderStream().Apply(Full(op, assets));
+  ASSERT_TRUE(page.has_value());
+  EXPECT_EQ(page->bitmap.getColor(10, 10), 0xffff7f7fu);
+  EXPECT_EQ(page->bitmap.getColor(10, 30), 0xff7f7fffu);
+  EXPECT_EQ(page->bitmap.getColor(25, 10), SK_ColorWHITE);
+  EXPECT_EQ(RenderStream().Apply(Full(op)).error(), PageError::kInvalid);
+  for (auto invalid :
+       {draw("1,true,[0,0,0,1,0,0]"), draw("2,true,[1,0,0,1,0,0]"),
+        draw("1,1,[1,0,0,1,0,0]"),
+        base::StrCat({R"(["layer",1,6],)", op, R"(,["restore"])"})}) {
+    EXPECT_EQ(RenderStream().Apply(Full(invalid, assets)).error(),
+              PageError::kInvalid);
+  }
+}
+
 TEST(SnapshotTest, GradientOvalsKeepLocalMatrixCoverageAndPaintAlpha) {
   auto page = RenderStream().Apply(Full(R"(
     ["linearOval",10.5,10.5,40,20,0,0,1,0,0,true,
@@ -308,6 +331,35 @@ TEST(SnapshotTest, InvertsOnlyTheIsolatedSourceWithoutChangingAlpha) {
   EXPECT_EQ(page->bitmap.getColor(30, 10), SK_ColorBLACK);
   for (auto ops : {R"(["invert",0],["restore"])", R"(["invert"])",
                    R"(["invert"],["protected-image",0,0,1,1],["restore"])"}) {
+    EXPECT_EQ(RenderStream().Apply(Full(ops)).error(), PageError::kInvalid);
+  }
+}
+
+TEST(SnapshotTest, LumaMasksUsePremultipliedColorAndRestoreInOrder) {
+  auto page = RenderStream().Apply(Full(R"(
+    ["layer",1,3],["rect",0,0,80,40,"ffff0000"],
+    ["layer",1,6],["save"],["luma"],
+    ["rect",0,0,20,40,"ff000000"],["rect",20,0,20,40,"ffffffff"],
+    ["rect",40,0,20,40,"80ffffff"],["rect",60,0,20,40,"ffff0000"],
+    ["restore"],["restore"],["restore"],["restore"],
+    ["rect",0,0,10,10,"ff0000ff"])"));
+  ASSERT_TRUE(page.has_value());
+  EXPECT_EQ(page->bitmap.getColor(5, 5), SK_ColorBLUE);
+  EXPECT_EQ(page->bitmap.getColor(10, 20), SK_ColorWHITE);
+  EXPECT_EQ(page->bitmap.getColor(30, 20), SK_ColorRED);
+  EXPECT_EQ(page->bitmap.getColor(50, 20), 0xffff7f7fu);
+  EXPECT_EQ(page->bitmap.getColor(70, 20), 0xffffc9c9u);
+}
+
+TEST(SnapshotTest, LumaRequiresAnActiveDstInAndRejectsPlaceholders) {
+  for (auto ops : {R"(["luma"],["restore"])",
+                   R"(["invert"],["luma"],["restore"],["restore"])",
+                   R"(["layer",1,24],["luma"],["restore"],["restore"])",
+                   R"(["layer",1,6],["restore"],["luma"],["restore"])",
+                   R"(["layer",1,6],["luma",1],["restore"],["restore"])",
+                   R"(["layer",1,6],["luma"],["restore"])",
+                   R"(["layer",1,6],["luma"],["protected-image",0,0,10,10],
+                      ["restore"],["restore"])"}) {
     EXPECT_EQ(RenderStream().Apply(Full(ops)).error(), PageError::kInvalid);
   }
 }

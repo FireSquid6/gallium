@@ -167,7 +167,10 @@ renderable update must reset. Invalid updates close the connection.
   saves an isolated group until restore. Blend is SrcOver (3) or DstIn (6);
   only isolated groups also support Multiply (24). `["invert"]` starts an
   isolated SrcOver group with unit opacity and RGB inversion on restore;
-  alpha is unchanged. It accepts no parameters or placeholders.
+  alpha is unchanged. `["luma"]` is valid only inside a DstIn group.
+  It saves an isolated unit-opacity SrcOver group and converts
+  premultiplied RGB to black with luminance as alpha on restore, using
+  SkLumaColorFilter. Neither filter accepts parameters or placeholders.
   `["shadow",ID,ARGBhex,sigma]` draws a filled path with normal blur (0–48).
   `["linear",x,y,w,h,x0,y0,x1,y1,tile,premul,stops]` fills a rectangle with
   a linear gradient, SkTileMode 0–3, boolean premultiplication and 2–32
@@ -182,8 +185,11 @@ renderable update must reset. Invalid updates close the connection.
   Both append paint alpha (0–1) and boolean antialiasing after `stops`.
   `linearOval` also appends the six-number local affine matrix after those
   fields; its endpoints are in shader space. `radialOval` retains the matrix
-  in the radial command's usual position. The same matrix limits apply.
-  Only plain SrcOver fills outside mask or filtered groups qualify.
+  in the radial command's usual position.
+  `["linearPath",ID,alpha,antialias,matrix,x0,y0,x1,y1,tile,premul,stops]`
+  fills a path asset with the same shader-space gradient as `linearOval`.
+  The same matrix, stop, path verb and asset limits apply. Only plain
+  SrcOver oval and path fills outside mask or filtered groups qualify.
 * `["protected-image",x,y,w,h]` and `["budget-image",x,y,w,h]` mark static
   images blocked by readback policy or the per-replay byte cap. No bytes are
   decoded or transferred for these draws. `["missing-glyph",x,y,w,h]` marks

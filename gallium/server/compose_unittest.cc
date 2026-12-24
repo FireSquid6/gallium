@@ -231,6 +231,18 @@ TEST_F(ComposeTest, ChargesNestedGroupsAndOffscreenWork) {
   EXPECT_TRUE(compose()->state.contains("error"));
 }
 
+TEST_F(ComposeTest, BalancesLumaAndRequiresLinearPathAssets) {
+  auto* paint = child.state.FindListByDottedPath("layers.1.ops");
+  paint->Append(base::ListValue().Append("layer").Append(1).Append(6));
+  paint->Append(base::ListValue().Append("luma"));
+  paint->Append(base::ListValue().Append("restore"));
+  EXPECT_TRUE(Rejected());
+  paint->Append(base::ListValue().Append("restore"));
+  EXPECT_FALSE(Rejected());
+  paint->Append(base::ListValue().Append("linearPath").Append("absent"));
+  EXPECT_TRUE(Rejected());
+}
+
 TEST_F(ComposeTest, RejectsClipEscapeAndChargesBrowserCommands) {
   auto* paint = child.state.FindListByDottedPath("layers.1.ops");
   paint->Append(base::ListValue().Append("restore"));
