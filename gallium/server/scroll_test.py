@@ -30,6 +30,10 @@ def check(host, build):
             if text:
                 break
         original, = text
+        assets = frame['assets']
+        for op in original['ops']:
+            if op[0] == 'path':
+                assert assets[op[4]][0] == 'path'
         previous = original
         for dy in (-120, 120):
             peer.command('wheel', view, claim=claim, x=150, y=50, dx=0, dy=dy, mods=0)
@@ -42,6 +46,7 @@ def check(host, build):
             reconstructed = change['ops'] + previous['ops'][-count:]
             peer.command('reset', view)
             frame = peer.until(view=view, base=0)
+            assert frame['assets'] == assets
             assert all('suffix' not in layer for layer in frame['layers'])
             previous, = [layer for layer in frame['layers'] if layer['id'] == original['id']]
             assert previous['ops'] == reconstructed

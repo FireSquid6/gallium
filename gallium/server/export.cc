@@ -20,6 +20,7 @@
 #include "base/json/json_writer.h"
 #include "base/logging.h"
 #include "base/no_destructor.h"
+#include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/stringprintf.h"
 #include "base/synchronization/lock.h"
@@ -303,13 +304,12 @@ class Encoder {
   std::string Encode(Commit& commit) {
     frames_ = std::move(commit.frames);
     base::DictValue snapshot;
-    if (commit.supported && Layers(commit) && !assets_.contains("")) {
+    if (commit.supported && Layers(commit)) {
       snapshot.Set("width", commit.viewport.width());
       snapshot.Set("height", commit.viewport.height());
       snapshot.Set("order", std::move(order_));
       snapshot.Set("layers", std::move(layers_));
-      snapshot.Set("assets", std::move(assets_));
-      auto json = base::WriteJson(snapshot);
+      auto json = WriteSnapshot(snapshot);
       // Reserve space for the browser's commit and base fields.
       if (json && json->size() <= kSnapshotLimit - 64) {
         LOG(INFO) << "gallium export commit=" << commit.number
@@ -458,6 +458,24 @@ class Encoder {
     layers_.Set(base::NumberToString(id), std::move(layer));
   }
 
+  std::optional<std::string> WriteSnapshot(
+      const base::DictValue& snapshot) const {
+    auto fields = base::WriteJson(snapshot);
+    if (!fields) {
+      return std::nullopt;
+    }
+    // Reuse the exact JSON hashed by Asset(). Only hex IDs bypass WriteJson.
+    std::string json = R"({"assets":{)";
+    const char* separator = "";
+    for (const auto& [id, asset] : assets_) {
+      base::StrAppend(&json, {separator, "\"", id, "\":", asset});
+      separator = ",";
+    }
+    json += "},";
+    json.append(*fields, 1);  // Skip the opening brace of the remaining fields.
+    return json;
+  }
+
   std::string Asset(base::ListValue asset) {
     auto json = base::WriteJson(asset);
     if (!json) {
@@ -470,7 +488,7 @@ class Encoder {
         return {};
       }
     }
-    assets_.Set(id, std::move(asset));
+    assets_.insert_or_assign(id, std::move(*json));
     return id;
   }
 
@@ -612,12 +630,14 @@ class Encoder {
                   const std::vector<uint8_t>& pixels,
                   bool deferred = false,
                   Args... options) {
+    auto id = Asset(Command(deferred ? "static" : "image", info.width(),
+                            info.height(), base::Base64Encode(pixels)));
+    if (id.empty()) {
+      return false;
+    }
     ++images_;
-    ops_.Append(
-        Command("image", dst.x(), dst.y(), dst.width(), dst.height(),
-                Asset(Command(deferred ? "static" : "image", info.width(),
-                              info.height(), base::Base64Encode(pixels))),
-                options...));
+    ops_.Append(Command("image", dst.x(), dst.y(), dst.width(), dst.height(),
+                        std::move(id), options...));
     return true;
   }
 
@@ -1352,7 +1372,7 @@ class Encoder {
 
   base::ListValue order_;
   base::DictValue layers_;
-  base::DictValue assets_;
+  std::map<std::string, std::string> assets_;
   base::ListValue ops_;
   size_t op_count_ = 0;
   // Save depth relative to the outermost active saveLayer, zero outside.
