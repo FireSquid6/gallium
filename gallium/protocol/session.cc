@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 
 #include "base/check.h"
 #include "base/numerics/byte_conversions.h"
@@ -112,6 +113,22 @@ Frame ReadJson(SessionStream& stream, size_t limit) {
 }
 
 }  // namespace
+
+bool ValidRadialGradient(float cx,
+                         float cy,
+                         float radius,
+                         const std::array<float, 6>& matrix) {
+  const auto [a, b, c, d, tx, ty] = matrix;
+  constexpr float limit = 262144;
+  // Bound both the local transform and the inverse used for sampling.
+  const float determinant = a * d - b * c;
+  return std::abs(cx) <= limit && std::abs(cy) <= limit &&
+         radius >= 1.f / 256 && radius <= limit && std::abs(tx) <= limit &&
+         std::abs(ty) <= limit && std::isfinite(determinant) &&
+         std::abs(determinant) >= 1.f / 16384 &&
+         std::max({std::abs(a), std::abs(b), std::abs(c), std::abs(d)}) <=
+             128 * std::min(1.f, std::abs(determinant));
+}
 
 std::string_view SessionBuildId() {
   constexpr std::string_view configured = BUILDFLAG(GALLIUM_BUILD_ID);

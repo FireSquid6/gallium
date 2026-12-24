@@ -152,6 +152,12 @@ renderable update must reset. Invalid updates close the connection.
   `["linear",x,y,w,h,x0,y0,x1,y1,tile,premul,stops]` fills a rectangle with
   a linear gradient, SkTileMode 0–3, boolean premultiplication and 2–32
   `[offset,ARGBhex]` stops ordered within [0,1].
+  `["radial",x,y,w,h,cx,cy,radius,[a,b,c,d,tx,ty],tile,premul,stops]`
+  uses the same stops for an sRGB circle in shader-local space. Radius is
+  1/256–262144; center and translation magnitudes are at most 262144.
+  The local affine matrix uses the `matrix` order, with linear coefficients
+  and their inverse bounded by 128. Ellipses retain this transform. Sweep
+  and unreduced two-circle gradients are unsupported.
 * `["protected-image",x,y,w,h]` and `["budget-image",x,y,w,h]` mark static
   images blocked by readback policy or the per-replay byte cap. No bytes are
   decoded or transferred for these draws. `["missing-glyph",x,y,w,h]` marks

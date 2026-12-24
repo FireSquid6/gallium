@@ -61,7 +61,7 @@ titles or logs. Coordinates are CSS pixels from the content viewport origin.
    the first matching export; this transition is also tested without timing
    dependencies in `OnlyKnownCurrentEmptySlotsCanBeOmitted`.
 9. **Update left** to Revision 1, then **Block left**. The child uses an
-   unsupported radial gradient. Require `partial frame: unsupported`, a
+   unsupported conic gradient (earlier runs used a radial gradient). Require `partial frame: unsupported`, a
    **Partial rendering** status, and gray replacing only the left green
    rectangle. No child text, old green, or red strip may remain there. The
    parent label must still cross the gray edge. **Update right** twice; the

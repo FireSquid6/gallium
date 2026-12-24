@@ -132,6 +132,34 @@ TEST(SnapshotTest, DrawsLinearStopsAndBlurredPathLocally) {
       PageError::kInvalid);
 }
 
+TEST(SnapshotTest, RadialUsesLocalEllipseAndPremultipliedAlpha) {
+  auto page = RenderStream().Apply(Full(R"(
+    ["radial",0,0,50,50,5,10,10,[0,2,-1,0,30.5,10.5],0,true,
+      [[0,"ffff0000"],[1,"000000ff"]]],
+    ["radial",50,0,50,50,60.5,10.5,10,[1,0,0,1,0,0],1,false,
+      [[0,"ff00ff00"],[0.5,"ff00ff00"],[0.5,"ff0000ff"],[1,"ff0000ff"]]])"));
+  ASSERT_TRUE(page.has_value());
+  const auto& bitmap = page->bitmap;
+  EXPECT_EQ(bitmap.getColor(20, 20), SK_ColorRED);
+  EXPECT_EQ(bitmap.getColor(30, 20), SK_ColorWHITE);
+  EXPECT_EQ(bitmap.getColor(20, 40), SK_ColorWHITE);
+  auto half = bitmap.getColor(25, 20);
+  EXPECT_EQ(half, bitmap.getColor(20, 30));
+  EXPECT_EQ(SkColorGetR(half), 255u);
+  EXPECT_NEAR(SkColorGetG(half), 128, 1);
+  EXPECT_EQ(SkColorGetG(half), SkColorGetB(half));
+  EXPECT_EQ(bitmap.getColor(66, 10), SK_ColorBLUE);
+  EXPECT_EQ(bitmap.getColor(72, 10), SK_ColorGREEN);
+  for (auto geometry :
+       {"0,[1,0,0,1,0,0]", "-1,[1,0,0,1,0,0]", "262145,[1,0,0,1,0,0]",
+        "1,[1,0,0,0,0,0]", "1,[1,0,0,0.001,0,0]", "1,[129,0,0,1,0,0]",
+        "1,[1,0,0,1,0]", "1,[1,0,0,1,0,0,0]"}) {
+    auto op = base::StrCat({R"(["radial",0,0,50,50,1,1,)", geometry,
+                            R"(,0,true,[[0,"ffff0000"],[1,"ff0000ff"]]])"});
+    EXPECT_EQ(RenderStream().Apply(Full(op)).error(), PageError::kInvalid);
+  }
+}
+
 TEST(SnapshotTest, ClipsAndStrokesEvenOddConics) {
   constexpr std::string_view path =
       R"(["path",[["M",0,40],["K",20,0,40,40,3],["Z"],)"

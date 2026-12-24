@@ -18,7 +18,7 @@
     if (event.data === 'update') {
       document.querySelector('div').textContent = `Revision ${++revision}`;
     } else if (event.data === 'fail') {
-      document.body.style.backgroundImage = 'radial-gradient(red, blue)';
+      document.body.style.backgroundImage = 'conic-gradient(red, blue)';
     } else if (event.data === 'restore') {
       document.body.style.backgroundImage = 'none';
     }

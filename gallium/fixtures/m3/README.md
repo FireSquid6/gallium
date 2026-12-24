@@ -36,5 +36,5 @@ A failure or timeout (120 seconds) is not a rollback; restart with a fresh tab.
 | remove | Both crosses gone; original flag remains. |
 | animate | Finite transform moves back to x=208. Check intermediate updates or explicit unsupported state as well as endpoint. |
 | burst | Stall receiver first. 240 animation frames of 960 changing rectangles, then grid gone and back lavender. Verify continued exports, bounded queues and convergence after resuming; repeat burst if needed. |
-| unsupported | Red-blue radial gradient on back: expect visible unsupported state, not offline or stale content. |
+| unsupported | Red-blue conic gradient on back: expect visible unsupported state, not offline or stale content. |
 | restore | Gradient gone; recover the previous supported view. |

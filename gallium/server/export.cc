@@ -62,6 +62,7 @@
 #include "third_party/skia/src/core/SkMaskFilterBase.h"  // nogncheck
 #include "third_party/skia/src/ports/fontations/src/ffi.rs.h"
 #include "third_party/skia/src/shaders/SkShaderBase.h"  // nogncheck
+#include "third_party/skia/src/shaders/gradients/SkGradientBaseShader.h"  // nogncheck
 #include "ui/gfx/geometry/skia_conversions.h"
 // Pinned Skia: the public Iter does not distinguish horizontal from full
 // positioning, so its experimental point buffer is unsafe for shaped runs.
@@ -860,9 +861,14 @@ class Encoder {
     return true;
   }
 
-  bool LinearGradient(const cc::DrawRectOp& draw) {
-    if (draw.flags.getShader()->shader_type() !=
-            cc::PaintShader::Type::kLinearGradient ||
+  bool Gradient(const cc::DrawRectOp& draw) {
+    using Type = cc::PaintShader::Type;
+    const auto type = draw.flags.getShader()->shader_type();
+    // Blink builds CSS radials with two circles. Only accept them when Skia
+    // has reduced them to a genuine single-center radial shader.
+    const bool radial =
+        type == Type::kRadialGradient || type == Type::kTwoPointConicalGradient;
+    if ((!radial && type != Type::kLinearGradient) ||
         draw.flags.getAlphaf() != 1 || draw.flags.getLooper()) {
       LOG(ERROR) << "gallium unsupported rect shader="
                  << static_cast<int>(draw.flags.getShader()->shader_type())
@@ -882,10 +888,12 @@ class Encoder {
     SkMatrix matrix = SkMatrix::I();
     if (!paint.getShader() ||
         as_SB(paint.getShader())->asGradient(&info, &matrix) !=
-            SkShaderBase::GradientType::kLinear ||
-        !matrix.isTranslate() || info.fColorCount < 2 ||
+            (radial ? SkShaderBase::GradientType::kRadial
+                    : SkShaderBase::GradientType::kLinear) ||
+        (!radial && !matrix.isTranslate()) || info.fColorCount < 2 ||
         info.fColorCount > 32) {
-      LOG(ERROR) << "gallium unsupported linear shader=" << !!paint.getShader()
+      LOG(ERROR) << "gallium unsupported gradient shader="
+                 << !!paint.getShader()
                  << " matrix_type=" << static_cast<int>(matrix.getType())
                  << " stops=" << info.fColorCount;
       return false;
@@ -896,9 +904,40 @@ class Encoder {
                        .Append(positions[index])
                        .Append(Color(colors[index].toSkColor())));
     }
+    const auto& rect = draw.rect;
+    if (radial) {
+      const auto* shader = as_SB(paint.getShader());
+      auto inner = shader->makeAsALocalMatrixShader(nullptr);
+      if (inner) {
+        shader = as_SB(inner);
+      }
+      if (shader->type() != SkShaderBase::ShaderType::kGradientBase) {
+        return false;
+      }
+      const auto* gradient = static_cast<const SkGradientBaseShader*>(shader);
+      using Space = SkGradient::Interpolation::ColorSpace;
+      const auto space = gradient->interpolation().fColorSpace;
+      std::array<float, 6> affine;
+      const auto center = info.fPoint[0];
+      const float radius = info.fRadius[0];
+      if ((space != Space::kDestination && space != Space::kSRGB) ||
+          !gradient->colorSpace()->isSRGB() ||
+          !matrix.asAffine(affine.data()) ||
+          !ValidRadialGradient(center.x(), center.y(), radius, affine)) {
+        return false;
+      }
+      base::ListValue local;
+      for (float value : affine) {
+        local.Append(value);
+      }
+      ops_.Append(Command("radial", rect.x(), rect.y(), rect.width(),
+                          rect.height(), center.x(), center.y(), radius,
+                          std::move(local), static_cast<int>(info.fTileMode),
+                          info.fPremulInterp, std::move(stops)));
+      return true;
+    }
     const auto start = matrix.mapPoint(info.fPoint[0]);
     const auto end = matrix.mapPoint(info.fPoint[1]);
-    const auto& rect = draw.rect;
     ops_.Append(Command("linear", rect.x(), rect.y(), rect.width(),
                         rect.height(), start.x(), start.y(), end.x(), end.y(),
                         static_cast<int>(info.fTileMode), info.fPremulInterp,
@@ -1111,7 +1150,7 @@ class Encoder {
       case kDrawRect: {
         const auto& draw = static_cast<const cc::DrawRectOp&>(op);
         if (draw.flags.getShader()) {
-          return LinearGradient(draw);
+          return Gradient(draw);
         }
         if (draw.flags.getLooper() ||
             draw.flags.getStyle() != cc::PaintFlags::kFill_Style ||

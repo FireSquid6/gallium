@@ -288,12 +288,11 @@ bool ShapePaint(const base::ListValue& op, SkPaint& paint) {
   return true;
 }
 
-bool LinearGradient(const base::ListValue& op, SkPaint& paint) {
-  std::array<float, 4> points;
+bool Gradient(const base::ListValue& op, SkPaint& paint) {
   int tile = op[9].GetIfInt().value_or(-1);
   const auto* stops = op[11].GetIfList();
-  if (!Coordinates(op, points, 5) || tile < 0 || tile > 3 ||
-      !op[10].is_bool() || !stops || stops->size() < 2 || stops->size() > 32) {
+  if (tile < 0 || tile > 3 || !op[10].is_bool() || !stops ||
+      stops->size() < 2 || stops->size() > 32) {
     return false;
   }
   std::vector<SkColor4f> colors;
@@ -316,10 +315,30 @@ bool LinearGradient(const base::ListValue& op, SkPaint& paint) {
   if (op[10].GetBool()) {
     interpolation.fInPremul = SkGradient::Interpolation::InPremul::kYes;
   }
-  const SkPoint endpoints[] = {{points[0], points[1]}, {points[2], points[3]}};
-  SkGradient::Colors gradient(colors, positions, static_cast<SkTileMode>(tile));
-  paint.setShader(SkShaders::LinearGradient(
-      endpoints, SkGradient(gradient, interpolation)));
+  SkGradient gradient({colors, positions, static_cast<SkTileMode>(tile)},
+                      interpolation);
+  if (op[0] == "radial") {
+    std::array<float, 3> circle;
+    std::array<float, 6> affine;
+    const auto* local = op[8].GetIfList();
+    if (!Coordinates(op, circle, 5) || !local ||
+        local->size() != affine.size() || !Coordinates(*local, affine, 0) ||
+        !ValidRadialGradient(circle[0], circle[1], circle[2], affine)) {
+      return false;
+    }
+    SkMatrix matrix;
+    matrix.setAffine(affine.data());
+    paint.setShader(SkShaders::RadialGradient({circle[0], circle[1]}, circle[2],
+                                              gradient, &matrix));
+  } else {
+    std::array<float, 4> points;
+    if (!Coordinates(op, points, 5)) {
+      return false;
+    }
+    const SkPoint endpoints[] = {{points[0], points[1]},
+                                 {points[2], points[3]}};
+    paint.setShader(SkShaders::LinearGradient(endpoints, gradient));
+  }
   return paint.getShader() != nullptr;
 }
 
@@ -419,7 +438,8 @@ bool Draw(SkCanvas& canvas,
     canvas.clipRect(rect, true);
     return true;
   }
-  if (name == "linear" && op.size() == 12 && LinearGradient(op, paint)) {
+  if ((name == "linear" || name == "radial") && op.size() == 12 &&
+      Gradient(op, paint)) {
     canvas.drawRect(rect, paint);
     return true;
   }
