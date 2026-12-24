@@ -64,6 +64,15 @@ is no separate animation clock; a fresh attachment gets the current frame.
 Missing animation state, incomplete frames and protected animations fail
 visibly rather than silently exporting frame zero or stale content.
 
+For [software Canvas2D](../fixtures/media-rendering/CANVAS.md), the owning
+HTML canvas supplies an immutable, origin-clean CPU snapshot with its exact
+texture layer during resource preparation. The worker converts only directly
+accessible raster pixels to an ordinary RGBA image asset. No texture mailbox
+is read. A commit retains at most 1 MiB of canvas pixels; conversion shares
+the 1 MiB image budget. Canvas-bearing commits are encoded at most 30 times
+per second per renderer, with the latest pending draw replacing older work.
+Tainted, missing and unrecognized texture contributions fail visibly.
+
 ## Retention and backpressure
 
 - One replacing pending capture per surface (32 pending per renderer), plus

@@ -21,6 +21,7 @@
 #include "cc/layers/layer.h"
 #include "components/viz/common/resources/release_callback.h"
 #include "components/viz/common/resources/transferable_resource.h"
+#include "third_party/skia/include/core/SkImage.h"
 #include "ui/gfx/hdr_metadata.h"
 
 namespace gpu {
@@ -99,6 +100,9 @@ class CC_EXPORT TextureLayer : public Layer {
   // Resets the texture.
   void ClearTexture();
 
+  // Only the owning Canvas2D producer may supply a software export snapshot.
+  void SetCanvas2DExport(sk_sp<SkImage> image);
+
   std::unique_ptr<LayerImpl> CreateLayerImpl(
       LayerTreeImpl* tree_impl) const override;
 
@@ -158,6 +162,7 @@ class CC_EXPORT TextureLayer : public Layer {
   ProtectedSequenceReadable<gfx::PointF> uv_top_left_;
   ProtectedSequenceReadable<gfx::PointF> uv_bottom_right_;
   // [bottom left, top left, top right, bottom right]
+  ProtectedSequenceReadable<sk_sp<SkImage>> canvas_2d_export_;
   ProtectedSequenceReadable<bool> blend_background_color_;
   ProtectedSequenceReadable<bool> force_texture_to_opaque_;
 

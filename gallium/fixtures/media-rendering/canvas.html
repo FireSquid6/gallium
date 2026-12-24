@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Canvas loading</title>
+<link rel="icon" href="data:,">
+<style>
+  body { margin: 32px; font: bold 20px sans-serif; }
+  strong { position: absolute; left: 256px; top: 144px; background: white; padding: 12px; }
+</style>
+<canvas width="320" height="180"></canvas>
+<strong>DOM above 2D</strong>
+<p><button disabled>Update canvas</button> <output>Loading</output></p>
+<script>
+  const context = document.querySelector('canvas').getContext('2d');
+  const button = document.querySelector('button');
+  function draw(updated) {
+    context.fillStyle = updated ? '#087540' : '#552090';
+    context.fillRect(0, 0, 320, 180);
+    context.fillStyle = 'yellow';
+    context.fillRect(updated ? 224 : 16, 16, 80, 80);
+    button.disabled = updated;
+    document.title = document.querySelector('output').value =
+        updated ? 'Canvas updated' : 'Canvas ready';
+  }
+  button.onclick = () => draw(true);
+  draw(false);
+</script>
+</html>

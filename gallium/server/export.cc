@@ -21,11 +21,13 @@
 #include "base/strings/stringprintf.h"
 #include "base/synchronization/lock.h"
 #include "base/task/thread_pool.h"
+#include "base/time/time.h"
 #include "base/values.h"
 #include "cc/layers/painted_scrollbar_layer_impl.h"
 #include "cc/layers/picture_layer_impl.h"
 #include "cc/layers/render_surface_impl.h"
 #include "cc/layers/surface_layer_impl.h"
+#include "cc/layers/texture_layer_impl.h"
 #include "cc/paint/display_item_list.h"
 #include "cc/paint/draw_looper.h"
 #include "cc/paint/frame_metadata.h"
@@ -44,6 +46,7 @@
 #include "mojo/public/cpp/bindings/shared_remote.h"
 #include "third_party/skia/include/core/SkBlurTypes.h"
 #include "third_party/skia/include/core/SkColorFilter.h"
+#include "third_party/skia/include/core/SkImage.h"
 #include "third_party/skia/include/core/SkImageFilter.h"
 #include "third_party/skia/include/core/SkPath.h"
 #include "third_party/skia/include/core/SkPathBuilder.h"
@@ -73,6 +76,7 @@ struct Layer {
   SkRRect mask = SkRRect::MakeEmpty();
   std::vector<Layer> children = {};
   cc::ScrollOffsetMap scroll_offsets = {};
+  sk_sp<SkImage> canvas = nullptr;
 };
 
 using ImageFrames = std::map<cc::PaintImage::Id, size_t>;
@@ -84,6 +88,7 @@ struct Commit {
   SkColor background;
   std::vector<Layer> layers;
   bool supported = true;
+  size_t canvas_bytes = 0;
   ImageFrames frames = {};
   base::flat_map<int, viz::SurfaceId> slots = {};
 };
@@ -210,6 +215,23 @@ Commit Capture(cc::LayerTreeImpl& tree) {
       item.thumb = bar->ComputeThumbQuadRect();
       if (bar->thumb_color()) {
         item.thumb_color = bar->thumb_color()->toSkColor();
+      }
+    } else if (layer->GetLayerType() == cc::mojom::LayerType::kTexture) {
+      const auto* texture = static_cast<cc::TextureLayerImpl*>(layer);
+      item.canvas = texture->canvas_2d_export();
+      SkPixmap pixels;
+      if (!item.canvas || !item.canvas->peekPixels(&pixels) ||
+          pixels.computeByteSize() > 1024 * 1024 - commit.canvas_bytes ||
+          texture->uv_top_left() != gfx::PointF() ||
+          texture->uv_bottom_right() != gfx::PointF(1, 1) ||
+          texture->force_texture_to_opaque()) {
+        LOG(ERROR) << "gallium unsupported texture: no eligible Canvas2D";
+        commit.supported = false;
+        break;
+      }
+      commit.canvas_bytes += pixels.computeByteSize();
+      if (!texture->blend_background_color()) {
+        item.color = SK_ColorTRANSPARENT;
       }
     } else if (layer->GetLayerType() == cc::mojom::LayerType::kSurface) {
       const auto* surface = static_cast<cc::SurfaceLayerImpl*>(layer);
@@ -356,6 +378,9 @@ class Encoder {
     if (!layer.display) {
       Rect(SkRect::MakeWH(layer.bounds.width(), layer.bounds.height()),
            layer.color);
+      if (layer.canvas) {
+        return Canvas(*layer.canvas, layer.bounds);
+      }
       if (!layer.thumb.IsEmpty()) {
         const auto& thumb = layer.thumb;
         Rect(SkRect::MakeXYWH(thumb.x(), thumb.y(), thumb.width(),
@@ -434,6 +459,24 @@ class Encoder {
     return true;
   }
 
+  bool Canvas(const SkImage& image, const gfx::Size& bounds) {
+    const auto info =
+        SkImageInfo::Make(image.width(), image.height(), kRGBA_8888_SkColorType,
+                          kUnpremul_SkAlphaType, SkColorSpace::MakeSRGB());
+    SkPixmap source;
+    if (!image.peekPixels(&source) ||
+        info.computeMinByteSize() > 1024 * 1024 - image_bytes_) {
+      return false;
+    }
+    image_bytes_ += info.computeMinByteSize();
+    std::vector<uint8_t> pixels(info.computeMinByteSize());
+    if (!source.readPixels(info, pixels.data(), info.minRowBytes())) {
+      return false;
+    }
+    return ImageAsset(info, SkRect::MakeWH(bounds.width(), bounds.height()),
+                      pixels);
+  }
+
   bool Image(const cc::PaintImage& image, SkRect dst, float alpha) {
     // Metadata requires an image generator. Never decode a record or a GPU
     // backing, either of which could turn into page raster or readback.
@@ -495,9 +538,15 @@ class Encoder {
       }
       pixels.swap(rgba);
     }
+    return ImageAsset(info, dst, pixels);
+  }
+
+  bool ImageAsset(const SkImageInfo& info,
+                  SkRect dst,
+                  const std::vector<uint8_t>& pixels) {
     ++images_;
     ops_.Append(Command("image", dst.x(), dst.y(), dst.width(), dst.height(),
-                        Asset(Command("image", image.width(), image.height(),
+                        Asset(Command("image", info.width(), info.height(),
                                       base::Base64Encode(pixels)))));
     return true;
   }
@@ -1041,6 +1090,7 @@ struct ExportQueue {
   base::Lock lock;
   std::deque<Commit> pending GUARDED_BY(lock);
   bool running GUARDED_BY(lock) = false;
+  base::TimeTicks next_canvas GUARDED_BY(lock);
   const scoped_refptr<base::SequencedTaskRunner> worker =
       base::ThreadPool::CreateSequencedTaskRunner({});
   mojo::SharedRemote<mojom::PageExport> sink;
@@ -1059,6 +1109,16 @@ void EncodeLatest() {
     if (queue.pending.empty()) {
       queue.running = false;
       return;
+    }
+    // Leave the slot replaceable while throttled, including the final draw.
+    if (queue.pending.front().canvas_bytes) {
+      const auto now = base::TimeTicks::Now();
+      if (now < queue.next_canvas) {
+        queue.worker->PostDelayedTask(FROM_HERE, base::BindOnce(&EncodeLatest),
+                                      queue.next_canvas - now);
+        return;
+      }
+      queue.next_canvas = now + base::Seconds(1) / 30;
     }
     commit = std::move(queue.pending.front());
     queue.pending.pop_front();

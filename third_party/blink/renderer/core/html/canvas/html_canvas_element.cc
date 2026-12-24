@@ -46,6 +46,7 @@
 #include "base/trace_event/typed_macros.h"
 #include "build/build_config.h"
 #include "cc/layers/texture_layer.h"
+#include "cc/trees/layer_tree_export.h"
 #include "cc/trees/layer_tree_host.h"
 #include "services/metrics/public/cpp/ukm_recorder.h"
 #include "services/metrics/public/cpp/ukm_source_id.h"
@@ -146,6 +147,34 @@
 namespace blink {
 
 namespace {
+
+// The 2D producer already flushed this software surface for this commit. Keep
+// its immutable snapshot, never a mailbox or a GPU readback.
+sk_sp<SkImage> Canvas2DExport(HTMLCanvasElement& canvas) {
+  if (!canvas.isConnected() || !canvas.GetDocument().IsActive() ||
+      !canvas.OriginClean() || canvas.RenderingContext()->isContextLost() ||
+      canvas.GetDocument().HasScheduledSensitiveStateClearForCanvas() ||
+      canvas.width() > 1024 || canvas.height() > 1024 ||
+      canvas.width() * canvas.height() > 256 * 1024) {
+    return nullptr;
+  }
+  auto snapshot =
+      canvas.RenderingContext()->PaintRenderingResultsToSnapshot(kBackBuffer);
+  if (!snapshot || !snapshot->OriginClean() || snapshot->IsTextureBacked()) {
+    return nullptr;
+  }
+  auto image = snapshot->PaintImageForCurrentFrame();
+  if (image.is_read_back_disallowed() || image.IsTextureBacked()) {
+    return nullptr;
+  }
+  auto raster = image.GetSwSkImage();
+  SkPixmap pixels;
+  if (!raster || !raster->peekPixels(&pixels) ||
+      pixels.computeByteSize() > 1024 * 1024) {
+    return nullptr;
+  }
+  return raster;
+}
 
 constexpr unsigned kMaxCanvasAnimationBacklog = 2;
 
@@ -307,10 +336,19 @@ bool HTMLCanvasElement::PrepareTransferableResource(
   scoped_refptr<ExportedCanvasResource> exported_resource =
       RenderingContext()->PaintRenderingResultsToResource(kBackBuffer, reason);
   if (!exported_resource) {
+    if (cc_layer_) {
+      cc_layer_->SetCanvas2DExport(nullptr);
+    }
     return false;
   }
 
   CHECK_DEREF(out_resource) = exported_resource->PrepareTransferableResource();
+  if (cc::GetLayerTreeExport()) {
+    cc_layer_->SetCanvas2DExport(
+        out_resource->GetIsSoftware() && exported_resource->OriginClean()
+            ? Canvas2DExport(*this)
+            : nullptr);
+  }
 
   // TODO(https://crbug.com/1475955): HDR metadata should be propagated to
   // `frame`, and should be populated by the above call to
@@ -1655,6 +1693,9 @@ bool HTMLCanvasElement::OriginClean() const {
 void HTMLCanvasElement::SetOriginTainted() {
   const bool was_origin_clean = OriginClean();
   origin_clean_ = false;
+  if (cc_layer_) {
+    cc_layer_->SetCanvas2DExport(nullptr);
+  }
   // Notify the accessibility manager only on the clean-to-tainted transition so
   // repeated draws on an already-tainted canvas do not re-dirty the AX tree on
   // every frame.
@@ -1989,6 +2030,9 @@ void HTMLCanvasElement::LangAttributeChanged() {
 }
 
 void HTMLCanvasElement::DidMoveToNewDocument(Document& old_document) {
+  if (cc_layer_) {
+    cc_layer_->SetCanvas2DExport(nullptr);
+  }
   SetExecutionContext(GetExecutionContext());
   SetPage(GetDocument().GetPage());
   last_ax_ignored_state_ = std::nullopt;

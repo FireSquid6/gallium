@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Taint loading</title>
+<link rel="icon" href="data:,">
+<canvas width="96" height="96"></canvas>
+<output>Loading</output>
+<script>
+  const image = new Image();
+  const context = document.querySelector('canvas').getContext('2d');
+  function report(message) {
+    document.title = document.querySelector('output').value = message;
+  }
+  image.onload = () => {
+    context.drawImage(image, 0, 0);
+    try {
+      context.getImageData(0, 0, 1, 1);
+      report('Unexpected readable canvas');
+    } catch (error) {
+      report(error.name === 'SecurityError' ? 'Taint confirmed' : 'Taint check failed');
+    }
+  };
+  image.onerror = () => report('Marker failed');
+  function taint() {
+    image.src = 'http://127.0.0.1:38786/marker.svg';
+  }
+  if (location.search === '?transition') {
+    context.fillStyle = '#552090';
+    context.fillRect(0, 0, 96, 96);
+    report('Clean canvas');
+    const button = document.createElement('button');
+    button.textContent = 'Taint canvas';
+    button.onclick = taint;
+    document.body.append(button);
+  } else {
+    taint();
+  }
+</script>
+</html>

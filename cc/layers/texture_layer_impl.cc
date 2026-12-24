@@ -50,6 +50,7 @@ bool TextureLayerImpl::IsSnappedToPixelGridInTarget() {
 void TextureLayerImpl::CopyPropertiesTo(LayerImpl* layer) const {
   LayerImpl::CopyPropertiesTo(layer);
   TextureLayerImpl* texture_layer = static_cast<TextureLayerImpl*>(layer);
+  texture_layer->SetCanvas2DExport(canvas_2d_export_);
   texture_layer->SetUVTopLeft(uv_top_left_);
   texture_layer->SetUVBottomRight(uv_bottom_right_);
   texture_layer->SetBlendBackgroundColor(blend_background_color_);
