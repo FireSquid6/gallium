@@ -137,8 +137,8 @@ Changes solely inside such external resources have no supported paint update.
 
 ## Deploy a matching Linux pair
 
-For the latest published CLI, use [deploy.sh](../../GALLIUM_RELEASE.md#deploy-the-latest-release).
-For local GN builds and persistent service provisioning, run [provision.sh](../provision.sh) from your **normal login**, not the isolated
+For a local GN build with a CLI and transient server, use [deploy.sh](../../GALLIUM_RELEASE.md#deploy-a-local-gn-build).
+For persistent service provisioning, run [provision.sh](../provision.sh) from your **normal login**, not the isolated
 build HOME. It accepts a trusted, completed, non-component `--out`, not a
 source checkout. To produce one, start with a clean committed tree and the
 [baseline](../../GALLIUM_BUILD.md) workspace under exclusive ownership.

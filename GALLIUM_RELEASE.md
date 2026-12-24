@@ -48,15 +48,19 @@ alone provides `nix develop` for release tools, **not** a preselected binary:
 the archive hash does not exist when tagging. Before the first release use
 [GALLIUM_BUILD.md](GALLIUM_BUILD.md) and the Gallium targets below.
 
-## Deploy the latest release
+## Deploy a local GN build
 
-From a trusted checkout, as a normal user:
+From the matching trusted checkout, as your normal login user, point `--out`
+at a [completed non-component build](gallium/server/README.md#deploy-a-matching-linux-pair)
+with a fresh `gallium_build_id`. Keep the output unchanged until deployment ends.
 
 ```sh
-gallium/deploy.sh --server me@browser --client local
-# If the client knows the server by another SSH name:
-gallium/deploy.sh --server me@browser --client workstation --connect browser-lan
+gallium/deploy.sh --out DIR --server local --client deisslaptop --connect firesquid@desktop
 ```
+
+Append `--check` to stage and check both hosts without switching links or
+starting anything. This still requires the migration below and leaves the staged
+copies on disk. A normal run stages again and tests the live handshake.
 
 Use `local` or a trusted OpenSSH alias / `user@host`. Configure noninteractive
 SSH and pin host keys first, including client → server. `--connect` names the
@@ -65,11 +69,12 @@ server-side bridge probe unless `--connect` is given to test client SSH;
 the picker itself still uses SSH. Both hosts need private, trusted homes,
 Linux x86-64, Bash, coreutils, ldd, Python 3.8+, systemd 254+ user managers
 and the runtime libraries. Log in graphically on the client first. The machine
-running the script also needs curl and jq.
+running the script and both destinations need tar and space for a full pair.
 
-The script resolves GitHub's latest public FireSquid6/gallium release once.
-No release means no target changes. SHA256SUMS detects corruption, not a
-compromised publisher. Both complete bundles are staged and checked under
+This private deployment does not fetch releases or generate redistribution
+notices. It checks the ID in `args.gn`, generated flags and both binaries,
+then verifies a SHA-256 manifest on each host. These checks cannot detect a
+reused ID or malicious input. Both complete bundles are staged and checked under
 `~/.local/opt/gallium-releases/` before switching `~/.local/bin/gallium` and
 the server's `~/gallium/gallium_bridge` symlinks. Put `~/.local/bin` on PATH.
 It starts `gallium server` in `gallium-deploy.service`, checks notify readiness

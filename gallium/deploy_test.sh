@@ -1,45 +1,38 @@
 #!/usr/bin/env bash
-# Run via release/test.sh to use its real packaged fixture.
+# Reuse the GN output fixture, not the tagged release archive.
 set -euo pipefail
 script=$(cd "$(dirname "$0")" && pwd)/deploy.sh
 if (($# == 0)); then exec "${script%/*}/release/test.sh"; fi
-export fixture=$1
+fixture=$1/out
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
-export root HOME="$root/client home" PATH=$root/bin:$PATH XDG_RUNTIME_DIR=$root/run
-mkdir "$root/bin" "$HOME" "$root/server"
-cat >"$root/bin/curl" <<'SH'
-#!/usr/bin/env bash
-set -eu
-url=${!#}
-echo "$url" >>"$root/urls"
-case $url in
-  https://api.github.com/repos/FireSquid6/gallium/releases/latest)
-    [[ ${FAIL-} != missing ]] || exit 22
-    echo '{"tag_name":"v1.2.3"}' ;;
-  https://github.com/FireSquid6/gallium/releases/download/v1.2.3/SHA256SUMS) cat "$fixture/SHA256SUMS" ;;
-  https://github.com/FireSquid6/gallium/releases/download/v1.2.3/gallium-v1.2.3-linux-x86_64.tar.gz)
-    if [[ ${FAIL-} == checksum ]]; then echo corrupt; else cat "$fixture/${url##*/}"; fi ;;
-  *) exit 1 ;;
-esac
-SH
+export root HOME="$root/server" PATH=$root/bin:$PATH XDG_RUNTIME_DIR=$root/run
+client="$root/client home"
+mkdir "$root/bin" "$HOME" "$client"
+out="$root/local output"
+cp -r "$fixture" "$out"
+rm "$out/LICENSES.txt"
+flags=$out/gen/gallium/protocol/buildflags.h
+sed -i 's/v1.2.3-fixture/local-123456/g' "$out"/{args.gn,gallium_client,gallium_server} "$flags"
 cat >"$root/bin/ssh" <<'SH'
 #!/usr/bin/env bash
 set -eu
 [[ $* == *'-oBatchMode=yes -oStrictHostKeyChecking=yes'* ]]
 while [[ $1 != -- ]]; do shift; done
-[[ $2 == me@box || $2 == lan ]]
-export HOME=$root/server
+[[ $2 == deisslaptop || $2 == firesquid@desktop ]]
+if [[ $2 == deisslaptop ]]; then export HOME="$root/client home"; else export HOME=$root/server; fi
 case $3 in
   '~/gallium/gallium_bridge')
-    [[ $2 == lan && -x $HOME/gallium/gallium_bridge ]]
+    [[ $2 == firesquid@desktop && -x $HOME/gallium/gallium_bridge ]]
     [[ ${FAIL-} != handshake ]] || exit 1
     exec python3 -c 'import sys
 stream = sys.stdin.buffer
 size = stream.read(2)
 hello = stream.read(int.from_bytes(size, "big"))
-assert hello.startswith(b"hello\tgallium/") and hello.endswith(b"\tv1.2.3-fixture")
+assert hello == b"hello\tgallium/9\tlocal-123456"
 sys.stdout.buffer.write(size + b"ready" + hello[5:])' ;;
+  'tar '*) bash -c "$3"
+    if [[ ${FAIL-} == checksum ]]; then echo corrupt >"$HOME"/.local/opt/gallium-releases/*/VERSION; fi ;;
   *) exec bash -c "$3" ;;
 esac
 SH
@@ -72,22 +65,28 @@ echo "$2" >>"$root/launched"
 exec "$@"
 SH
 chmod +x "$root/bin"/*
-deploy=("$script" --server me@box --client local --connect lan)
+deploy=("$script" --out "$out" --server local --client deisslaptop --connect firesquid@desktop)
 reject() { if "$@" >"$root/error" 2>&1; then echo 'unexpected success' >&2; exit 1; fi; }
 reject "${deploy[@]}" --server bad
 reject "$script" --server '-oProxyCommand=x' --client local
-[[ ! -e $root/urls ]]
-FAIL=missing reject "${deploy[@]}"
-grep -q 'latest public' "$root/error"
+reject "$script" --server local --client local
+sed -i 's/local-123456/short/' "$out/args.gn"
+reject "${deploy[@]}"
+grep -q gallium_build_id "$root/error"
+sed -i 's/short/local-123456/' "$out/args.gn"
+sed -i 's/local-123456/stale/' "$flags"
+reject "${deploy[@]}"
+grep -q 'stale GN buildflags' "$root/error"
+sed -i 's/stale/local-123456/' "$flags"
+for binary in gallium_client gallium_server; do
+  sed -i 's/local-123456/stale/' "$out/$binary"
+  reject "${deploy[@]}"
+  grep -q "stale $binary" "$root/error"
+  sed -i 's/stale/local-123456/' "$out/$binary"
+done
+[[ ! -e $client/.local && ! -e $HOME/.local ]]
 FAIL=checksum reject "${deploy[@]}"
-grep -q 'checksum mismatch' "$root/error"
-[[ ! -e $root/server/.local && ! -e $HOME/.local ]]
-bad=$root/bad
-mkdir "$bad"
-archive=gallium-v1.2.3-linux-x86_64.tar.gz
-(cd "$bad" && tar czf "$archive" -C "$fixture" SHA256SUMS && sha256sum "$archive" >SHA256SUMS)
-fixture=$bad reject "${deploy[@]}"
-grep -q 'unexpected archive member' "$root/error"
+grep -q 'VERSION: FAILED' "$root/error"
 mkdir -p "$root/server/gallium"
 echo keep >"$root/server/gallium/gallium_bridge"
 reject "${deploy[@]}"
@@ -96,20 +95,22 @@ grep -q 'move existing' "$root/error"
 rm "$root/server/gallium/gallium_bridge"
 FAIL=deps reject "${deploy[@]}"
 grep -q 'missing runtime libraries' "$root/error"
-[[ ! -e $root/server/.local/bin/gallium && ! -e $HOME/.local/bin/gallium ]]
+"${deploy[@]}" --check
+[[ ! -e $client/.local/bin/gallium && ! -e $HOME/.local/bin/gallium && ! -e $root/launched ]]
 FAIL=notify reject "${deploy[@]}"
 grep -q 'server not ready' "$root/error"
 FAIL=handshake reject "${deploy[@]}"
 grep -q 'handshake failed' "$root/error"
 [[ $(<"$root/launched") == $'server\nserver' ]]
-rm "$root/active" "$root/launched" "$root/urls"
+rm "$root/active" "$root/launched"
 touch "$root/server/gallium/profile/keep"
 "${deploy[@]}"
-[[ $(wc -l <"$root/urls") == 3 && $(<"$root/launched") == $'server\ndesktop' ]]
-for home in "$HOME" "$root/server"; do
-  [[ -L $home/.local/bin/gallium && $("$home/.local/bin/gallium" --version) == 'Gallium v1.2.3-fixture' ]]
+[[ $(<"$root/launched") == $'server\ndesktop' ]]
+for home in "$HOME" "$client"; do
+  [[ -L $home/.local/bin/gallium && $("$home/.local/bin/gallium" --version) == 'Gallium local-123456' ]]
+  [[ $("$home/.local/bin/gallium") == gallium_client:0 ]]
 done
 [[ -f $root/server/gallium/profile/keep ]]
-cmp "$root/server/gallium/gallium_bridge" "$fixture/gallium-v1.2.3-linux-x86_64/provision/server/gallium_bridge.py"
+cmp "$root/server/gallium/gallium_bridge" "${script%/*}/server/gallium_bridge.py"
 reject "${deploy[@]}"
 grep -q 'existing gallium.service' "$root/error"
