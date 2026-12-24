@@ -288,7 +288,7 @@ Commit Capture(cc::LayerTreeImpl& tree) {
 
 template <typename... Args>
 base::ListValue Command(const char* name, Args... args) {
-  base::ListValue values;
+  auto values = base::ListValue::with_capacity(1 + sizeof...(args));
   values.Append(name);
   (values.Append(std::move(args)), ...);
   return values;
@@ -633,8 +633,14 @@ class Encoder {
       if (++verbs_ > kMaxVerbs) {
         return {};
       }
-      const auto points = segment->fPoints;
-      base::ListValue command;
+      auto points = segment->fPoints;
+      // All curve verbs include the preceding point.
+      if (!points.empty() && segment->fVerb != SkPathVerb::kMove) {
+        points = points.subspan(1);
+      }
+      const bool conic = segment->fVerb == SkPathVerb::kConic;
+      auto command =
+          base::ListValue::with_capacity(1 + 2 * points.size() + conic);
       switch (segment->fVerb) {
         case SkPathVerb::kMove:
           command.Append("M");
@@ -657,13 +663,11 @@ class Encoder {
         default:
           return {};
       }
-      // All curve verbs include the preceding point.
-      for (size_t index = segment->fVerb == SkPathVerb::kMove ? 0 : 1;
-           index < points.size(); ++index) {
-        command.Append(points[index].x());
-        command.Append(points[index].y());
+      for (const auto& point : points) {
+        command.Append(point.x());
+        command.Append(point.y());
       }
-      if (segment->fVerb == SkPathVerb::kConic) {
+      if (conic) {
         if (!(segment->conicWeight() > 0 && segment->conicWeight() <= 128)) {
           return {};
         }
