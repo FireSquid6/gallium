@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Canvas loading</title>
+<link rel="icon" href="data:,">
+<style>
+  body { margin: 32px; font: bold 20px sans-serif; }
+  canvas { display: block; width: 384px; height: 288px; background: #ff99cc; }
+  strong { position: absolute; left: 272px; top: 248px; background: white; padding: 12px; }
+</style>
+<canvas width="512" height="384"></canvas>
+<strong>DOM above 2D</strong>
+<p>
+  <button id="update">Update</button>
+  <button id="burst">Burst</button>
+  <button id="taint">Taint</button>
+  <button id="resize">Oversize</button>
+</p>
+<output>Loading</output>
+<script>
+  const canvas = document.querySelector('canvas');
+  const alpha = location.search === '?alpha';
+  const context = canvas.getContext('2d', {alpha, willReadFrequently: false});
+  function report(message) {
+    document.title = document.querySelector('output').value = message;
+  }
+  function draw(color, x, message) {
+    context.fillStyle = color;
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.clearRect(16, 272, 96, 96);
+    context.fillStyle = 'yellow';
+    context.fillRect(x, 16, 96, 96);
+    report(message);
+  }
+  document.querySelector('#update').onclick = () => draw('#087540', 400, 'Canvas updated');
+  document.querySelector('#burst').onclick = () => {
+    let frame = 0;
+    function step() {
+      if (++frame === 12) {
+        draw('#1450bd', 208, 'Burst complete');
+        return;
+      }
+      draw('#552090', frame * 32, `Frame ${frame}`);
+      requestAnimationFrame(step);
+    }
+    step();
+  };
+  document.querySelector('#taint').onclick = () => {
+    const marker = new Image();
+    marker.onerror = () => report('Marker failed');
+    marker.onload = () => {
+      context.drawImage(marker, 0, 0);
+      try {
+        context.getImageData(0, 0, 1, 1);
+        report('FAIL: canvas readable');
+      } catch (error) {
+        report(error.name === 'SecurityError' ? 'Taint confirmed' : 'Taint check failed');
+      }
+    };
+    marker.src = 'http://127.0.0.1:38786/marker.svg';
+  };
+  document.querySelector('#resize').onclick = () => {
+    canvas.height = 513;
+    draw('red', 16, 'Canvas oversized');
+  };
+  draw('#552090', 16, alpha ? 'Alpha ready' : 'Opaque ready');
+</script>
+</html>

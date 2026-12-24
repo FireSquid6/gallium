@@ -37,11 +37,13 @@
 #include "base/feature_list.h"
 #include "base/functional/callback_helpers.h"
 #include "base/location.h"
+#include "base/logging.h"
 #include "base/metrics/histogram_macros.h"
 #include "base/no_destructor.h"
 #include "base/notimplemented.h"
 #include "base/numerics/checked_math.h"
 #include "base/numerics/safe_conversions.h"
+#include "base/time/time.h"
 #include "base/trace_event/trace_event.h"
 #include "base/trace_event/typed_macros.h"
 #include "build/build_config.h"
@@ -148,32 +150,37 @@ namespace blink {
 
 namespace {
 
-// The 2D producer already flushed this software surface for this commit. Keep
-// its immutable snapshot, never a mailbox or a GPU readback.
-sk_sp<SkImage> Canvas2DExport(HTMLCanvasElement& canvas) {
-  if (!canvas.isConnected() || !canvas.GetDocument().IsActive() ||
-      !canvas.OriginClean() || canvas.RenderingContext()->isContextLost() ||
-      canvas.GetDocument().HasScheduledSensitiveStateClearForCanvas() ||
-      canvas.width() > 1024 || canvas.height() > 1024 ||
-      canvas.width() * canvas.height() > 256 * 1024) {
-    return nullptr;
+constexpr size_t kCanvasExportBytes = 1024 * 1024;
+
+bool CanExportCanvas2D(HTMLCanvasElement& canvas,
+                       CanvasRenderingContext& context,
+                       Document& document) {
+  return canvas.isConnected() && &canvas.GetDocument() == &document &&
+         document.IsActive() && canvas.RenderingContext() == &context &&
+         context.Host() == &canvas && !context.isContextLost() &&
+         canvas.OriginClean() &&
+         !document.HasScheduledSensitiveStateClearForCanvas();
+}
+
+// Share one readback budget across all HTML canvases on the renderer main
+// thread. Charge attempts, including failures, before allocating CPU pixels.
+base::TimeDelta ReserveCanvasReadback(size_t bytes) {
+  DCHECK(IsMainThread());
+  static base::TimeTicks next_window;
+  static size_t remaining_bytes;
+  static unsigned remaining_reads;
+  const auto now = base::TimeTicks::Now();
+  if (now >= next_window) {
+    next_window = now + base::Seconds(1) / 30;
+    remaining_bytes = kCanvasExportBytes;
+    remaining_reads = 8;
   }
-  auto snapshot =
-      canvas.RenderingContext()->PaintRenderingResultsToSnapshot(kBackBuffer);
-  if (!snapshot || !snapshot->OriginClean() || snapshot->IsTextureBacked()) {
-    return nullptr;
+  if (!remaining_reads || bytes > remaining_bytes) {
+    return next_window - now;
   }
-  auto image = snapshot->PaintImageForCurrentFrame();
-  if (image.is_read_back_disallowed() || image.IsTextureBacked()) {
-    return nullptr;
-  }
-  auto raster = image.GetSwSkImage();
-  SkPixmap pixels;
-  if (!raster || !raster->peekPixels(&pixels) ||
-      pixels.computeByteSize() > 1024 * 1024) {
-    return nullptr;
-  }
-  return raster;
+  --remaining_reads;
+  remaining_bytes -= bytes;
+  return base::TimeDelta();
 }
 
 constexpr unsigned kMaxCanvasAnimationBacklog = 2;
@@ -307,6 +314,98 @@ HTMLCanvasElement::HTMLCanvasElement(Document& document)
 
 HTMLCanvasElement::~HTMLCanvasElement() = default;
 
+void HTMLCanvasElement::ClearCanvas2DExport() {
+  exported_current_gpu_frame_ = false;
+  if (cc_layer_) {
+    cc_layer_->SetCanvasExport(nullptr);
+  }
+}
+
+void HTMLCanvasElement::RetryCanvas2DExport() {
+  export_retry_pending_ = false;
+  // Request a fresh producer transfer, never retain the skipped resource.
+  if (cc_layer_ && !exported_current_gpu_frame_ && isConnected() &&
+      GetDocument().IsActive() && cc::GetLayerTreeExport()) {
+    cc_layer_->SetNeedsDisplay();
+    // The transfer may be unchanged, so UpdateAfterPaintEvent alone need
+    // not report a change even when the export has become available.
+    if (auto* host = cc_layer_->layer_tree_host()) {
+      host->SetNeedsCommit();
+    }
+  }
+}
+
+sk_sp<SkImage> HTMLCanvasElement::SnapshotCanvas2DForExport(
+    const viz::TransferableResource& resource) {
+  auto* context = RenderingContext();
+  auto& document = GetDocument();
+  if (Size().IsEmpty() || Size() != resource.GetSize() || width() > 1024 ||
+      height() > 1024 || width() * height() > kCanvasExportBytes / 4) {
+    return nullptr;
+  }
+  const bool gpu_backed = !resource.GetIsSoftware();
+  if (gpu_backed) {
+    const auto usage = resource.shared_image()->usage();
+    if (usage.Has(gpu::SHARED_IMAGE_USAGE_PROTECTED_VIDEO) ||
+        usage.Has(gpu::SHARED_IMAGE_USAGE_CONCURRENT_READ_WRITE) ||
+        resource.GetOrigin() != kTopLeft_GrSurfaceOrigin ||
+        (resource.GetFormat() != viz::SinglePlaneFormat::kRGBA_8888 &&
+         resource.GetFormat() != viz::SinglePlaneFormat::kBGRA_8888)) {
+      return nullptr;
+    }
+  }
+
+  auto snapshot = context->PaintRenderingResultsToSnapshot(kBackBuffer);
+  if (!snapshot || !snapshot->OriginClean() || snapshot->GetSize() != Size() ||
+      snapshot->IsTextureBacked() != gpu_backed ||
+      (gpu_backed && snapshot->GetSharedImage() != resource.shared_image())) {
+    return nullptr;
+  }
+  auto image = snapshot->PaintImageForCurrentFrame();
+  if (!image || image.is_read_back_disallowed() ||
+      image.IsTextureBacked() != gpu_backed ||
+      !CanExportCanvas2D(*this, *context, document)) {
+    return nullptr;
+  }
+  if (gpu_backed) {
+    const auto info = image.GetSkImageInfo();
+    if (info.dimensions() != gfx::SizeToSkISize(Size()) ||
+        info.isOpaque() != context->IsOpaque() ||
+        info.computeMinByteSize() > kCanvasExportBytes) {
+      return nullptr;
+    }
+    const auto delay = ReserveCanvasReadback(info.computeMinByteSize());
+    if (delay.is_positive()) {
+      if (!export_retry_pending_) {
+        VLOG(1) << "Gallium deferred accelerated Canvas2D readback";
+        auto retry = BindOnce(&HTMLCanvasElement::RetryCanvas2DExport,
+                              WrapWeakPersistent(this));
+        export_retry_pending_ =
+            document.GetTaskRunner(TaskType::kInternalDefault)
+                ->PostDelayedTask(FROM_HERE, std::move(retry), delay);
+      }
+      return nullptr;
+    }
+  }
+
+  // GetSwSkImage is the read inside MakeUnaccelerated. Only use the exact
+  // snapshot of the just-flushed 2D producer; never read a layer texture.
+  auto raster = image.GetSwSkImage();
+  SkPixmap pixels;
+  if (!raster || !raster->peekPixels(&pixels) ||
+      pixels.computeByteSize() > kCanvasExportBytes ||
+      !snapshot->OriginClean() ||
+      (gpu_backed && snapshot->GetSharedImage() != resource.shared_image()) ||
+      !CanExportCanvas2D(*this, *context, document) ||
+      raster->dimensions() != gfx::SizeToSkISize(Size())) {
+    return nullptr;
+  }
+  if (gpu_backed) {
+    VLOG(1) << "Gallium accelerated Canvas2D readback " << Size().ToString();
+  }
+  return raster;
+}
+
 bool HTMLCanvasElement::PrepareTransferableResource(
     viz::TransferableResource* out_resource,
     viz::ReleaseCallback* out_release_callback) {
@@ -336,19 +435,11 @@ bool HTMLCanvasElement::PrepareTransferableResource(
   scoped_refptr<ExportedCanvasResource> exported_resource =
       RenderingContext()->PaintRenderingResultsToResource(kBackBuffer, reason);
   if (!exported_resource) {
-    if (cc_layer_) {
-      cc_layer_->SetCanvasExport(nullptr);
-    }
+    ClearCanvas2DExport();
     return false;
   }
 
   CHECK_DEREF(out_resource) = exported_resource->PrepareTransferableResource();
-  if (cc::GetLayerTreeExport()) {
-    cc_layer_->SetCanvasExport(
-        out_resource->GetIsSoftware() && exported_resource->OriginClean()
-            ? Canvas2DExport(*this)
-            : nullptr);
-  }
 
   // TODO(https://crbug.com/1475955): HDR metadata should be propagated to
   // `frame`, and should be populated by the above call to
@@ -357,7 +448,25 @@ bool HTMLCanvasElement::PrepareTransferableResource(
   // since the comparison includes `hdr_metadata`.
   out_resource->hdr_metadata = hdr_metadata_;
 
-  if (*out_resource == cc_layer_->current_transferable_resource()) {
+  const bool unchanged =
+      *out_resource == cc_layer_->current_transferable_resource();
+  if (cc::GetLayerTreeExport()) {
+    // The current transfer holds the producer resource alive. Only reuse a
+    // non-single-buffered frame with identical mailbox and sync token.
+    if (!exported_resource->OriginClean() ||
+        !CanExportCanvas2D(*this, *context_, GetDocument())) {
+      ClearCanvas2DExport();
+    } else if (!unchanged || !exported_current_gpu_frame_) {
+      auto raster = SnapshotCanvas2DForExport(*out_resource);
+      if (!raster || !exported_resource->OriginClean()) {
+        ClearCanvas2DExport();
+      } else {
+        exported_current_gpu_frame_ = !out_resource->GetIsSoftware();
+        cc_layer_->SetCanvasExport(std::move(raster));
+      }
+    }
+  }
+  if (unchanged) {
     // If resource didn't change, we don't need to trigger the update.
     return false;
   }
@@ -993,6 +1102,7 @@ void HTMLCanvasElement::ClearDirtyRect() {
 }
 
 void HTMLCanvasElement::ResetLayer() {
+  exported_current_gpu_frame_ = false;
   if (!cc_layer_) {
     return;
   }
@@ -1693,9 +1803,7 @@ bool HTMLCanvasElement::OriginClean() const {
 void HTMLCanvasElement::SetOriginTainted() {
   const bool was_origin_clean = OriginClean();
   origin_clean_ = false;
-  if (cc_layer_) {
-    cc_layer_->SetCanvasExport(nullptr);
-  }
+  ClearCanvas2DExport();
   // Notify the accessibility manager only on the clean-to-tainted transition so
   // repeated draws on an already-tainted canvas do not re-dirty the AX tree on
   // every frame.
@@ -1863,6 +1971,7 @@ cc::TextureLayer* HTMLCanvasElement::GetOrCreateCcLayerForCanvas2DIfNeeded() {
 
 void HTMLCanvasElement::ClearCanvas2DLayerTexture() {
   CHECK(IsRenderingContext2D());
+  exported_current_gpu_frame_ = false;
   if (cc_layer_) {
     cc_layer_->ClearTexture();
   }
@@ -2030,9 +2139,7 @@ void HTMLCanvasElement::LangAttributeChanged() {
 }
 
 void HTMLCanvasElement::DidMoveToNewDocument(Document& old_document) {
-  if (cc_layer_) {
-    cc_layer_->SetCanvasExport(nullptr);
-  }
+  ClearCanvas2DExport();
   SetExecutionContext(GetExecutionContext());
   SetPage(GetDocument().GetPage());
   last_ax_ignored_state_ = std::nullopt;

@@ -420,6 +420,11 @@ class CORE_EXPORT HTMLCanvasElement final
   // directly (bypassing the main-thread commit).
   void NotifyOutOfBandFrame();
 
+  void ClearCanvas2DExport();
+  void RetryCanvas2DExport();
+  sk_sp<SkImage> SnapshotCanvas2DForExport(
+      const viz::TransferableResource& resource);
+
   void Dispose();
 
   void ColorSchemeMayHaveChanged();
@@ -483,6 +488,8 @@ class CORE_EXPORT HTMLCanvasElement final
   gfx::Rect dirty_rect_;
 
   scoped_refptr<cc::TextureLayer> cc_layer_;
+  bool exported_current_gpu_frame_ = false;
+  bool export_retry_pending_ = false;
 
   bool is_displayed_ = false;
   unsigned frames_since_last_commit_ = 0;

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Nine draws</title>
+<link rel="icon" href="data:,">
+<style>
+  body { margin: 16px; display: grid; grid-template-columns: repeat(3, 160px); gap: 4px; }
+</style>
+<script>
+  document.addEventListener('DOMContentLoaded', () => {
+    for (let index = 0; index < 9; ++index) {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 160;
+      document.body.append(canvas);
+      const context = canvas.getContext('2d', {alpha: false, willReadFrequently: false});
+      context.fillStyle = index === 8 ? '#087540' : '#1450bd';
+      context.fillRect(0, 0, 160, 160);
+      context.fillStyle = 'yellow';
+      context.fillRect(8 + 16 * index, 64, 16, 32);
+    }
+  });
+</script>
+<body></body>
+</html>
