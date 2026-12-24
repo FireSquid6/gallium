@@ -198,6 +198,12 @@ renderable update must reset. Invalid updates close the connection.
   have a contained source crop or enclosing SrcOver opacity groups, never
   a mask. Other placeholders require no enclosing paint group. The client
   draws gray boxes and reports partial rendering while retained.
+* `["missing-sweep",x,y,w,h,antialias]` replaces one opaque SrcOver
+  rectangle filled with a verified sweep gradient (2–32 stops). Only
+  unfiltered, unmasked root pictures outside embedded frames, opacity
+  groups and paint layers qualify. Replay draws light gray with the same
+  edge coverage, transform, clip and order and reports partial rendering
+  while retained. No gradient pixels or fallback assets are transferred.
 * `["missing-media"]` must be the only op of a root layer. It fills that
   layer's current clipped bounds with light gray and reports partial rendering.
   Only a producer-identified Canvas2D, WebGL or player video layer lacking

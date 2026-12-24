@@ -505,6 +505,14 @@ bool Draw(SkCanvas& canvas,
     canvas.drawRect(rect, paint);
     return true;
   }
+  if (name == "missing-sweep" && op.size() == 6 && op[5].is_bool() &&
+      !rect.isEmpty() && replay.layer_depths.empty() && !replay.mask_depth) {
+    replay.missing_content = true;
+    paint.setAntiAlias(op[5].GetBool());
+    paint.setColor(SK_ColorLTGRAY);
+    canvas.drawRect(rect, paint);
+    return true;
+  }
   if ((name == "protected-image" || name == "budget-image" ||
        name == "missing-glyph" || name == "missing-frame") &&
       op.size() == 5 && !rect.isEmpty()) {

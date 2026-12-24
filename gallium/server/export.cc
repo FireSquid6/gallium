@@ -43,6 +43,7 @@
 #include "cc/trees/image_animation_controller.h"
 #include "cc/trees/layer_tree_export.h"
 #include "cc/trees/layer_tree_impl.h"
+#include "cc/trees/layer_tree_settings.h"
 #include "content/public/renderer/render_thread.h"
 #include "crypto/hash.h"
 #include "gallium/protocol/session.h"
@@ -88,6 +89,7 @@ struct Layer {
   std::vector<Layer> children = {};
   cc::ScrollOffsetMap scroll_offsets = {};
   std::optional<sk_sp<SkImage>> media = std::nullopt;
+  bool isolated_picture = false;
 };
 
 using ImageFrames = std::map<cc::PaintImage::Id, size_t>;
@@ -261,10 +263,15 @@ Commit Capture(cc::LayerTreeImpl& tree) {
       commit.supported = false;
       break;
     }
+    const bool isolated = root && !masked && !effect.has_masking_child &&
+                          effect.filters.IsEmpty() &&
+                          effect.backdrop_filters.IsEmpty() &&
+                          transform.IsInvertible() && !item.bounds.IsEmpty();
+    // Browser composition wraps embedded pictures in an additional layer.
+    item.isolated_picture =
+        isolated && item.opacity == 1 && !tree.settings().is_for_embedded_frame;
     if (item.media && !*item.media) {
-      if (!root || masked || effect.has_masking_child ||
-          !effect.filters.IsEmpty() || !effect.backdrop_filters.IsEmpty() ||
-          !transform.IsInvertible() || item.bounds.IsEmpty()) {
+      if (!isolated) {
         commit.supported = false;
         break;
       }
@@ -420,6 +427,7 @@ class Encoder {
              layer.thumb_color);
       }
     } else {
+      isolated_picture_ = layer.isolated_picture;
       std::vector<size_t> offsets;
       layer.display->SearchOpsByRect(layer.visible, &offsets);
       if (!Record(cc::PaintOpBuffer::OffsetIterator(
@@ -496,7 +504,7 @@ class Encoder {
                    SkRect bounds,
                    float alpha,
                    bool allow_opacity = false) {
-    // Paint() already requires plain SrcOver for image and text draws.
+    // Paint() already requires plain SrcOver for these draws.
     if (mask_depth_ || (layer_depth_ && !allow_opacity) || alpha != 1 ||
         !bounds.isFinite() || bounds.isEmpty()) {
       LOG(ERROR) << "gallium unsupported " << kind << " depth=" << layer_depth_
@@ -946,7 +954,8 @@ class Encoder {
 
     // Isolate the tile's blends from the page and charge normal replay limits.
     ops_.Append(Command("save"));
-    ops_.Append(Command("clip", rect.x(), rect.y(), rect.width(), rect.height()));
+    ops_.Append(
+        Command("clip", rect.x(), rect.y(), rect.width(), rect.height()));
     ops_.Append(Command("layer", 1.0, static_cast<int>(SkBlendMode::kSrcOver)));
     ++layer_depth_;
     if (!Record(*record, offsets, depth + 1)) {
@@ -955,6 +964,49 @@ class Encoder {
     --layer_depth_;
     ops_.Append(Command("restore"));
     ops_.Append(Command("restore"));
+    return true;
+  }
+
+  bool MissingSweep(const cc::DrawRectOp& draw) {
+    // Paint() requires a SrcOver fill without filters or path effects. Preserve
+    // the exact draw geometry, coverage, clip and order; never skip a record.
+    const auto& flags = draw.flags;
+    const auto& shader = *flags.getShader();
+    if (!isolated_picture_ || layer_depth_ || flags.getLooper() ||
+        !shader.IsValid() || !shader.IsOpaque()) {
+      return false;
+    }
+    auto paint = flags.ToSkPaint();
+    std::array<SkColor4f, 32> colors;
+    std::array<float, 32> positions;
+    SkShaderBase::GradientInfo info;
+    info.fColorCount = colors.size();
+    info.fColors = colors.data();
+    info.fColorOffsets = positions.data();
+    std::array<float, 6> affine;
+    if (!paint.getShader() || !paint.getShader()->isOpaque() ||
+        as_SB(paint.getShader())->asGradient(&info) !=
+            SkShaderBase::GradientType::kSweep ||
+        info.fColorCount < 2 || info.fColorCount > 32 ||
+        !info.fPoint[0].isFinite() || !info.fPoint[1].isFinite() ||
+        !shader.GetLocalMatrix().asAffine(affine.data()) ||
+        !ValidGradientMatrix(affine)) {
+      return false;
+    }
+    float previous = 0;
+    for (int index = 0; index < info.fColorCount; ++index) {
+      const auto& color = colors[index];
+      if (!(positions[index] >= previous && positions[index] <= 1) ||
+          !std::isfinite(color.fR) || !std::isfinite(color.fG) ||
+          !std::isfinite(color.fB) || color.fA != 1) {
+        return false;
+      }
+      previous = positions[index];
+    }
+    if (!Placeholder("missing-sweep", draw.rect, flags.getAlphaf())) {
+      return false;
+    }
+    ops_.back().GetList().Append(flags.isAntiAlias());
     return true;
   }
 
@@ -1294,6 +1346,9 @@ class Encoder {
           if (shader->shader_type() == cc::PaintShader::Type::kPaintRecord) {
             return RecordTile(draw, offsets, depth);
           }
+          if (shader->shader_type() == cc::PaintShader::Type::kSweepGradient) {
+            return MissingSweep(draw);
+          }
           return Gradient(draw.rect, draw.flags, /*oval=*/false);
         }
         if (draw.flags.getLooper() ||
@@ -1380,6 +1435,7 @@ class Encoder {
   size_t mask_depth_ = 0;  // Outermost filtered or non-SrcOver group.
   size_t dst_in_depth_ = 0;
   size_t placeholders_ = 0;
+  bool isolated_picture_ = false;
   size_t records_ = 0;
   size_t verbs_ = 0;
   size_t unique_verbs_ = 0;

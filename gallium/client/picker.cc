@@ -955,8 +955,7 @@ void Picker::Present(Update update) {
     if (result.has_value()) {
       if (result->missing_content) {
         render_status_ =
-            u"Partial rendering — missing frames, images or glyphs shown in "
-            u"gray.";
+            u"Partial rendering — unavailable content shown in gray.";
       } else if (result->protected_images) {
         render_status_ = u"Partial rendering — protected images hidden.";
       } else {

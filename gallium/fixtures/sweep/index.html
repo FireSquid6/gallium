@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Quarterly sales</title>
+<style>
+  body { margin: 32px; font: 20px sans-serif; }
+  button { width: 160px; height: 48px; border: none; font: inherit; background: #16b6ac; }
+  #viewport { margin-top: 16px; width: 200px; height: 160px; overflow: hidden; background: #ffb435; }
+  #chart { margin-left: 40px; width: 200px; height: 200px; background: conic-gradient(red 40%, blue 40%); }
+  strong { position: absolute; top: 140px; left: 100px; background: white; padding: 8px; }
+</style>
+<button onclick="this.style.background='#0060e0'; this.textContent='Updated'">Refresh</button>
+<button onclick="chart.style.background='#40c040'">Use solid</button>
+<button onclick="chart.remove()">Remove</button>
+<div id="viewport"><div id="chart"></div></div>
+<strong>Sales</strong>
+<p>Q1: 40% · Q2: 60%</p>
+<script>
+  if (location.search === '?opacity') {
+    chart.style.willChange = 'opacity';
+    chart.style.opacity = '0.5';
+  }
+  if (location.search === '?blend') chart.style.mixBlendMode = 'multiply';
+  if (location.search === '?backdrop') chart.style.backdropFilter = 'blur(4px)';
+  if (location.search === '?budget') {
+    const stops = Array.from({length: 40}, (_, i) => i % 2 ? 'red' : 'blue');
+    chart.style.background = `conic-gradient(${stops.join(',')})`;
+  }
+  if (location.search === '?transparent') chart.style.background = 'conic-gradient(red, transparent)';
+</script>

@@ -697,6 +697,39 @@ TEST(SnapshotTest, MissingMediaReplacesOnlyCurrentLayerBounds) {
   }
 }
 
+TEST(SnapshotTest, MissingSweepPreservesClipOrderAndClearsOnReplacement) {
+  RenderStream stream;
+  auto page = stream.Apply(Full(base::StrCat({kRed, R"(,["save"],
+    ["matrix",1,0,0,1,10,0],["clip",0,0,20,20],
+    ["missing-sweep",0,0,40,40,true],["restore"],
+    ["rect",20,0,5,5,"ff0000ff"])"})));
+  ASSERT_TRUE(page.has_value());
+  EXPECT_TRUE(page->missing_content);
+  EXPECT_FALSE(page->protected_images);
+  EXPECT_EQ(page->bitmap.getColor(5, 5), SK_ColorRED);
+  EXPECT_EQ(page->bitmap.getColor(15, 5), SK_ColorLTGRAY);
+  EXPECT_EQ(page->bitmap.getColor(22, 2), SK_ColorBLUE);
+  EXPECT_EQ(page->bitmap.getColor(35, 5), SK_ColorRED);
+  page = stream.Apply(R"({"commit":2,"base":1,"width":960,"height":540,
+    "assets":{},"layers":[{"id":1,"ops":[["rect",0,0,80,80,"ffff0000"]]}]})");
+  ASSERT_TRUE(page.has_value());
+  EXPECT_FALSE(page->missing_content);
+  EXPECT_EQ(page->bitmap.getColor(15, 5), SK_ColorRED);
+  const char* opacity = R"({"commit":3,"base":2,"width":960,"height":540,
+    "assets":{},"layers":[{"id":1,"geometry":[0,0,40,40,1,0,0,1,0,0,40,40,0.5],
+    "ops":[["missing-sweep",0,0,10,10,false]]}]})";
+  EXPECT_EQ(stream.Apply(opacity).error(), PageError::kInvalid);
+  for (auto op :
+       {R"(["missing-sweep",0,0,0,10,true])", R"(["missing-sweep",0,0,10,10])",
+        R"(["missing-sweep",0,0,10,10,1])",
+        R"(["layer",1,3],["missing-sweep",0,0,10,10,true],["restore"])",
+        R"(["layer",1,24],["missing-sweep",0,0,10,10,true],["restore"])",
+        R"(["invert"],["missing-sweep",0,0,10,10,true],["restore"])",
+        R"(["layer",1,6],["missing-sweep",0,0,10,10,true],["restore"])"}) {
+    EXPECT_EQ(RenderStream().Apply(Full(op)).error(), PageError::kInvalid);
+  }
+}
+
 TEST(SnapshotTest, IsolatedMissingFrameTracksRetainedPaint) {
   RenderStream stream;
   auto page = stream.Apply(Full(base::StrCat(

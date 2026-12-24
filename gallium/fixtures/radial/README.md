@@ -16,4 +16,5 @@ A baseline should contain three `radial` commands, no image assets. The
 ellipse uses radius 120 and local matrix `[1,0,0,0.5,24,240]`. Stop the
 loopback server after testing. Use the [M3](../m3/README.md) `unsupported`
 and [partial child](../embedded-frame/README.md) **Block left** cases to
-check that conic backgrounds still fail visibly and recover on restore.
+check that translucent and embedded conic backgrounds still fail visibly
+and recover on restore. For isolated opaque draws see [sweep](../sweep/README.md).
