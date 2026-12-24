@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Gallium image crops</title>
+<style>
+  body { margin: 24px; background: white; }
+  img { display: block; width: 240px; height: 120px; object-fit: cover;
+        image-rendering: pixelated; margin-bottom: 12px; }
+  #smooth { image-rendering: auto; }
+  #half { object-position: left; opacity: .5; background: red; }
+  #whole { width: 480px; }
+</style>
+<!-- One 4x1 red/green/blue/yellow sprite. Center two pixels, smooth center,
+     left pair at half opacity, then all four. -->
+<img id="nearest"><img id="smooth"><img id="half"><img id="whole">
+<script>
+  for (const image of document.images) {
+    image.src = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAABCAYAAAD5PA/NAAAAFElEQVR4nGP4z8DwHwwZ/gMBw38AQ80I+GhaO24AAAAASUVORK5CYII=';
+  }
+</script>

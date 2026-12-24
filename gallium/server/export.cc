@@ -495,7 +495,18 @@ class Encoder {
                       pixels);
   }
 
-  bool Image(const cc::PaintImage& image, SkRect dst, float alpha) {
+  template <typename Draw>
+  bool Image(const Draw& draw,
+             SkRect src,
+             SkRect dst,
+             SkCanvas::SrcRectConstraint constraint) {
+    const auto& image = draw.image;
+    const float alpha = draw.flags.getAlphaf();
+    if (!src.isFinite() ||
+        !SkRect::MakeWH(image.width(), image.height()).contains(src) ||
+        !dst.isFinite() || dst.isEmpty() || !(alpha >= 0 && alpha <= 1)) {
+      return false;
+    }
     // Metadata requires an image generator. Never decode a record or a GPU
     // backing, either of which could turn into page raster or readback.
     if (!image.GetImageHeaderMetadata() || image.IsTextureBacked() ||
@@ -515,6 +526,17 @@ class Encoder {
     if (image.is_read_back_disallowed()) {
       return is_static && Placeholder("protected-image", dst, alpha,
                                       /*allow_opacity=*/true);
+    }
+    const auto& sampling = draw.sampling;
+    if (sampling.useCubic || sampling.isAniso() ||
+        (sampling.filter == SkFilterMode::kNearest &&
+         sampling.mipmap != SkMipmapMode::kNone) ||
+        (constraint != SkCanvas::kStrict_SrcRectConstraint &&
+         constraint != SkCanvas::kFast_SrcRectConstraint)) {
+      LOG(ERROR) << "gallium unsupported image sampling cubic="
+                 << sampling.useCubic
+                 << " mipmap=" << static_cast<int>(sampling.mipmap);
+      return false;
     }
     size_t frame = 0;
     if (!is_static) {
@@ -556,16 +578,30 @@ class Encoder {
       }
       pixels.swap(rgba);
     }
-    return ImageAsset(info, dst, pixels);
+    int mode = sampling.filter == SkFilterMode::kNearest ? 0 : 1;
+    if (sampling.mipmap != SkMipmapMode::kNone) {
+      // cc promotes medium quality to trilinear for DrawImageRect playback.
+      mode = Draw::kType == cc::PaintOpType::kDrawImageRect ||
+                     sampling.mipmap == SkMipmapMode::kLinear
+                 ? 3
+                 : 2;
+    }
+    return ImageAsset(info, dst, pixels, src.left(), src.top(), src.right(),
+                      src.bottom(), alpha, mode,
+                      constraint == SkCanvas::kStrict_SrcRectConstraint,
+                      draw.flags.isAntiAlias());
   }
 
+  template <typename... Args>
   bool ImageAsset(const SkImageInfo& info,
                   SkRect dst,
-                  const std::vector<uint8_t>& pixels) {
+                  const std::vector<uint8_t>& pixels,
+                  Args... options) {
     ++images_;
     ops_.Append(Command("image", dst.x(), dst.y(), dst.width(), dst.height(),
                         Asset(Command("image", info.width(), info.height(),
-                                      base::Base64Encode(pixels)))));
+                                      base::Base64Encode(pixels))),
+                        options...));
     return true;
   }
 
@@ -1126,26 +1162,13 @@ class Encoder {
       }
       case kDrawImageRect: {
         const auto& draw = static_cast<const cc::DrawImageRectOp&>(op);
-        const auto full =
-            SkRect::MakeWH(draw.image.width(), draw.image.height());
-        // A contained crop still covers exactly dst for a protected
-        // placeholder.
-        if (draw.src != full && (!draw.image.is_read_back_disallowed() ||
-                                 !full.contains(draw.src))) {
-          LOG(ERROR) << "gallium unsupported image source subset protected="
-                     << draw.image.is_read_back_disallowed()
-                     << " contained=" << full.contains(draw.src)
-                     << " depth=" << layer_depth_;
-          return false;
-        }
-        return Image(draw.image, draw.dst, draw.flags.getAlphaf());
+        return Image(draw, draw.src, draw.dst, draw.constraint);
       }
       case kDrawImage: {
         const auto& draw = static_cast<const cc::DrawImageOp&>(op);
-        return Image(draw.image,
-                     SkRect::MakeXYWH(draw.left, draw.top, draw.image.width(),
-                                      draw.image.height()),
-                     draw.flags.getAlphaf());
+        auto full = SkRect::MakeWH(draw.image.width(), draw.image.height());
+        return Image(draw, full, full.makeOffset(draw.left, draw.top),
+                     SkCanvas::kFast_SrcRectConstraint);
       }
       case kDrawTextBlob:
         return Glyphs(static_cast<const cc::DrawTextBlobOp&>(op));

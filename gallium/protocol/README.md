@@ -133,6 +133,13 @@ renderable update must reset. Invalid updates close the connection.
   `["K",cx,cy,x,y,weight]` for conics (0 < weight ≤ 128). Send only newly
   referenced assets; keep them while referenced by any live layer. Draw with
   `["image",x,y,w,h,ID]` or `["path",x,y,ARGBhex,ID]` (origin-relative verbs).
+  Ordinary generator images append `left,top,right,bottom,alpha,sampling,strict,aa`
+  after ID. Source edges are finite, nonempty and contained in the asset;
+  alpha is 0–1. Sampling is nearest (0), linear (1), or linear with nearest
+  (2) or linear (3) mip levels. Strict crops prevent sampling outside the
+  subset and disable mipmaps. `strict` and `aa` are booleans. The short form
+  draws the whole image at full opacity with linear filtering. Every draw
+  charges the full asset size, including repeated or cropped draws.
   On reset, supply every referenced asset. No page pixel payload exists.
 * `["shape",ID,ARGBhex,style,width,cap,join,miter,blend]` draws a path with
   SkPaint fill/stroke (0/1), cap/join (0–2), width and miter in [0,128].

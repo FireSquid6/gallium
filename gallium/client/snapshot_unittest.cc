@@ -72,6 +72,38 @@ TEST(SnapshotTest, RasterizesClippedTransformedPathsAndImageLocally) {
   EXPECT_EQ(page->bitmap.getColor(90, 90), SK_ColorWHITE);
 }
 
+TEST(SnapshotTest, CropsAndSamplesEachDrawOfOneImageInOrder) {
+  constexpr std::string_view sprite =
+      R"(["image",4,1,"/wAA/wD/AP8AAP////8A/w=="])";
+  auto id = Id(sprite);
+  auto assets = base::StrCat({id, ":", sprite});
+  auto ops = base::StrCat(
+      {R"(["image",0,0,20,10,)", id, R"(,1,0,3,1,1,0,true,false],)",
+       R"(["image",0,10,20,10,)", id, R"(,1,0,3,1,1,3,true,false],)",
+       R"(["image",0,20,20,10,)", id, R"(,1,0,3,1,1,1,false,false],)",
+       R"(["image",5,0,10,10,)", id, R"(,0,0,1,1,0.5,0,true,false])"});
+  auto page = RenderStream().Apply(Full(ops, assets));
+  ASSERT_TRUE(page.has_value());
+  const auto& bitmap = page->bitmap;
+  EXPECT_EQ(bitmap.getColor(0, 5), SK_ColorGREEN);
+  EXPECT_EQ(bitmap.getColor(19, 5), SK_ColorBLUE);
+  EXPECT_EQ(bitmap.getColor(0, 15), SK_ColorGREEN);
+  EXPECT_GT(SkColorGetR(bitmap.getColor(0, 25)), 0u);
+  EXPECT_GT(SkColorGetB(bitmap.getColor(9, 15)), 0u);
+  auto overlap = bitmap.getColor(9, 5);
+  EXPECT_NEAR(SkColorGetR(overlap), 128, 1);
+  EXPECT_NEAR(SkColorGetG(overlap), 128, 1);
+  EXPECT_EQ(SkColorGetB(overlap), 0u);
+  for (auto invalid :
+       {"-1,0,2,1,1,0,true,false", "0,0,5,1,1,1,true,true",
+        "1,0,1,1,1,1,true,true", "0,0,1,1,1.1,1,true,true",
+        "0,0,1,1,1,1,0,true", "0,0,1,1,1,1,true", "0,0,1,1,1,4,true,true"}) {
+    auto op = base::StrCat({R"(["image",0,0,20,10,)", id, ",", invalid, "]"});
+    EXPECT_EQ(RenderStream().Apply(Full(op, assets)).error(),
+              PageError::kInvalid);
+  }
+}
+
 TEST(SnapshotTest, DrawsLinearStopsAndBlurredPathLocally) {
   auto assets = base::StrCat({Id(kPath), ":", kPath});
   auto ops = base::StrCat(

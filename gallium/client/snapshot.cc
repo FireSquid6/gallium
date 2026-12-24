@@ -441,15 +441,44 @@ bool Draw(SkCanvas& canvas,
     canvas.drawRect(rect, paint);
     return true;
   }
-  if (name != "image" || op.size() != 6 || rect.isEmpty()) {
+  if (name != "image" || (op.size() != 6 && op.size() != 14) ||
+      rect.isEmpty()) {
     return false;
   }
   const auto* asset = replay.Resolve(op[5], true);
   if (!asset) {
     return false;
   }
-  canvas.drawImageRect(asset->image, rect,
-                       SkSamplingOptions(SkFilterMode::kLinear), nullptr);
+  auto src = SkRect::Make(asset->image->dimensions());
+  auto filter = SkFilterMode::kLinear;
+  auto mipmap = SkMipmapMode::kNone;
+  auto constraint = SkCanvas::kStrict_SrcRectConstraint;
+  if (op.size() == 14) {
+    std::array<float, 4> crop;
+    double alpha = op[10].GetIfDouble().value_or(-1);
+    int mode = op[11].GetIfInt().value_or(-1);
+    if (!Coordinates(op, crop, 6) || !(alpha >= 0 && alpha <= 1) || mode < 0 ||
+        mode > 3 || !op[12].is_bool() || !op[13].is_bool()) {
+      return false;
+    }
+    auto subset = SkRect::MakeLTRB(crop[0], crop[1], crop[2], crop[3]);
+    if (!src.contains(subset)) {
+      return false;
+    }
+    filter = mode == 0 ? SkFilterMode::kNearest : SkFilterMode::kLinear;
+    if (mode >= 2) {
+      mipmap = mode == 2 ? SkMipmapMode::kNearest : SkMipmapMode::kLinear;
+    }
+    // Like cc, allow mipmaps for a full image. Strict crops disable them.
+    if (!op[12].GetBool() || subset == src) {
+      constraint = SkCanvas::kFast_SrcRectConstraint;
+    }
+    src = subset;
+    paint.setAlphaf(alpha);
+    paint.setAntiAlias(op[13].GetBool());
+  }
+  canvas.drawImageRect(asset->image, src, rect,
+                       SkSamplingOptions(filter, mipmap), &paint, constraint);
   return true;
 }
 
