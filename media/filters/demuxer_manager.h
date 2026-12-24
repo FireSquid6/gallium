@@ -138,6 +138,7 @@ class MEDIA_EXPORT DemuxerManager {
   bool HasDemuxer() const;
   bool HasDemuxerOverride() const;
   std::optional<GURL> GetDataSourceUrlAfterRedirects() const;
+  bool HasUnredirectedDataSource() const;
   bool DataSourceFullyBuffered() const;
   bool IsStreaming() const;
   bool IsLiveContent() const;

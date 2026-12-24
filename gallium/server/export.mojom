@@ -11,5 +11,7 @@ interface PageExport {
   // Browser receipt frees the single encoder slot; never waits for a client.
   // The browser supplies the owning FrameSinkId from the authenticated view.
   Snapshot(viz.mojom.LocalSurfaceId surface, int32 commit, string json,
-           map<int32, viz.mojom.SurfaceId> slots) => ();
+           map<int32, viz.mojom.SurfaceId> slots, int32 video_layer) => ();
+  Audio(int32 layer, int32 claim, int64 ticks_us, array<int16> samples,
+        bool stop) => (int32 current_claim);
 };

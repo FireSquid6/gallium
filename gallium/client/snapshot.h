@@ -23,6 +23,7 @@ struct Page {
   bool protected_images;
   bool missing_content;
   bool pending_images;
+  int video_layer = 0;
 };
 
 enum class PageError { kOffline, kInvalid, kUnsupported, kNeedReset, kWaiting };

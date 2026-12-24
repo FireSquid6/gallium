@@ -86,15 +86,30 @@ the 1 MiB image budget. Canvas-bearing commits are encoded at most 30 times
 per second per renderer, with the latest pending draw replacing older work.
 Tainted, missing and unrecognized texture contributions fail visibly.
 
-For [silent local VP8](../fixtures/media-rendering/README.md#gallium-video-check),
+For [clear VP8](../fixtures/media-rendering/CLEAR.md),
 the player supplies an immutable image only to its own surface layer. An
 independent one-shot frame notification coalesces updates; the main sequence
 samples at most once per 1/30 second during playback and requests a commit
-without a page repaint. Only same-origin, unredirected loopback HTTP(S) URL
-loads with no audio track, explicit clear libvpx decoding and unprotected
-owned I420 CPU frames qualify. The coded size is limited to 1024 per axis
-and 262144 pixels. These images share the canvas budgets above. Missing or
-revoked bridge images fail visibly, never as child-frame slots or Viz readback.
+without a page repaint. Only same-origin, unredirected HTTPS (or loopback HTTP)
+non-streaming URLs with explicit clear libvpx decoding and unprotected owned
+I420 CPU frames qualify. The coded size is limited to 1024 per axis and 262144
+pixels. These images share the canvas budgets above. Each video image can use
+one independent fast zlib stream, never a page or cross-frame dictionary.
+Missing or revoked bridge images fail visibly, never as child-frame slots or
+Viz readback.
+
+The optional audio track is clear mono/stereo 48 kHz Opus on that main-frame
+video, normal speed only. Chromium drives the media clock through a fake
+server output device. Before enabling the individual player's pre-mixer tap,
+the renderer probes for a controller grant. It expires after 100 ms and is
+checked again on every packet. The browser requires one matching live root
+video layer, process, surface, document, selected view and controller claim;
+observers and detached clients do not receive PCM. The tap honors player gain
+and origin taint and does not replace the captureStream callback. It never
+reads system output. The renderer retains at most 100 ms per active tap, one
+in-flight packet and a stop slot per renderer. The attachment mailbox replaces
+PCM, never queues behind an image credit. See [wire limits](../protocol/README.md)
+and the fixture for playback, teardown and residual limitations.
 
 ## Retention and backpressure
 

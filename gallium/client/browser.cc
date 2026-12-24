@@ -8,6 +8,7 @@
 #include <set>
 #include <utility>
 
+#include "base/base64.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/strings/string_util.h"
@@ -101,6 +102,21 @@ Update BrowserStream::Apply(std::string_view json) {
     root->Remove("view");
     return render_->ApplyParsed(std::move(*root), json.size());
   }
+  if (kind && *kind == "audio") {
+    const auto* pcm = root->FindString("pcm");
+    const auto ticks = root->FindDouble("ticks").value_or(0);
+    const int layer = root->FindInt("layer").value_or(0);
+    std::string decoded;
+    if (root->size() != 6 || view != view_ || !claim_ ||
+        root->FindInt("claim") != claim_ || layer <= 0 ||
+        ticks <= audio_ticks_ || ticks > 9007199254740991.0 ||
+        ticks != static_cast<int64_t>(ticks) || !pcm || pcm->size() > 25600 ||
+        !base::Base64Decode(*pcm, &decoded) || decoded.size() % 4) {
+      return invalid;
+    }
+    audio_ticks_ = static_cast<int64_t>(ticks);
+    return AudioPacket{layer, audio_ticks_, std::move(decoded)};
+  }
   if (kind && *kind == "images") {
     auto* chunks = root->FindDict("chunks");
     if (view != view_ || !render_ || !chunks || root->size() != 4) {
@@ -127,6 +143,7 @@ Update BrowserStream::Apply(std::string_view json) {
   if (!state) {
     return invalid;
   }
+  claim_ = state->claim;
   if (view != view_) {
     view_ = view;
     render_ = view ? std::make_unique<RenderStream>() : nullptr;
@@ -148,8 +165,9 @@ std::optional<std::string> EncodeCommand(const BrowserState& state,
   }
   const bool session_op =
       op == "newTab" || op == "destroySession" || op == "selectTab";
-  const bool requires_claim =
-      !session_op && op != "reset" && op != "takeover" && op != "imageAck";
+  const bool requires_claim = !session_op && op != "reset" &&
+                              op != "takeover" && op != "imageAck" &&
+                              op != "audioAck";
   if (state.view < 0 || (!state.view && !session_op) ||
       (requires_claim && state.claim <= 0) || fields.contains("claim")) {
     return std::nullopt;

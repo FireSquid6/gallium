@@ -19,10 +19,12 @@
 #include "base/thread_annotations.h"
 #include "media/base/audio_bus.h"
 #include "media/base/audio_glitch_info.h"
+#include "media/base/audio_sample_types.h"
 #include "media/base/audio_timestamp_helper.h"
 #include "media/base/media_log.h"
 #include "third_party/blink/renderer/platform/media/web_audio_source_provider_client.h"
 #include "third_party/blink/renderer/platform/wtf/functional.h"
+#include "third_party/blink/renderer/platform/wtf/vector.h"
 
 namespace blink {
 // TeeFilter is a RenderCallback implementation that allows for a client to get
@@ -70,6 +72,10 @@ class WebAudioSourceProviderImpl::TeeFilter
                                    audio_bus->frames() - num_rendered_frames);
     }
 
+    if (export_enabled_ && num_rendered_frames > 0) {
+      CopyExport(*audio_bus, num_rendered_frames);
+    }
+
     // Avoid taking the copy lock for the vast majority of cases.
     if (copy_required_) {
       base::AutoLock auto_lock(copy_lock_);
@@ -110,10 +116,64 @@ class WebAudioSourceProviderImpl::TeeFilter
     copy_audio_bus_callback_ = std::move(callback);
   }
 
+  void SetExportGain(double gain) {
+    base::AutoLock lock(export_lock_);
+    pending_.clear();
+    gain_ = gain;
+    if (gain > 0) {
+      pending_.reserve(kMaxSamples);
+    }
+    export_enabled_ = gain > 0;
+  }
+
+  std::vector<int16_t> TakeExportAudio() {
+    base::AutoLock lock(export_lock_);
+    std::vector<int16_t> result;
+    if (!origin_tainted_.IsSet() &&
+        base::TimeTicks::Now() - captured_ < base::Milliseconds(100)) {
+      result.assign(pending_.begin(), pending_.end());
+    }
+    pending_.resize(0);
+    return result;
+  }
+
   void TaintOrigin() { origin_tainted_.Set(); }
   bool is_tainted() const { return origin_tainted_.IsSet(); }
 
  private:
+  // 100 ms of interleaved stereo. Never wait or allocate on the mixer thread.
+  static constexpr size_t kMaxSamples = 9600;
+  std::atomic<bool> export_enabled_{false};
+  base::Lock export_lock_;
+  double gain_ GUARDED_BY(export_lock_) = 0;
+  base::TimeTicks captured_ GUARDED_BY(export_lock_);
+  Vector<int16_t> pending_ GUARDED_BY(export_lock_);
+
+  void CopyExport(const media::AudioBus& bus, int frames) {
+    base::AutoTryLock lock(export_lock_);
+    if (!lock.is_acquired() || gain_ <= 0 || origin_tainted_.IsSet() ||
+        sample_rate_ != 48000 || channels_ < 1 || channels_ > 2 ||
+        frames > static_cast<int>(kMaxSamples / 2)) {
+      return;
+    }
+    const auto now = base::TimeTicks::Now();
+    if (pending_.size() + 2 * frames > kMaxSamples ||
+        now - captured_ >= base::Milliseconds(100)) {
+      pending_.resize(0);
+    }
+    if (pending_.empty()) {
+      captured_ = now;
+    }
+    const auto left = bus.channel(0);
+    const auto right = bus.channel(channels_ - 1);
+    for (int frame = 0; frame < frames; ++frame) {
+      pending_.push_back(
+          media::SignedInt16SampleTypeTraits::FromFloat(left[frame] * gain_));
+      pending_.push_back(
+          media::SignedInt16SampleTypeTraits::FromFloat(right[frame] * gain_));
+    }
+  }
+
   raw_ptr<AudioRendererSink::RenderCallback, DanglingUntriaged> renderer_ =
       nullptr;
   int channels_ = 0;
@@ -162,6 +222,7 @@ void WebAudioSourceProviderImpl::SetClient(
     }
 
     // The client will now take control by calling provideInput() periodically.
+    tee_filter_->SetExportGain(0);
     client_ = client;
 
     set_format_cb_ = base::BindPostTaskToCurrentDefault(blink::BindRepeating(
@@ -341,6 +402,15 @@ void WebAudioSourceProviderImpl::SwitchOutputDevice(
     std::move(callback).Run(media::OUTPUT_DEVICE_STATUS_ERROR_INTERNAL);
   else
     sink_->SwitchOutputDevice(device_id, std::move(callback));
+}
+
+void WebAudioSourceProviderImpl::SetExportGain(double gain) {
+  base::AutoLock lock(sink_lock_);
+  tee_filter_->SetExportGain(client_ || !sink_ ? 0 : gain);
+}
+
+std::vector<int16_t> WebAudioSourceProviderImpl::TakeExportAudio() {
+  return tee_filter_->TakeExportAudio();
 }
 
 void WebAudioSourceProviderImpl::TaintOrigin() {

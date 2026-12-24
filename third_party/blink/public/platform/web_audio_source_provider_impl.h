@@ -7,8 +7,10 @@
 
 #include <stddef.h>
 
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "base/functional/callback.h"
 #include "base/functional/callback_forward.h"
@@ -90,6 +92,10 @@ class BLINK_PLATFORM_EXPORT WebAudioSourceProviderImpl
   // These methods allow a client to get a copy of the rendered audio.
   void SetCopyAudioCallback(CopyAudioCB callback);
   void ClearCopyAudioCallback();
+
+  // Independent of captureStream. A zero gain discards any pending samples.
+  void SetExportGain(double gain);
+  std::vector<int16_t> TakeExportAudio();
 
   int RenderForTesting(media::AudioBus* audio_bus);
 

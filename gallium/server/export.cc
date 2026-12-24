@@ -66,6 +66,7 @@
 #include "third_party/skia/src/ports/fontations/src/ffi.rs.h"
 #include "third_party/skia/src/shaders/SkShaderBase.h"  // nogncheck
 #include "third_party/skia/src/shaders/gradients/SkGradientBaseShader.h"  // nogncheck
+#include "third_party/zlib/zlib.h"
 #include "ui/gfx/geometry/skia_conversions.h"
 // Pinned Skia: the public Iter does not distinguish horizontal from full
 // positioning, so its experimental point buffer is unsafe for shaped runs.
@@ -89,6 +90,7 @@ struct Layer {
   std::vector<Layer> children = {};
   cc::ScrollOffsetMap scroll_offsets = {};
   std::optional<sk_sp<SkImage>> media = std::nullopt;
+  bool video = false;
   bool isolated_picture = false;
 };
 
@@ -102,6 +104,7 @@ struct Commit {
   std::vector<Layer> layers;
   bool supported = true;
   size_t canvas_bytes = 0;
+  int video_layer = 0;
   ImageFrames frames = {};
   base::flat_map<int, viz::SurfaceId> slots = {};
 };
@@ -246,6 +249,7 @@ Commit Capture(cc::LayerTreeImpl& tree) {
       const auto* surface = static_cast<cc::SurfaceLayerImpl*>(layer);
       item.media = surface->video_export();
       const bool video = item.media.has_value();
+      item.video = video;
       // Player bridges require both flags; child-frame slots require neither.
       if (!root || tree.device_scale_factor() != 1 ||
           !surface->range().IsValid() || surface->is_reflection() ||
@@ -256,6 +260,9 @@ Commit Capture(cc::LayerTreeImpl& tree) {
       }
       if (!video) {
         commit.slots.emplace(layer->id() + 1, surface->range().end());
+      } else {
+        commit.video_layer =
+            commit.video_layer || !*item.media ? -1 : layer->id();
       }
     } else if (layer->GetLayerType() != cc::mojom::LayerType::kSolidColor) {
       LOG(ERROR) << "gallium unsupported layer type="
@@ -419,7 +426,7 @@ class Encoder {
       Rect(SkRect::MakeWH(layer.bounds.width(), layer.bounds.height()),
            layer.color);
       if (layer.media) {
-        return Canvas(**layer.media, layer.bounds);
+        return Canvas(**layer.media, layer.bounds, layer.video);
       }
       if (!layer.thumb.IsEmpty()) {
         const auto& thumb = layer.thumb;
@@ -521,7 +528,7 @@ class Encoder {
     return true;
   }
 
-  bool Canvas(const SkImage& image, const gfx::Size& bounds) {
+  bool Canvas(const SkImage& image, const gfx::Size& bounds, bool video) {
     const auto info =
         SkImageInfo::Make(image.width(), image.height(), kRGBA_8888_SkColorType,
                           kUnpremul_SkAlphaType, SkColorSpace::MakeSRGB());
@@ -535,8 +542,19 @@ class Encoder {
     if (!source.readPixels(info, pixels.data(), info.minRowBytes())) {
       return false;
     }
-    return ImageAsset(info, SkRect::MakeWH(bounds.width(), bounds.height()),
-                      pixels);
+    const auto dst = SkRect::MakeWH(bounds.width(), bounds.height());
+    if (video) {
+      // Independent per frame. Never expand an incompressible image on wire.
+      std::vector<uint8_t> compressed(pixels.size());
+      uLongf size = compressed.size();
+      if (compress2(compressed.data(), &size, pixels.data(), pixels.size(),
+                    Z_BEST_SPEED) == Z_OK &&
+          size < pixels.size()) {
+        compressed.resize(size);
+        return ImageAsset(info, dst, compressed, "video-zlib");
+      }
+    }
+    return ImageAsset(info, dst, pixels, "image");
   }
 
   template <typename Draw>
@@ -634,9 +652,9 @@ class Encoder {
                  ? 3
                  : 2;
     }
-    return ImageAsset(info, dst, pixels, deferred, src.left(), src.top(),
-                      src.right(), src.bottom(), alpha, mode,
-                      constraint == SkCanvas::kStrict_SrcRectConstraint,
+    return ImageAsset(info, dst, pixels, deferred ? "static" : "image",
+                      src.left(), src.top(), src.right(), src.bottom(), alpha,
+                      mode, constraint == SkCanvas::kStrict_SrcRectConstraint,
                       draw.flags.isAntiAlias());
   }
 
@@ -644,10 +662,10 @@ class Encoder {
   bool ImageAsset(const SkImageInfo& info,
                   SkRect dst,
                   const std::vector<uint8_t>& pixels,
-                  bool deferred = false,
+                  const char* kind,
                   Args... options) {
-    auto id = Asset(Command(deferred ? "static" : "image", info.width(),
-                            info.height(), base::Base64Encode(pixels)));
+    auto id = Asset(
+        Command(kind, info.width(), info.height(), base::Base64Encode(pixels)));
     if (id.empty()) {
       return false;
     }
@@ -844,7 +862,7 @@ class Encoder {
     options.fMaxDecodeMemory = 1024 * 1024;
     return codec->getPixels(info, pixels.data(), info.minRowBytes(),
                             &options) == SkCodec::kSuccess &&
-           ImageAsset(info, dst, pixels);
+           ImageAsset(info, dst, pixels, "image");
   }
 
   bool Glyph(const SkFont& font,
@@ -1504,7 +1522,43 @@ void EncodeLatest() {
     queue.pending.pop_front();
   }
   queue.sink->Snapshot(commit.surface, commit.number, Encoder().Encode(commit),
-                       commit.slots, base::BindOnce(&EncodeLatest));
+                       commit.slots, commit.video_layer,
+                       base::BindOnce(&EncodeLatest));
+}
+
+bool EnqueueAudio(int layer, std::vector<int16_t> samples, bool stop) {
+  // Main sequence only. One live player per renderer, one in-flight packet
+  // and a separate stop slot. Browser rechecks the grant on every packet.
+  static int active = 0;
+  static int claim = 0;
+  static base::TimeTicks expires;
+  static bool sending = false;
+  static bool stopping = false;
+  const auto now = base::TimeTicks::Now();
+  if (now >= expires) {
+    active = claim = 0;
+  }
+  if (stopping || (active && active != layer)) {
+    return false;
+  }
+  if (sending && !stop) {
+    return active == layer;
+  }
+  if (!claim) {
+    samples.clear();
+  }
+  (stop ? stopping : sending) = true;
+  Queue().sink->Audio(
+      layer, claim, now.since_origin().InMicroseconds(), samples, stop,
+      base::BindOnce(
+          [](int layer, bool stop, base::TimeTicks sent, int current) {
+            (stop ? stopping : sending) = false;
+            claim = stop ? 0 : current;
+            active = claim ? layer : 0;
+            expires = sent + base::Milliseconds(100);
+          },
+          layer, stop, now));
+  return !stop && active == layer;
 }
 
 void Enqueue(cc::LayerTreeImpl& tree) {
@@ -1539,7 +1593,7 @@ void StartExport() {
       remote.InitWithNewPipeAndPassReceiver());
   Queue().sink.Bind(std::move(remote),
                     base::SequencedTaskRunner::GetCurrentDefault());
-  cc::InstallLayerTreeExport(&Enqueue);
+  cc::InstallLayerTreeExport(&Enqueue, &EnqueueAudio);
 }
 
 }  // namespace gallium

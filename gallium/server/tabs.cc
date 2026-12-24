@@ -6,11 +6,13 @@
 
 #include <sys/eventfd.h>
 
+#include <algorithm>
 #include <deque>
 #include <map>
 #include <set>
 #include <utility>
 
+#include "base/base64.h"
 #include "base/functional/bind.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
@@ -103,6 +105,7 @@ struct Capture {
   std::shared_ptr<const Frame> frame;
   base::flat_map<int, viz::SurfaceId> slots;
   size_t bytes;
+  int video_layer;
 };
 
 class Tab final : public content::WebContentsObserver {
@@ -125,6 +128,7 @@ class Tab final : public content::WebContentsObserver {
   void Render(const Client& client, bool reset);
   void Update(std::shared_ptr<const Frame> frame, InputSlots slots = {});
   void Receive(Host* host, Capture capture);
+  bool OwnsAudio(content::ChildProcessId process, int layer);
   void Refresh(Host* deleted = nullptr);
   void Copy(const Client& client, int intent, bool cut);
   void Release(const Client& client);
@@ -280,6 +284,9 @@ void Tab::State(const Client& client) {
             << " tabs=" << session_->tabs.size();
   base::AutoLock lock(client->lock);
   auto& pending = client->pending;
+  if (controller.lock() != client) {
+    pending.audio.clear();
+  }
   if (pending.view && pending.view != view) {
     pending = {};
   }
@@ -292,6 +299,20 @@ void Tab::Render(const Client& client, bool reset) {
   base::AutoLock lock(client->lock);
   auto& pending = client->pending;
   pending.view = view;
+  const auto root =
+      captures_.find(web_contents()->GetPrimaryMainFrame()->GetGlobalId());
+  const int layer =
+      root_.is_valid() && root != captures_.end() && controller.lock() == client
+          ? root->second.video_layer
+          : 0;
+  if (reset || layer <= 0 || pending.video_layer != layer) {
+    pending.audio.clear();
+  }
+  pending.video_layer = std::max(layer, 0);
+  if (reset) {
+    client->audio_since =
+        base::TimeTicks::Now().since_origin().InMicroseconds();
+  }
   pending.reset |= reset;
   pending.frame = latest_;
   pending.commit = reset ? ++g_sequence : commit_;
@@ -486,6 +507,17 @@ void Tab::Update(std::shared_ptr<const Frame> frame, InputSlots slots) {
       Render(client, false);
     }
   }
+}
+
+bool Tab::OwnsAudio(content::ChildProcessId process, int layer) {
+  auto* main = web_contents()->GetPrimaryMainFrame();
+  auto root = captures_.find(main->GetGlobalId());
+  return root_.is_valid() && main->IsActive() &&
+         !web_contents()->IsAudioMuted() &&
+         main->GetProcess()->GetID() == process && Current(main) == root_ &&
+         root != captures_.end() && root->second.surface == root_ &&
+         root->second.document == main->GetDocumentToken() &&
+         root->second.video_layer == layer;
 }
 
 void Tab::Receive(Host* host, Capture capture) {
@@ -899,11 +931,71 @@ void Dispatch(Client client, base::DictValue command) {
   }
 }
 
+int PublishAudio(content::ChildProcessId process,
+                 int layer,
+                 int claim,
+                 int64_t ticks,
+                 const std::vector<int16_t>& samples,
+                 bool stop) {
+  const auto now = base::TimeTicks::Now().since_origin().InMicroseconds();
+  if (layer <= 0 || ticks < now - 100000 || ticks > now ||
+      samples.size() > 9600 || samples.size() % 2 ||
+      (stop && !samples.empty())) {
+    return 0;
+  }
+  Tab* owner = nullptr;
+  for (auto& [name, session] : Sessions()) {
+    for (auto& [id, tab] : session.tabs) {
+      if (tab->OwnsAudio(process, layer)) {
+        if (owner) {
+          return 0;
+        }
+        owner = tab.get();
+      }
+    }
+  }
+  auto client = owner ? owner->controller.lock() : nullptr;
+  if (!client || client->closed || client->view != owner->view ||
+      ticks <= client->audio_since ||
+      !Directory().Current(client->reconnect_id, client->generation)) {
+    return 0;
+  }
+  if (samples.empty() && !stop) {
+    return owner->claim;
+  }
+  if (claim != owner->claim) {
+    return 0;
+  }
+  auto json = base::WriteJson(
+      base::DictValue()
+          .Set("kind", "audio")
+          .Set("view", owner->view)
+          .Set("claim", owner->claim)
+          .Set("layer", layer)
+          .Set("ticks", static_cast<double>(ticks))
+          .Set("pcm", base::Base64Encode(base::as_byte_span(samples))));
+  if (!json) {
+    return 0;
+  }
+  base::AutoLock lock(client->lock);
+  if (client->pending.audio_stop) {
+    return 0;
+  }
+  client->pending.view = owner->view;
+  client->pending.video_layer = layer;
+  client->pending.audio = std::move(*json);
+  client->pending.audio_ticks = ticks;
+  client->pending.audio_stop = stop;
+  client->Wake();
+  return stop ? 0 : claim;
+}
+
 void Publish(content::ChildProcessId process,
              const viz::LocalSurfaceId& surface,
              std::shared_ptr<const Frame> frame,
              const base::flat_map<int, viz::SurfaceId>& slots,
-             size_t bytes) {
+             size_t bytes,
+             int video_layer) {
   Tab* owner = nullptr;
   Host* match = nullptr;
   bool ambiguous = false;
@@ -936,6 +1028,6 @@ void Publish(content::ChildProcessId process,
           << " size=" << frame->state.FindInt("width").value_or(0) << "x"
           << frame->state.FindInt("height").value_or(0);
   owner->Receive(match, {match->GetDocumentToken(), Current(match),
-                         std::move(frame), slots, bytes});
+                         std::move(frame), slots, bytes, video_layer});
 }
 }  // namespace gallium

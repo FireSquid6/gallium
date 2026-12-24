@@ -30,10 +30,16 @@ namespace cc {
 
 namespace {
 std::atomic<LayerTreeExport> g_export{nullptr};
+AudioExport g_audio_export = nullptr;
 }  // namespace
 
-void InstallLayerTreeExport(LayerTreeExport callback) {
+AudioExport GetAudioExport() {
+  return g_audio_export;
+}
+
+void InstallLayerTreeExport(LayerTreeExport callback, AudioExport audio) {
   CHECK(callback);
+  g_audio_export = audio;
   CHECK(!g_export.exchange(callback));
 }
 

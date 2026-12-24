@@ -71,6 +71,9 @@ proof or a hardware decoder test. Verify Gallium's actual layer/asset paths
 separately; unsupported content must be explicit, never a page-pixel fallback.
 No public provider or DRM coverage.
 
+For the same-origin HTTPS VP8 + Opus fixture, controller and private sink checks,
+see [Clear playback](CLEAR.md).
+
 ## Gallium video check
 
 Use a disposable [M4 pair](../../../GALLIUM_M4_SMOKE.md) with the software

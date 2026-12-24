@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Clear media</title>
+<link rel="icon" href="data:,">
+<style>
+  body { margin: 32px; font: bold 20px sans-serif; }
+  button { width: 96px; height: 36px; }
+</style>
+<video width="320" height="180" preload="auto" loop></video>
+<p><button>Play</button> <button>Pause</button> <button>Seek 3 s</button> <button>Stop</button></p>
+<p><button>Cross</button> <button>Redirect</button> <button>Mute</button></p>
+<output>Loading</output>
+<script>
+  const video = document.querySelector('video');
+  const [play, pause, seek, stop, cross, redirect, mute] = document.querySelectorAll('button');
+  function report(event) {
+    document.title = document.querySelector('output').value =
+      `${event.type} at ${video.currentTime.toFixed(2)} s`;
+  }
+  for (const event of ['loadeddata', 'playing', 'pause', 'seeked', 'emptied', 'error', 'volumechange']) {
+    video.addEventListener(event, report);
+  }
+  play.onclick = () => video.play();
+  pause.onclick = () => video.pause();
+  seek.onclick = () => { video.currentTime = 3; };
+  stop.onclick = () => { video.removeAttribute('src'); video.load(); };
+  mute.onclick = () => { video.muted = !video.muted; };
+  cross.onclick = () => {
+    const source = new URL('clear.webm', location.href);
+    source.hostname = 'localhost';
+    video.src = source.href;
+    video.play();
+  };
+  redirect.onclick = () => { video.src = 'redirect'; video.play(); };
+  video.src = 'clear.webm';
+</script>
+</html>

@@ -10,6 +10,7 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "base/containers/flat_map.h"
 #include "base/files/scoped_file.h"
@@ -31,6 +32,10 @@ struct Outbox {
   bool destroyed = false;
   std::string state;
   std::string clipboard;
+  int video_layer = 0;
+  std::string audio;
+  int64_t audio_ticks = 0;
+  bool audio_stop = false;
   std::shared_ptr<const Frame> frame;
   int commit = 0;
 };
@@ -53,6 +58,7 @@ struct Attachment {
 
   // UI sequence only.
   int view = 0;
+  int64_t audio_since = 0;
   void Wake();
 };
 
@@ -66,7 +72,14 @@ void Publish(content::ChildProcessId process,
              const viz::LocalSurfaceId& surface,
              std::shared_ptr<const Frame> frame,
              const base::flat_map<int, viz::SurfaceId>& slots,
-             size_t bytes);
+             size_t bytes,
+             int video_layer = 0);
+int PublishAudio(content::ChildProcessId process,
+                 int layer,
+                 int claim,
+                 int64_t ticks,
+                 const std::vector<int16_t>& samples,
+                 bool stop);
 }  // namespace gallium
 
 #endif  // GALLIUM_SERVER_TABS_H_

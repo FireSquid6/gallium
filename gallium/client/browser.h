@@ -54,12 +54,19 @@ struct ClipboardText {
   std::string text;
 };
 
+struct AudioPacket {
+  int layer;
+  int64_t ticks;
+  std::string pcm;
+};
+
 struct SessionDestroyed {};
 
 struct ImageProgress {
   std::optional<PageResult> page;
 };
 using Update = std::variant<BrowserState,
+                            AudioPacket,
                             ClipboardText,
                             PageResult,
                             ImageProgress,
@@ -76,6 +83,8 @@ class BrowserStream {
 
  private:
   int view_ = 0;
+  int claim_ = 0;
+  int64_t audio_ticks_ = 0;
   std::unique_ptr<RenderStream> render_;
 };
 

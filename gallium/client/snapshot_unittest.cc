@@ -72,6 +72,24 @@ TEST(SnapshotTest, RasterizesClippedTransformedPathsAndImageLocally) {
   EXPECT_EQ(page->bitmap.getColor(90, 90), SK_ColorWHITE);
 }
 
+TEST(SnapshotTest, VideoRequiresExactlyOneBoundedZlibStream) {
+  auto draw = [](std::string_view asset) {
+    RenderStream stream;
+    return stream.Apply(
+        Full(ImageOp(asset), base::StrCat({Id(asset), ":", asset})));
+  };
+  // One independent stream of sixteen opaque red RGBA pixels.
+  auto page = draw(R"(["video-zlib",4,4,"eAH7z8Dw/z8FGAAMbB/h"])");
+  ASSERT_TRUE(page.has_value());
+  EXPECT_EQ(page->bitmap.getColor(55, 55), SK_ColorRED);
+  for (auto* invalid : {R"(["video-zlib",3,4,"eAH7z8Dw/z8FGAAMbB/h"])",
+                        R"(["video-zlib",5,4,"eAH7z8Dw/z8FGAAMbB/h"])",
+                        R"(["video-zlib",4,4,"eAH7z8Dw/z8FGAAMbB/hSg=="])",
+                        R"(["video-zlib",4,4,"eAH7z8Dw/z8FGAAMbB8="])"}) {
+    EXPECT_FALSE(draw(invalid).has_value());
+  }
+}
+
 TEST(SnapshotTest, PendingImageSurvivesPaintAndReplaysLatestOrder) {
   const auto id = Id(R"(["static",2,1,"/wAA/wD/AP8="])");
   const auto key = id.substr(1, 64);

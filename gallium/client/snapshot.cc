@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <map>
@@ -35,6 +36,7 @@
 #include "third_party/skia/include/core/SkPixmap.h"
 #include "third_party/skia/include/effects/SkGradient.h"
 #include "third_party/skia/include/effects/SkLumaColorFilter.h"
+#include "third_party/zlib/zlib.h"
 
 namespace gallium {
 namespace {
@@ -141,7 +143,8 @@ bool DecodeAsset(const base::ListValue& data,
            DecodePath(*verbs, even_odd, asset);
   }
   bool pending = data.size() == 3 && data[0] == "pending";
-  if (!pending && (data.size() != 4 || data[0] != "image")) {
+  const bool compressed = data.size() == 4 && data[0] == "video-zlib";
+  if (!pending && !compressed && (data.size() != 4 || data[0] != "image")) {
     return false;
   }
   int width = data[1].GetIfInt().value_or(0);
@@ -158,10 +161,26 @@ bool DecodeAsset(const base::ListValue& data,
     return bytes <= kMaxImageBytes;
   }
   const auto* encoded = data[3].GetIfString();
-  if (bytes > remaining || !encoded || encoded->size() != (bytes + 2) / 3 * 4) {
+  const size_t encoded_limit = (bytes + 2) / 3 * 4;
+  if (bytes > remaining || !encoded || encoded->size() > encoded_limit ||
+      (!compressed && encoded->size() != encoded_limit)) {
     return false;
   }
   auto rgba = base::Base64Decode(*encoded);
+  if (compressed && rgba) {
+    if (rgba->empty() || rgba->size() >= bytes || bytes > 1024 * 1024 ||
+        width > 1024 || height > 1024) {
+      return false;
+    }
+    std::vector<uint8_t> pixels(bytes);
+    uLongf size = bytes;
+    uLong input = rgba->size();
+    if (uncompress2(pixels.data(), &size, rgba->data(), &input) != Z_OK ||
+        input != rgba->size() || size != bytes) {
+      return false;
+    }
+    rgba = std::move(pixels);
+  }
   if (!rgba || rgba->size() != bytes) {
     return false;
   }
@@ -631,6 +650,7 @@ struct Layer {
 }  // namespace
 
 struct RenderStream::State {
+  int video_layer = 0;
   int width = 0;
   int height = 0;
   std::vector<int> order;
@@ -737,9 +757,13 @@ PageResult RenderStream::ApplyParsed(base::DictValue root, size_t bytes) {
   auto* order = root.FindList("order");
   auto* layers = root.FindList("layers");
   const auto* assets = root.FindDict("assets");
+  const int video = root.FindInt("video").value_or(0);
+  if (root.contains("video") && (video <= 0 || video == INT_MAX)) {
+    return invalid;
+  }
   if (base_id < 0 || base_id >= commit || (!base_id && !order) || !layers ||
       !assets || assets->size() > kMaxAssets || !valid_size ||
-      root.size() != 6u + !!order) {
+      root.size() != 6u + !!order + !!video) {
     return invalid;
   }
   if (!base_id) {
@@ -751,7 +775,9 @@ PageResult RenderStream::ApplyParsed(base::DictValue root, size_t bytes) {
     Reset();
     return base::unexpected(PageError::kNeedReset);
   }
-  if (!state->Update(order, *layers)) {
+  state->video_layer = video;
+  if (!state->Update(order, *layers) ||
+      (video && !state->layers.contains(video + 1))) {
     return invalid;
   }
   state->width = width;
@@ -844,8 +870,9 @@ PageResult RenderStream::Raster(std::unique_ptr<State> state,
   state_ = std::move(state);
   waiting_ = false;
   bitmap.setImmutable();
-  return Page{last_commit_, std::move(bitmap), replay.protected_images,
-              replay.missing_content, replay.pending_images};
+  return Page{
+      last_commit_,           std::move(bitmap),     replay.protected_images,
+      replay.missing_content, replay.pending_images, state_->video_layer};
 }
 
 }  // namespace gallium

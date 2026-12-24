@@ -28,6 +28,29 @@ std::string State(std::string_view view,
                        {"view":2,"title":"B","claimed":true}]})"});
 }
 
+TEST(BrowserTest, AudioRequiresCurrentControllerAndIncreasingClock) {
+  BrowserStream stream;
+  constexpr std::string_view packet =
+      R"({"kind":"audio","view":1,"claim":13,"layer":7,"ticks":9,"pcm":""})";
+  auto rejected = [&](std::string_view json) {
+    EXPECT_EQ(std::get<PageResult>(stream.Apply(json)).error(),
+              PageError::kInvalid);
+  };
+  rejected(packet);
+  stream.Apply(State("1", "0", "false"));
+  rejected(packet);
+  stream.Apply(State("1"));
+  EXPECT_TRUE(std::get<AudioPacket>(stream.Apply(packet)).pcm.empty());
+  rejected(packet);
+  rejected(
+      R"({"kind":"audio","view":1,"claim":13,"layer":7,"ticks":10,"pcm":"AA=="})");
+  rejected(
+      R"({"kind":"audio","view":1,"claim":14,"layer":7,"ticks":10,"pcm":""})");
+  stream.Apply(State("2"));
+  rejected(
+      R"({"kind":"audio","view":1,"claim":13,"layer":7,"ticks":10,"pcm":""})");
+}
+
 TEST(BrowserTest, StateMustPrecedeRenderAndTabSwitchDropsBaseline) {
   BrowserStream stream;
   auto first = kFirst;

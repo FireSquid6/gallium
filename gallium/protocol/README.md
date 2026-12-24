@@ -144,6 +144,24 @@ renderable update must reset. Invalid updates close the connection.
   draws the whole image at full opacity with linear filtering. Every draw
   charges the full asset size, including repeated or cropped draws.
   On reset, supply every referenced asset. No page pixel payload exists.
+* An authorized player image may use `["video-zlib",w,h,base64]`. Decode
+  exactly one independent zlib stream with no trailing bytes into exactly
+  `4*w*h` unpremultiplied RGBA bytes (at most 1 MiB, 1024 per axis). The
+  compressed bytes must be smaller. Charge the full image size as above.
+* The controller's optional `video:L` names the unique live player surface
+  (positive cc ID, wire layer `L+1`). Absence retires it. A separate
+  `{"kind":"audio","view":V,"claim":C,"layer":L,"ticks":T,"pcm":B}`
+  uses strictly increasing server monotonic microseconds, not host wall time
+  or a seekable file offset. `B` is Base64 interleaved signed 16-bit little-
+  endian stereo at 48 kHz, at most 4800 frames. Empty means stop. Return
+  `{"op":"audioAck","view":V}` per packet, including discarded packets.
+  Four outstanding packets plus one reserved stop slot, independent of
+  image credit. Under pressure drop PCM rather than enqueue more. Speaker
+  output requires the current claim and a matching successfully rasterized
+  layer. Clear it on reset, unsupported output, layer change, loss of control
+  or disconnect. Chromium remains the playback clock; late PCM is not replayed
+  to catch up after a stall. The client primes at 50 ms, buffers at most
+  150 ms, discards relative delays over 150 ms and idles out after 150 ms.
 * Eligible static generator images outside masks/filters use `["pending",w,h]`
   (ID hashes the **complete** `["static",w,h,base64RGBA]`). Charge dimensions
   immediately. Validate the long draw as usual and paint light gray at the

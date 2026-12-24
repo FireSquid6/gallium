@@ -24,6 +24,7 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/task/thread_pool.h"
+#include "gallium/client/audio.h"
 #include "gallium/client/browser.h"
 #include "gallium/client/input.h"
 #include "gallium/client/snapshot.h"
@@ -451,6 +452,8 @@ class Picker final : public views::View,
   void Close(std::u16string_view message);
 
   BrowserState state_;
+  AudioPlayback audio_;
+  int video_layer_ = 0;
   raw_ptr<views::View> work_ = nullptr;
   raw_ptr<views::View> toolbar_ = nullptr;
   raw_ptr<views::View> confirmation_ = nullptr;
@@ -766,6 +769,27 @@ void Picker::Send(std::string_view op, base::DictValue fields) {
     status_->SetText(u"Command unavailable or text too large.");
     return;
   }
+  if (op == "audioAck") {
+    // Already bounded by remote credits. Survive a view/claim change that
+    // discards pending user input, or the next controller can lose credit.
+    writer_->PostTaskAndReplyWithResult(
+        FROM_HERE,
+        base::BindOnce(&Connection::Send, connection_, std::move(*json)),
+        base::BindOnce(
+            [](base::WeakPtr<Picker> picker, SessionStatus status) {
+              if (picker && status != SessionStatus::kOk) {
+                picker->Retry();
+              }
+            },
+            weak_.GetWeakPtr()));
+    return;
+  }
+  if (op == "reset" || op == "selectTab" || op == "navigate" ||
+      op == "closeTab" || op == "newTab" || op == "destroySession" ||
+      op == "reload" || op == "back" || op == "forward") {
+    video_layer_ = 0;
+    audio_.Stop();
+  }
   if (op == "reset") {
     fprintf(stderr, "gallium request snapshot\n");
   }
@@ -844,6 +868,8 @@ void Picker::Close(std::u16string_view message) {
 }
 
 void Picker::ClearWork() {
+  video_layer_ = 0;
+  audio_.Stop();
   pending_.clear();
   writing_ = last_move_ = false;
   writer_.reset();
@@ -879,6 +905,8 @@ void Picker::ShowState(BrowserState state) {
   bool changed = state_.view != state.view;
   bool authority_changed = changed || state.claim != state_.claim;
   if (authority_changed) {
+    video_layer_ = 0;
+    audio_.Stop();
     pending_.clear();
   }
   if (changed) {
@@ -945,6 +973,16 @@ void Picker::Present(Update update) {
     Retry();
     return;
   }
+  if (auto* packet = std::get_if<AudioPacket>(&update)) {
+    if (video_layer_ == packet->layer && state_.claim) {
+      audio_.Push(*packet);
+    }
+    Send("audioAck");
+    if (connection_) {
+      ReadPage();
+    }
+    return;
+  }
   if (auto* progress = std::get_if<ImageProgress>(&update)) {
     Send("imageAck");
     if (!connection_) {
@@ -963,6 +1001,13 @@ void Picker::Present(Update update) {
     page_->ClipboardReply(*clipboard);
   } else {
     auto& result = std::get<PageResult>(update);
+    const int video = result.has_value() && !result->missing_content
+                          ? result->video_layer
+                          : 0;
+    if (video != video_layer_) {
+      audio_.Stop();
+      video_layer_ = video;
+    }
     if (result.has_value()) {
       if (result->missing_content) {
         render_status_ =

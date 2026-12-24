@@ -428,6 +428,10 @@ std::optional<GURL> DemuxerManager::GetDataSourceUrlAfterRedirects() const {
   return std::nullopt;
 }
 
+bool DemuxerManager::HasUnredirectedDataSource() const {
+  return data_source_ && !data_source_->DidRedirect();
+}
+
 bool DemuxerManager::DataSourceFullyBuffered() const {
   return data_source_ && data_source_->AssumeFullyBuffered();
 }

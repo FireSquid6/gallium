@@ -719,7 +719,10 @@ class PLATFORM_EXPORT WebMediaPlayerImpl
   // Switch to SurfaceLayer, either initially or from VideoLayer.
   void ActivateSurfaceLayerForVideo();
   enum class VideoExport { kWaitingForDecoder, kClear, kRevoked };
+  bool CanExportMedia();
   void UpdateVideoExport();
+  void UpdateAudioExport();
+  void DrainAudioExport();
   void RevokeVideoExport(VideoExport state = VideoExport::kRevoked);
 
   // Called by |compositor_| upon presenting a frame, after
@@ -1013,6 +1016,10 @@ class PLATFORM_EXPORT WebMediaPlayerImpl
   std::unique_ptr<WebSurfaceLayerBridge> bridge_;
   VideoExport video_export_ = VideoExport::kWaitingForDecoder;
   std::optional<media::VideoFrame::ID> exported_frame_id_;
+  bool clear_audio_decoder_ = false;
+  bool export_authorized_ = false;
+  double export_gain_ = 0;
+  base::RepeatingTimer audio_export_timer_;
 
   // The maximum video keyframe distance that allows triggering background
   // playback optimizations (non-MSE).

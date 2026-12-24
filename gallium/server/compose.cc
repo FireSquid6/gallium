@@ -262,7 +262,8 @@ bool WithinBudget(const Dict& state, bool composed, size_t bytes = 0) {
         return false;
       }
       if (name == "image") {
-        if (((*asset)[0] != "image" && (*asset)[0] != "static") ||
+        if (((*asset)[0] != "image" && (*asset)[0] != "static" &&
+             (*asset)[0] != "video-zlib") ||
             asset->size() != 4) {
           return false;
         }

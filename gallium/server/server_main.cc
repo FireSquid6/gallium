@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <deque>
 #include <map>
 #include <memory>
 #include <string>
@@ -161,7 +162,8 @@ std::string Update(const Frame& frame,
                    const Frame* previous,
                    int base_id,
                    int view,
-                   Transfers& transfers) {
+                   Transfers& transfers,
+                   int video_layer = 0) {
   base::DictValue message;
   message.Set("view", view);
   message.Set("commit", commit);
@@ -169,6 +171,9 @@ std::string Update(const Frame& frame,
   if (state.contains("error")) {
     message.Set("error", "unsupported");
     return *base::WriteJson(message);
+  }
+  if (video_layer > 0) {
+    message.Set("video", video_layer);
   }
   message.Set("base", base_id);
   message.Set("width", *state.FindInt("width"));
@@ -252,8 +257,11 @@ void Stream(int socket, SessionServer& server) {
   std::shared_ptr<const Frame> previous;
   int base_id = 0;
   int view = 0;
+  int video_layer = 0;
   Transfers transfers;
   int in_flight_view = 0;
+  std::deque<int> audio_views;
+  size_t audio_dropped = 0;
   auto send_images = [&] {
     if (in_flight_view || transfers.empty()) {
       return true;
@@ -279,6 +287,13 @@ void Stream(int socket, SessionServer& server) {
           break;
         }
         in_flight_view = 0;
+      } else if (command && command->FindString("op") &&
+                 *command->FindString("op") == "audioAck") {
+        if (audio_views.empty() || command->size() != 2 ||
+            command->FindInt("view") != audio_views.front()) {
+          break;
+        }
+        audio_views.pop_front();
       } else if (!command || ++client->queued > 128 ||
                  !ui->PostTask(
                      FROM_HERE,
@@ -318,11 +333,28 @@ void Stream(int socket, SessionServer& server) {
       transfers.clear();
       base_id = 0;
     }
+    if (!next.audio.empty()) {
+      const auto age = base::TimeTicks::Now().since_origin() -
+                       base::Microseconds(next.audio_ticks);
+      // Reserve the fifth slot for a stop even under PCM backpressure.
+      if (!previous || next.view != view || client->closed ||
+          next.video_layer != video_layer ||
+          (next.frame && next.frame->state.contains("error")) ||
+          audio_views.size() >= (next.audio_stop ? 5u : 4u) ||
+          (!next.audio_stop && age > base::Milliseconds(100))) {
+        ++audio_dropped;
+      } else {
+        if (!server.SendSnapshot(next.audio)) {
+          break;
+        }
+        audio_views.push_back(view);
+      }
+    }
     if (!next.frame) {
       continue;
     }
     auto json = Update(*next.frame, next.commit, previous.get(), base_id,
-                       next.view, transfers);
+                       next.view, transfers, next.video_layer);
     if (json.empty() || json.size() > kMaxSnapshotBytes) {
       next.frame = Unsupported();
       json = Update(*next.frame, next.commit, nullptr, 0, next.view, transfers);
@@ -340,6 +372,7 @@ void Stream(int socket, SessionServer& server) {
       base_id = 0;
     } else {
       view = next.view;
+      video_layer = next.video_layer;
       previous = std::move(next.frame);
       base_id = next.commit;
       // Continuous paint must not starve a still-referenced image.
@@ -348,6 +381,7 @@ void Stream(int socket, SessionServer& server) {
       }
     }
   }
+  LOG(INFO) << "gallium audio worker drops=" << audio_dropped;
   client->closed = true;
   ui->PostTask(FROM_HERE, base::BindOnce(&Detach, client));
 }
@@ -366,10 +400,21 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
     }
   }
 
+  void Audio(int32_t layer,
+             int32_t claim,
+             int64_t ticks,
+             const std::vector<int16_t>& samples,
+             bool stop,
+             AudioCallback receipt) override {
+    std::move(receipt).Run(PublishAudio(receivers_.current_context(), layer,
+                                        claim, ticks, samples, stop));
+  }
+
   void Snapshot(const viz::LocalSurfaceId& surface,
                 int32_t commit,
                 const std::string& json,
                 const base::flat_map<int32_t, viz::SurfaceId>& slots,
+                int32_t video_layer,
                 SnapshotCallback receipt) override {
     base::ScopedClosureRunner received(std::move(receipt));
     if (commit < 0 || json.empty() || json.size() > kCaptureLimit ||
@@ -387,7 +432,7 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
     Publish(
         receivers_.current_context(), surface,
         std::make_shared<const Frame>(commit, std::move(*state), unsupported),
-        slots, json.size());
+        slots, json.size(), video_layer);
   }
 
  private:
@@ -512,6 +557,9 @@ int main(int argc, const char** argv) {
       base::CommandLine::ForCurrentProcess()->HasSwitch(switches::kProcessType);
   std::unique_ptr<headless::HeadlessBrowserImpl> browser;
   if (!child) {
+    // Keep Chromium's render clock without opening a host playback device.
+    base::CommandLine::ForCurrentProcess()->AppendSwitch(
+        "disable-audio-output");
     browser = std::make_unique<headless::HeadlessBrowserImpl>(
         base::BindOnce(&gallium::OnBrowserStart));
   }
