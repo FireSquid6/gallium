@@ -517,6 +517,24 @@ TEST(SnapshotTest, ProtectedCropAllowsOpacityButNeverAnEnclosingMask) {
   EXPECT_EQ(RenderStream().Apply(Full(mask)).error(), PageError::kInvalid);
 }
 
+TEST(SnapshotTest, MissingMediaReplacesOnlyCurrentLayerBounds) {
+  RenderStream stream;
+  ASSERT_TRUE(stream.Apply(Full(kRed)).has_value());
+  auto page = stream.Apply(R"({"commit":2,"base":1,"width":960,"height":540,
+    "assets":{},"layers":[{"id":1,"geometry":[0,0,25,25,1,0,0,1,10,10,20,20,1],
+    "ops":[["missing-media"]]}]})");
+  ASSERT_TRUE(page.has_value());
+  EXPECT_TRUE(page->missing_content);
+  EXPECT_FALSE(page->protected_images);
+  EXPECT_EQ(page->bitmap.getColor(15, 15), SK_ColorLTGRAY);
+  EXPECT_EQ(page->bitmap.getColor(5, 5), page->bitmap.getColor(90, 90));
+  EXPECT_EQ(page->bitmap.getColor(26, 26), page->bitmap.getColor(90, 90));
+  for (auto op : {R"(["missing-media",1])",
+                  R"(["layer",1,3],["missing-media"],["restore"])"}) {
+    EXPECT_EQ(RenderStream().Apply(Full(op)).error(), PageError::kInvalid);
+  }
+}
+
 TEST(SnapshotTest, IsolatedMissingFrameTracksRetainedPaint) {
   RenderStream stream;
   auto page = stream.Apply(Full(base::StrCat(

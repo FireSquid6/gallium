@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Bitmap loading</title>
+<canvas width="96" height="96"></canvas>
+<p>This unrelated texture must reject the whole root.</p>
+<script>
+  const source = new OffscreenCanvas(96, 96);
+  source.getContext('2d').fillRect(0, 0, 96, 96);
+  document.querySelector('canvas').getContext('bitmaprenderer')
+      .transferFromImageBitmap(source.transferToImageBitmap());
+  document.title = 'Bitmap transferred';
+</script>

@@ -465,7 +465,11 @@ bool DrawingBuffer::PrepareTransferableResource(
   const bool exporting = layer_ && cc::GetLayerTreeExport();
   if (exporting && (result != kContentsUnchanged || !client_ ||
                     !client_->CanExportCanvas(this))) {
-    layer_->SetCanvasExport(nullptr);
+    if (client_ && client_->OwnsCanvasLayer(this)) {
+      layer_->SetCanvasExport(sk_sp<SkImage>());
+    } else {
+      layer_->SetCanvasExport(std::nullopt);
+    }
   }
   if (result != kContentsResolvedIfNeeded) {
     return false;

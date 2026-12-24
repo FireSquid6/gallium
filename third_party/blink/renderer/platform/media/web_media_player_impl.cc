@@ -2245,7 +2245,9 @@ void WebMediaPlayerImpl::RevokeVideoExport(VideoExport state) {
   exported_frame_id_.reset();
   if (cc::GetLayerTreeExport() && bridge_ && bridge_->GetSurfaceLayer()) {
     compositor_->SetVideoExportCallback({});
-    bridge_->GetSurfaceLayer()->SetVideoExport(nullptr);
+    if (!client_->IsAudioElement()) {
+      bridge_->GetSurfaceLayer()->SetVideoExport(nullptr);
+    }
   }
 }
 
@@ -2336,6 +2338,10 @@ void WebMediaPlayerImpl::ActivateSurfaceLayerForVideo() {
   bridge_ = std::move(create_bridge_callback_)
                 .Run(this, compositor_->GetUpdateSubmissionStateCallback());
   bridge_->CreateSurfaceLayer();
+  if (cc::GetLayerTreeExport() && !client_->IsAudioElement() &&
+      bridge_->GetSurfaceLayer()) {
+    bridge_->GetSurfaceLayer()->SetVideoExport(nullptr);
+  }
   UpdateVideoExport();
 
   // TODO(tmathmeyer) does this need support for the reflection transformation

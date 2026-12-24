@@ -316,8 +316,8 @@ HTMLCanvasElement::~HTMLCanvasElement() = default;
 
 void HTMLCanvasElement::ClearCanvas2DExport() {
   exported_current_gpu_frame_ = false;
-  if (cc_layer_) {
-    cc_layer_->SetCanvasExport(nullptr);
+  if (cc_layer_ && cc::GetLayerTreeExport()) {
+    cc_layer_->SetCanvasExport(sk_sp<SkImage>());
   }
 }
 

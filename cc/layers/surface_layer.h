@@ -6,6 +6,7 @@
 #define CC_LAYERS_SURFACE_LAYER_H_
 
 #include <memory>
+#include <optional>
 
 #include "cc/cc_export.h"
 #include "cc/layers/deadline_policy.h"
@@ -60,7 +61,7 @@ class CC_EXPORT SurfaceLayer : public Layer {
 
   void SetIsReflection(bool is_reflection);
 
-  // Supplied only by the owning media player, never from surface pixels.
+  // Only the owning player marks its video surface, even without pixels.
   void SetVideoExport(sk_sp<SkImage> image);
 
   void SetOverrideChildPaintFlags(bool override_child_paint_flags);
@@ -99,7 +100,7 @@ class CC_EXPORT SurfaceLayer : public Layer {
       update_submission_state_callback_;
 
   ProtectedSequenceReadable<viz::SurfaceRange> surface_range_;
-  ProtectedSequenceReadable<sk_sp<SkImage>> video_export_;
+  ProtectedSequenceReadable<std::optional<sk_sp<SkImage>>> video_export_;
   ProtectedSequenceWritable<std::optional<uint32_t>> deadline_in_frames_;
 
   ProtectedSequenceReadable<bool> stretch_content_to_fill_bounds_;

@@ -6,6 +6,7 @@
 #define CC_LAYERS_SURFACE_LAYER_IMPL_H_
 
 #include <memory>
+#include <optional>
 
 #include "base/functional/bind.h"
 #include "base/memory/ptr_util.h"
@@ -59,13 +60,15 @@ class CC_EXPORT SurfaceLayerImpl : public LayerImpl {
   bool has_pointer_events_none() const { return has_pointer_events_none_; }
 
   void SetIsReflection(bool is_reflection);
-  void SetVideoExport(const sk_sp<SkImage>& image) {
+  void SetVideoExport(const std::optional<sk_sp<SkImage>>& image) {
     if (video_export_ != image) {
       video_export_ = image;
       NoteLayerPropertyChanged();
     }
   }
-  const sk_sp<SkImage>& video_export() const { return video_export_; }
+  const std::optional<sk_sp<SkImage>>& video_export() const {
+    return video_export_;
+  }
   bool is_reflection() const { return is_reflection_; }
 
   bool will_draw_needs_reset() const { return will_draw_needs_reset_; }
@@ -103,7 +106,7 @@ class CC_EXPORT SurfaceLayerImpl : public LayerImpl {
   viz::SurfaceRange surface_range_;
   std::optional<uint32_t> deadline_in_frames_;
 
-  sk_sp<SkImage> video_export_;
+  std::optional<sk_sp<SkImage>> video_export_;
   bool stretch_content_to_fill_bounds_ = false;
   bool surface_hit_testable_ = false;
   bool has_pointer_events_none_ = false;

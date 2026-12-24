@@ -546,6 +546,16 @@ struct Layer {
         return false;
       }
     }
+    // A missing element replaces one entire root layer, never a nested draw.
+    if (ops.size() == 1 && ops[0].is_list() && ops[0].GetList().size() == 1 &&
+        ops[0].GetList()[0] == "missing-media") {
+      if (width <= 0 || height <= 0 || a * d == b * c) {
+        return false;
+      }
+      replay.missing_content = true;
+      canvas.drawColor(SK_ColorLTGRAY);
+      return true;
+    }
     int floor = canvas.getSaveCount();
     for (const auto& item : ops) {
       const auto* op = item.GetIfList();

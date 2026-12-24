@@ -94,12 +94,12 @@ without further input. A client may skip intermediate frames.
 
 Click **Cross-origin source**: the same element reloads the same silent clip
 from `localhost` without CORS. Require **Cross-origin video ready** in the
-title and a visible unsupported reset, zero exported images and no stale
-square. Reload the original URL for a fresh blue frame. Navigate away to
+title, a gray video rectangle with partial status, the overlapping DOM
+label, zero exported images and no stale square. Reload the original URL for a fresh blue frame. Navigate away to
 [the child-frame check](../embedded-frame/README.md) and verify the parent
 slot and child updates. Stop both fixtures and the disposable pair.
 
-**Recorded run:** `video.FAdfyoJ1h`, desktop → minibox-one, strict OpenSSH.
+**Recorded run before element placeholders:** `video.FAdfyoJ1h`, desktop → minibox-one, strict OpenSSH.
 Client presents 8 and 10 showed blue and red. Playback after the paused
 seek showed the square moving and wrapping, red → blue → red (91–108),
 with the overlapping label intact. Each sampled motion delta carried one
@@ -110,6 +110,25 @@ renderers. See `/data/gallium/video.FAdfyoJ1/` (`h.*`, `sync.png`, `range`,
 protected or marked the surface a reflection at the synthetic 3 s seek.
 Both cleared the prior image (44-byte resets, `fault.*`); neither injection
 is in the final build. No protected media or CDM was used.
+
+## Missing element regression
+
+Build `media.s24FREgJb`, matching sandboxed pairs over strict OpenSSH, evidence
+in `/data/gallium/media.s24FREgJ/` (`final.journal`, `b.apps.log`, screenshots
+and `nv/` for hardware). On the software minibox server, clean → tainted →
+DOM update → reload presented at 6 → 8 → 9 → 11. Initial taint passed at 14;
+`bitmaprenderer` rejected the page at 15. The silent VP8 source change showed
+only the video in gray at 46, with its overlapping label intact; reload was
+blue at 50. Sibling omission/recovery and nested leaf updates still worked.
+Rounded corners, a blur, multiply blend and two 400×400 canvases together
+rejected the page in separate negative checks.
+
+On the isolated desktop RTX 5070 server, WebGL draw, update, oversize and
+reload presented at 6 → 8 → 10 → 12. Accelerated Canvas2D clean → taint and
+alpha → oversize → reload presented at 14 → 16 and 18 → 20 → 22. Each
+missing element reported zero images and one placeholder. Only the three
+clean Canvas2D draws logged accelerated readbacks. No forced context loss,
+protected playback or CDM test.
 
 ## Regenerate the original visual clip
 

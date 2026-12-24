@@ -20,14 +20,14 @@ Serve only `index.html`, `grid.html` and [marker.svg](../media-rendering/marker.
    process or a matching software screenshot alone does not establish this.
 2. Click **Burst**. After the finite sequence stops, require **Burst complete**,
    blue with yellow top center. No further click or redraw should be needed.
-   Intermediate frames can reset when over budget. A burst alone does not
+   Intermediate draws can show gray while deferred. A burst alone does not
    prove that the renderer hit the rate limit.
 3. Click **Taint**. Require **Taint confirmed** (`SecurityError`), zero images,
-   an unsupported reset and no prior canvas or cross-origin marker. Marker
+   a gray canvas with partial status and no old pixels or marker. Marker
    failure or an unexpectedly readable canvas is a failure.
 4. Reload with `?alpha`. Require **Alpha ready** with pink showing through the
    cutout instead of black. Click **Oversize** (512×513): require **Canvas
-   oversized**, unsupported reset, no old purple or new red pixels, and no
+   oversized**, gray canvas with partial status, no purple or red pixels, and no
    successful oversized readback. Reload to verify a fresh clean export.
 5. Open `/grid.html` to draw nine 160×160 canvases once in a single task
    (921600 bytes). Check for a `Gallium deferred accelerated Canvas2D readback`
@@ -42,7 +42,7 @@ and 262144 pixels per image. Readback is synchronous. Over-budget transfers
 clear the old export and request a weak, coalesced retry of the latest frame;
 continuous contention has no fairness guarantee. No texture or page fallback.
 
-## Recorded run
+## Recorded run before element placeholders
 
 `accel.UCFDwwq3a`, minibox-one Wayland client → desktop NVIDIA RTX 5070
 (ANGLE OpenGL ES 3.2). Confirmed GPU PID 2102957 via `nvidia-smi pmon`,

@@ -76,6 +76,25 @@ TEST_F(ComposeTest, ReplacesOnlySlotPaintAndKeepsIndependentBackdrop) {
   EXPECT_TRUE(root.state.FindListByDottedPath("layers.1.ops")->empty());
 }
 
+TEST_F(ComposeTest, MissingMediaRequiresOneWholeRootLayer) {
+  auto* ops = child.state.FindListByDottedPath("layers.1.ops");
+  ops->Append(base::ListValue().Append("missing-media"));
+  auto rejected = [&] {
+    return Compose(main, child, {}, {})->state.contains("error");
+  };
+  EXPECT_FALSE(rejected());
+  EXPECT_TRUE(Rejected());  // The same layer inside a child frame.
+  auto* geometry = child.state.FindListByDottedPath("layers.1.geometry");
+  for (int index : {4, 10, 11}) {
+    auto original = (*geometry)[index].Clone();
+    (*geometry)[index] = base::Value(0);
+    EXPECT_TRUE(rejected());
+    (*geometry)[index] = std::move(original);
+  }
+  ops->Append(base::ListValue().Append("missing-media"));
+  EXPECT_TRUE(rejected());
+}
+
 TEST_F(ComposeTest, RequiresExactBrowserEdgeAtEveryHop) {
   Frame grandchild = Example();
   auto* paint = grandchild.state.FindListByDottedPath("layers.1.ops");

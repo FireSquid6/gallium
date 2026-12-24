@@ -100,8 +100,9 @@ class CC_EXPORT TextureLayer : public Layer {
   // Resets the texture.
   void ClearTexture();
 
-  // Only the owning canvas producer may supply a CPU export snapshot.
-  void SetCanvasExport(sk_sp<SkImage> image);
+  // nullopt: unrelated texture. Only the owning canvas producer can mark
+  // its layer, with a null image when no current CPU snapshot is available.
+  void SetCanvasExport(std::optional<sk_sp<SkImage>> image);
 
   std::unique_ptr<LayerImpl> CreateLayerImpl(
       LayerTreeImpl* tree_impl) const override;
@@ -161,8 +162,7 @@ class CC_EXPORT TextureLayer : public Layer {
 
   ProtectedSequenceReadable<gfx::PointF> uv_top_left_;
   ProtectedSequenceReadable<gfx::PointF> uv_bottom_right_;
-  // [bottom left, top left, top right, bottom right]
-  ProtectedSequenceReadable<sk_sp<SkImage>> canvas_export_;
+  ProtectedSequenceReadable<std::optional<sk_sp<SkImage>>> canvas_export_;
   ProtectedSequenceReadable<bool> blend_background_color_;
   ProtectedSequenceReadable<bool> force_texture_to_opaque_;
 

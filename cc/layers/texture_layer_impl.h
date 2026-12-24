@@ -52,10 +52,15 @@ class CC_EXPORT TextureLayerImpl : public LayerImpl {
   // These setter methods don't cause any implicit damage, so the texture client
   // must explicitly invalidate if they intend to cause a visible change in the
   // layer's output.
-  void SetCanvasExport(const sk_sp<SkImage>& image) {
-    canvas_export_ = image;
+  void SetCanvasExport(const std::optional<sk_sp<SkImage>>& image) {
+    if (canvas_export_ != image) {
+      canvas_export_ = image;
+      NoteLayerPropertyChanged();
+    }
   }
-  const sk_sp<SkImage>& canvas_export() const { return canvas_export_; }
+  const std::optional<sk_sp<SkImage>>& canvas_export() const {
+    return canvas_export_;
+  }
   void SetTextureId(unsigned id);
   void SetBlendBackgroundColor(bool blend);
   void SetForceTextureToOpaque(bool opaque);
@@ -96,7 +101,7 @@ class CC_EXPORT TextureLayerImpl : public LayerImpl {
   void FreeTransferableResource();
   void OnResourceEvicted();
 
-  sk_sp<SkImage> canvas_export_;
+  std::optional<sk_sp<SkImage>> canvas_export_;
   bool blend_background_color_ = false;
   bool force_texture_to_opaque_ = false;
 

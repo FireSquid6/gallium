@@ -10,6 +10,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -85,7 +86,7 @@ struct Layer {
   SkRRect mask = SkRRect::MakeEmpty();
   std::vector<Layer> children = {};
   cc::ScrollOffsetMap scroll_offsets = {};
-  sk_sp<SkImage> canvas = nullptr;
+  std::optional<sk_sp<SkImage>> media = std::nullopt;
 };
 
 using ImageFrames = std::map<cc::PaintImage::Id, size_t>;
@@ -227,8 +228,8 @@ Commit Capture(cc::LayerTreeImpl& tree) {
       }
     } else if (layer->GetLayerType() == cc::mojom::LayerType::kTexture) {
       const auto* texture = static_cast<cc::TextureLayerImpl*>(layer);
-      item.canvas = texture->canvas_export();
-      if (!item.canvas || texture->uv_top_left() != gfx::PointF() ||
+      item.media = texture->canvas_export();
+      if (!item.media || texture->uv_top_left() != gfx::PointF() ||
           texture->uv_bottom_right() != gfx::PointF(1, 1) ||
           texture->force_texture_to_opaque()) {
         LOG(ERROR) << "gallium unsupported texture: no eligible canvas";
@@ -240,8 +241,8 @@ Commit Capture(cc::LayerTreeImpl& tree) {
       }
     } else if (layer->GetLayerType() == cc::mojom::LayerType::kSurface) {
       const auto* surface = static_cast<cc::SurfaceLayerImpl*>(layer);
-      item.canvas = surface->video_export();
-      const bool video = !!item.canvas;
+      item.media = surface->video_export();
+      const bool video = item.media.has_value();
       // Player bridges require both flags; child-frame slots require neither.
       if (!root || tree.device_scale_factor() != 1 ||
           !surface->range().IsValid() || surface->is_reflection() ||
@@ -259,9 +260,16 @@ Commit Capture(cc::LayerTreeImpl& tree) {
       commit.supported = false;
       break;
     }
-    if (item.canvas) {
+    if (item.media && !*item.media) {
+      if (!root || masked || effect.has_masking_child ||
+          !effect.filters.IsEmpty() || !effect.backdrop_filters.IsEmpty() ||
+          !transform.IsInvertible() || item.bounds.IsEmpty()) {
+        commit.supported = false;
+        break;
+      }
+    } else if (item.media) {
       SkPixmap pixels;
-      if (!item.canvas->peekPixels(&pixels) ||
+      if (!(*item.media)->peekPixels(&pixels) ||
           pixels.computeByteSize() > 1024 * 1024 - commit.canvas_bytes) {
         commit.supported = false;
         break;
@@ -394,11 +402,16 @@ class Encoder {
   }
 
   bool PaintLayer(const Layer& layer) {
+    if (layer.media && !*layer.media) {
+      ++placeholders_;
+      ops_.Append(Command("missing-media"));
+      return true;
+    }
     if (!layer.display) {
       Rect(SkRect::MakeWH(layer.bounds.width(), layer.bounds.height()),
            layer.color);
-      if (layer.canvas) {
-        return Canvas(*layer.canvas, layer.bounds);
+      if (layer.media) {
+        return Canvas(**layer.media, layer.bounds);
       }
       if (!layer.thumb.IsEmpty()) {
         const auto& thumb = layer.thumb;

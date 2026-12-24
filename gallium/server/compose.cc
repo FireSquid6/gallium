@@ -104,17 +104,15 @@ bool Balanced(const List& ops, bool opacity, size_t& groups) {
   return depth == 0;
 }
 
-bool ValidSlot(const Dict& slot) {
-  const auto& geometry = *slot.FindList("geometry");
+bool ValidPlacement(const List& geometry) {
   for (size_t index = 0; index < geometry.size(); ++index) {
     const double limit = index >= 4 && index < 8 ? 128 : 262144;
     if (std::abs(geometry[index].GetDouble()) > limit) {
       return false;
     }
   }
-  return slot.FindList("ops")->empty() && geometry[2].GetDouble() >= 0 &&
-         geometry[3].GetDouble() >= 0 && geometry[12].GetDouble() >= 0 &&
-         geometry[12].GetDouble() <= 1 &&
+  return geometry[2].GetDouble() >= 0 && geometry[3].GetDouble() >= 0 &&
+         geometry[12].GetDouble() >= 0 && geometry[12].GetDouble() <= 1 &&
          geometry[4].GetDouble() * geometry[7].GetDouble() !=
              geometry[5].GetDouble() * geometry[6].GetDouble();
 }
@@ -220,6 +218,11 @@ bool WithinBudget(const Dict& state, bool composed) {
     for (const auto& item : ops) {
       const auto& op = item.GetList();
       const auto& name = op[0];
+      if (name == "missing-media" &&
+          (ops.size() != 1 || op.size() != 1 || !ValidPlacement(geometry) ||
+           geometry[10].GetDouble() <= 0 || geometry[11].GetDouble() <= 0)) {
+        return false;
+      }
       size_t index = 1;
       if (name == "image") {
         index = 5;
@@ -272,7 +275,8 @@ struct Composition {
     for (const auto& [id, surface] : slots) {
       auto* slot = state.FindDict("layers")->FindDict(base::NumberToString(id));
       auto found = children->find(surface);
-      if (!slot || !ValidSlot(*slot) || !surface.is_valid() ||
+      if (!slot || !slot->FindList("ops")->empty() ||
+          !ValidPlacement(*slot->FindList("geometry")) || !surface.is_valid() ||
           found == children->end() || found->second.parent != parent ||
           !used.insert(surface).second) {
         VLOG(1) << "gallium missing or invalid direct frame edge";

@@ -43,7 +43,7 @@ TextureLayer::TextureLayer(TextureLayerClient* client,
 TextureLayer::~TextureLayer() = default;
 
 void TextureLayer::ClearClient() {
-  SetCanvasExport(nullptr);
+  SetCanvasExport(std::nullopt);
   client_.Write(*this) = nullptr;
   if (IsAttached() && layer_tree_host()->in_will_commit()) {
     return;
@@ -52,7 +52,7 @@ void TextureLayer::ClearClient() {
   UpdateDrawsContent();
 }
 
-void TextureLayer::SetCanvasExport(sk_sp<SkImage> image) {
+void TextureLayer::SetCanvasExport(std::optional<sk_sp<SkImage>> image) {
   if (canvas_export_.Read(*this) != image) {
     canvas_export_.Write(*this) = std::move(image);
     SetNeedsPushProperties();
@@ -120,7 +120,7 @@ void TextureLayer::SetTransferableResourceInternal(
 void TextureLayer::SetTransferableResource(
     const viz::TransferableResource& resource,
     viz::ReleaseCallback release_callback) {
-  SetCanvasExport(nullptr);
+  SetCanvasExport(std::nullopt);
   bool requires_commit = true;
   SetTransferableResourceInternal(resource, std::move(release_callback),
                                   requires_commit);

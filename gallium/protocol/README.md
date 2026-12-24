@@ -172,6 +172,12 @@ renderable update must reset. Invalid updates close the connection.
   have a contained source crop or enclosing SrcOver opacity groups, never
   a mask. Other placeholders require no enclosing paint group. The client
   draws gray boxes and reports partial rendering while retained.
+* `["missing-media"]` must be the only op of a root layer. It fills that
+  layer's current clipped bounds with light gray and reports partial rendering.
+  Only a producer-identified Canvas2D, WebGL or player video layer lacking
+  a current eligible snapshot may emit it. No asset, previous pixels, masks,
+  filters, nested draws or child-frame use. Aggregate budget overflow still
+  rejects the snapshot.
 * `["missing-frame",0,0,w,h]` is a browser-generated gray rectangle covering
   one authenticated child slot while its capture is pending or explicitly
   unsupported. It inherits clips, transforms and SrcOver opacity, never a

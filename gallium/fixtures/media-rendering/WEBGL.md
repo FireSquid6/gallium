@@ -24,7 +24,7 @@ In a disposable `adm` client, navigate to `http://127.0.0.1:38785/webgl.html`:
    the lower right. Each draw is one-shot with default buffer discard; check
    one image in each export and a client presentation for the wire update.
 3. Click **Resize beyond limit**. Require **WebGL oversized** and a visible
-   unsupported reset, zero images, no prior orange or new green canvas.
+   gray element with partial status, zero images, no orange or green canvas.
    Navigate back to the original URL and require a fresh blue frame.
 
 Only an owned, active, origin-clean HTML WebGL drawing buffer is eligible.
@@ -33,9 +33,10 @@ and before swap, not from a mailbox, compositor output or page. The limit
 is 1024 per dimension and 262144 pixels per read; protected and half-float
 buffers are excluded. The software Canvas2D asset budget and encoder rate
 limit also apply. The encoder limit does not throttle GL readback.
-Accelerated Canvas2D and arbitrary texture layers remain unsupported.
+See [accelerated Canvas2D](../accelerated-canvas/README.md) for its separate
+check. Arbitrary texture layers still reject the page.
 
-## Recorded run
+## Recorded run before element placeholders
 
 Build `webgl.JhWenInma`, `minibox-one` Wayland client → `desktop` NVIDIA
 RTX 5070 (ANGLE OpenGL ES 3.2) over strict OpenSSH. The transient server and
