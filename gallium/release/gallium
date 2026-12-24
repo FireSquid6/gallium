@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+launcher=$(readlink -f -- "$0")
+dir=${launcher%/*}
+case ${1-} in
+  --help|-h)
+    echo 'Usage: gallium [desktop] [Chromium arguments...]
+       gallium server [Chromium arguments...]
+       gallium --version
+
+Desktop opens the connection picker. Server runs locally as a transient
+systemd user service and waits. Stop with systemctl --user stop gallium.service.
+For a persistent installation use provision/deploy.sh instead.'
+    exit ;;
+  --version)
+    read -r version < "$dir/VERSION"
+    echo "Gallium $version"
+    exit ;;
+  desktop) shift ;;
+  server)
+    shift
+    # The server requires a private runtime directory and a readiness socket.
+    state=$(systemctl --user show --property=LoadState --value gallium.service)
+    if [[ $state != not-found || -e ${XDG_RUNTIME_DIR:-/run/user/$UID}/gallium/server.sock ]]; then
+      echo 'Existing gallium.service or socket; check systemctl --user status gallium.service.' >&2
+      exit 1
+    fi
+    umask 077
+    home=$HOME/gallium
+    mkdir -p "$home"/{cache,tmp,profile}
+    exec systemd-run --user --unit=gallium.service --wait --collect --pipe \
+      --expand-environment=no --service-type=notify --property=RuntimeDirectory=gallium \
+      --property=RuntimeDirectoryMode=0700 --property=UMask=0077 --property=KillMode=mixed \
+      --property=SuccessExitStatus=143 --property='UnsetEnvironment=DISPLAY WAYLAND_DISPLAY' \
+      --working-directory="$home" --setenv=HOME="$home" --setenv=TMPDIR="$home/tmp" \
+      --setenv=XDG_CACHE_HOME="$home/cache" -- "$dir/gallium_server" \
+      "--user-data-dir=$home/profile" "$@" ;;
+esac
+exec "$dir/gallium_client" "$@"
