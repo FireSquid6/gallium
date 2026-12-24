@@ -49,11 +49,20 @@ clipboard polling or primary selection synchronization.
 Only the server renderer installs the `cc` export hook. At pending-tree paint
 completion it retains the current layer geometry and immutable display lists.
 A worker encodes explicit drawing commands, positioned glyph outlines from
-Skia's shaped runs and opaque image-generator assets, not rendered page data.
+Skia's shaped runs and image-generator assets, not rendered page data.
 Active-tree draws also sample the computed properties after scrolling and
 animation, unless superseded by a pending tree. The renderer skips tile
 updates, tile preparation, render passes and frame submission; the regular
 scheduler finishes the BeginFrame via its no-damage path.
+
+For [animated images](../fixtures/animated-image/README.md), capture copies
+at most 8192 stable image IDs and their pending- or active-tree frame indices
+from Chromium's animation controller. Only the selected complete frame of an
+authorized generator is decoded, under the same size and byte limits as a
+static image. It uses the existing content-addressed RGBA asset path. There
+is no separate animation clock; a fresh attachment gets the current frame.
+Missing animation state, incomplete frames and protected animations fail
+visibly rather than silently exporting frame zero or stale content.
 
 ## Retention and backpressure
 
@@ -87,7 +96,7 @@ solid is a target-space path clip. One contiguous, unfiltered SrcOver opacity
 surface under the root can group unmasked children. Its content clip and child
 transforms stay in surface space. Paint groups support exact RGB inversion,
 not arbitrary image filters. Other compositor masks or surfaces, unsupported
-paint/shaders, GPU-backed images and animated images fail visibly, not via a
+paint/shaders, GPU-backed images and video images fail visibly, not via a
 readback. In particular, an OOPIF contributes a `kSurface` referencing Viz
 content, not paint in the parent; the child renderer's export is not a
 replacement for that contribution. Browser routing matches the primary

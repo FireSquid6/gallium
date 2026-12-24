@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <deque>
+#include <map>
 #include <utility>
 #include <vector>
 
@@ -26,11 +27,13 @@
 #include "cc/layers/render_surface_impl.h"
 #include "cc/paint/display_item_list.h"
 #include "cc/paint/draw_looper.h"
+#include "cc/paint/frame_metadata.h"
 #include "cc/paint/paint_filter.h"
 #include "cc/paint/paint_op.h"
 #include "cc/paint/paint_op_buffer_iterator.h"
 #include "cc/paint/paint_shader.h"
 #include "cc/raster/raster_source.h"
+#include "cc/trees/image_animation_controller.h"
 #include "cc/trees/layer_tree_export.h"
 #include "cc/trees/layer_tree_impl.h"
 #include "content/public/renderer/render_thread.h"
@@ -71,6 +74,8 @@ struct Layer {
   cc::ScrollOffsetMap scroll_offsets = {};
 };
 
+using ImageFrames = std::map<cc::PaintImage::Id, size_t>;
+
 struct Commit {
   base::UnguessableToken surface;
   int number;
@@ -78,6 +83,7 @@ struct Commit {
   SkColor background;
   std::vector<Layer> layers;
   bool supported = true;
+  ImageFrames frames = {};
 };
 
 Commit Capture(cc::LayerTreeImpl& tree) {
@@ -170,6 +176,21 @@ Commit Capture(cc::LayerTreeImpl& tree) {
         break;
       }
       item.display = source->GetDisplayItemList();
+      if (picture->HasAnimatedImages()) {
+        cc::AnimatedImageDriverMap drivers;
+        picture->AnnotateAnimatedImages(drivers);
+        auto* controller = tree.image_animation_controller();
+        const auto which = tree.IsPendingTree() ? cc::WhichTree::PENDING_TREE
+                                                : cc::WhichTree::ACTIVE_TREE;
+        for (const auto& [id, state] : drivers) {
+          if (!controller || !controller->IsRegistered(id) ||
+              commit.frames.size() >= kMaxPaintOps) {
+            commit.supported = false;
+            return commit;
+          }
+          commit.frames[id] = controller->GetFrameIndexForImage(id, which);
+        }
+      }
       if (!item.display->raster_inducing_scrolls().empty()) {
         item.scroll_offsets = picture->GetRasterInducingValues().scroll_offsets;
       }
@@ -218,7 +239,8 @@ std::string Color(SkColor color) {
 
 class Encoder {
  public:
-  std::string Encode(const Commit& commit) {
+  std::string Encode(Commit& commit) {
+    frames_ = std::move(commit.frames);
     base::DictValue snapshot;
     if (commit.supported && Layers(commit) && !assets_.contains("")) {
       snapshot.Set("width", commit.viewport.width());
@@ -404,8 +426,9 @@ class Encoder {
     // Metadata requires an image generator. Never decode a record or a GPU
     // backing, either of which could turn into page raster or readback.
     if (!image.GetImageHeaderMetadata() || image.IsTextureBacked() ||
-        image.ShouldAnimate() || image.width() <= 0 || image.height() <= 0 ||
-        image.width() > 1024 || image.height() > 1024) {
+        image.animation_type() == cc::PaintImage::AnimationType::kVideo ||
+        image.width() <= 0 || image.height() <= 0 || image.width() > 1024 ||
+        image.height() > 1024) {
       LOG(ERROR) << "gallium unsupported image metadata="
                  << !!image.GetImageHeaderMetadata()
                  << " texture=" << image.IsTextureBacked()
@@ -420,6 +443,21 @@ class Encoder {
       return is_static && Placeholder("protected-image", dst, alpha,
                                       /*allow_opacity=*/true);
     }
+    size_t frame = 0;
+    if (!is_static) {
+      // Disabled or single-frame animations use Chromium's default frame.
+      if (image.ShouldAnimate()) {
+        const auto it = frames_.find(image.stable_id());
+        if (it == frames_.end()) {
+          return false;
+        }
+        frame = it->second;
+      }
+      const auto& metadata = image.GetFrameMetadata();
+      if (frame >= metadata.size() || !metadata[frame].complete) {
+        return false;
+      }
+    }
     auto info =
         SkImageInfo::Make(image.width(), image.height(), kRGBA_8888_SkColorType,
                           kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
@@ -431,7 +469,7 @@ class Encoder {
     image_bytes_ += info.computeMinByteSize();
     std::vector<uint8_t> pixels(info.computeMinByteSize());
     SkPixmap pixmap(info, pixels.data(), info.minRowBytes());
-    if (!image.Decode(pixmap, 0, cc::AuxImage::kDefault,
+    if (!image.Decode(pixmap, frame, cc::AuxImage::kDefault,
                       cc::PaintImage::kDefaultGeneratorClientId)) {
       LOG(ERROR) << "gallium unsupported image decode";
       return false;
@@ -872,7 +910,8 @@ class Encoder {
         if (draw.local_ctm) {
           ops_.Append(Command("save"));
         }
-        if (!Record(draw.record, offsets, depth + 1)) {
+        if (draw.record.is_read_back_disallowed() ||
+            !Record(draw.record, offsets, depth + 1)) {
           return false;
         }
         if (draw.local_ctm) {
@@ -980,6 +1019,7 @@ class Encoder {
   size_t glyphs_ = 0;
   size_t images_ = 0;
   size_t image_bytes_ = 0;
+  ImageFrames frames_;
 };
 
 // Only immutable paint records leave the compositor sequence. Keep at most

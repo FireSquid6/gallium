@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Gallium GIF loading</title>
+<link rel="icon" href="data:,">
+<style>
+  body { margin: 48px; background: #102238; }
+  img { display: block; }
+</style>
+<body hidden>
+  <img width="96" height="96" alt="Red, amber, then green">
+  <script>
+    const image = document.images[0];
+    const protectedImage = location.search === '?protected';
+    image.src = protectedImage ? 'http://127.0.0.1:38784/signal.gif' : 'signal.gif';
+    image.decode().then(() => {
+      if (image.naturalWidth !== 96 || image.naturalHeight !== 96 ||
+          (new URL(image.currentSrc).origin !== location.origin) !== protectedImage)
+        throw new Error('Unexpected image size or origin');
+      document.body.hidden = false;
+      document.title = protectedImage ? 'Gallium protected GIF ready' : 'Gallium GIF ready';
+    }).catch(error => {
+      document.title = 'Gallium GIF failed';
+      console.error(error);
+    });
+  </script>
+</body>
+</html>
