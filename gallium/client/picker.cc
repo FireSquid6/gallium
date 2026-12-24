@@ -457,6 +457,7 @@ class Picker final : public views::View,
   void TabSelectedAt(int index) override;
   void Close(std::u16string_view message);
 
+  void DecidePermission(std::string_view action);
   void FileEvent(FileMessage message);
   void FileSelected(const ui::SelectedFileInfo& file, int index) override;
   void FileSelectionCanceled() override;
@@ -474,6 +475,8 @@ class Picker final : public views::View,
   raw_ptr<views::View> work_ = nullptr;
   raw_ptr<views::View> toolbar_ = nullptr;
   raw_ptr<views::View> confirmation_ = nullptr;
+  raw_ptr<views::View> permission_ = nullptr;
+  raw_ptr<views::Label> permission_label_ = nullptr;
   raw_ptr<views::MdTextButton> new_tab_ = nullptr;
   raw_ptr<views::MdTextButton> close_tab_ = nullptr;
   raw_ptr<views::MdTextButton> takeover_ = nullptr;
@@ -653,6 +656,21 @@ void Picker::BuildWorkView() {
       views::TabbedPane::TabStripStyle::kBorder, nullptr));
   // The strip's border painter requires at least one tab.
   tabs_->SetVisible(false);
+  permission_ = work_->AddChildView(std::make_unique<views::View>());
+  permission_->SetLayoutManager(std::make_unique<views::BoxLayout>(
+      views::BoxLayout::Orientation::kHorizontal, gfx::Insets(), 8));
+  permission_label_ =
+      permission_->AddChildView(std::make_unique<views::Label>());
+  auto decision = [this](const char* action, std::u16string_view text) {
+    return permission_->AddChildView(std::make_unique<views::MdTextButton>(
+        base::BindRepeating(&Picker::DecidePermission, base::Unretained(this),
+                            action),
+        text));
+  };
+  decision("dismiss", u"Dismiss");
+  decision("deny", u"Deny");
+  decision("allow", u"Allow");
+  permission_->SetVisible(false);
   toolbar_ = work_->AddChildView(std::make_unique<views::View>());
   auto* row = toolbar_->SetLayoutManager(std::make_unique<views::BoxLayout>(
       views::BoxLayout::Orientation::kHorizontal, gfx::Insets(), 5));
@@ -893,6 +911,7 @@ void Picker::Close(std::u16string_view message) {
 }
 
 void Picker::ClearWork() {
+  permission_->SetVisible(false);
   ClearFile();
   video_layer_ = 0;
   audio_.Stop();
@@ -977,6 +996,17 @@ void Picker::ShowState(BrowserState state) {
   if (authority_changed || !address_->HasFocus()) {
     address_->SetText(base::UTF8ToUTF16(state.url));
   }
+  if (state.permission_token != state_.permission_token) {
+    // Replace the toolbar so prompting never resizes the requesting page.
+    confirmation_->SetVisible(false);
+    permission_label_->SetText(
+        base::UTF8ToUTF16(state.permission_origin) +
+        u" requests Window management (virtual display, this document only)");
+    bool show = !state.permission_token.empty() &&
+                permission_->GetPreferredSize().width() <= work_->width();
+    toolbar_->SetVisible(!show);
+    permission_->SetVisible(show);
+  }
   state_ = std::move(state);
   if (authority_changed) {
     page_->SetControl(state_.claim ? state_.view : 0);
@@ -984,6 +1014,20 @@ void Picker::ShowState(BrowserState state) {
       page_->RequestFocus();
     }
   }
+}
+
+void Picker::DecidePermission(std::string_view action) {
+  if (!permission_->GetVisible() || !GetWidget()->IsActive() ||
+      state_.permission_token.empty() ||
+      (action == "allow" &&
+       permission_->GetPreferredSize().width() > permission_->width())) {
+    return;
+  }
+  permission_->SetVisible(false);
+  toolbar_->SetVisible(true);
+  Send("permission", base::DictValue()
+                         .Set("token", state_.permission_token)
+                         .Set("action", action));
 }
 
 void Picker::ClearFile() {

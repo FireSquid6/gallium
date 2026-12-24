@@ -13,6 +13,8 @@
 #include "base/json/json_writer.h"
 #include "base/strings/string_util.h"
 #include "gallium/protocol/session.h"
+#include "url/gurl.h"
+#include "url/origin.h"
 
 namespace gallium {
 namespace {
@@ -39,7 +41,25 @@ std::optional<BrowserState> ParseState(const base::DictValue& root, int view) {
       *control != (claim > 0) || !tabs || tabs->size() > kMaxTabs) {
     return std::nullopt;
   }
-  BrowserState state{view, *url, *title, *back, *forward, *loading, claim, {}};
+  BrowserState state{view,     *url,  *title, *back, *forward,
+                     *loading, claim, {},     {},    {}};
+  if (root.contains("windowManagement")) {
+    auto* prompt = root.FindDict("windowManagement");
+    if (!prompt || prompt->size() != 2 || !*control) {
+      return std::nullopt;
+    }
+    auto* origin = prompt->FindString("origin");
+    auto* token = prompt->FindString("token");
+    GURL page(*url);
+    if (!page.SchemeIsHTTPOrHTTPS() || !origin ||
+        url::Origin::Create(page).Serialize() != *origin || *origin == "null" ||
+        !token || token->size() != 32 ||
+        !base::ContainsOnlyChars(*token, "0123456789ABCDEF")) {
+      return std::nullopt;
+    }
+    state.permission_origin = *origin;
+    state.permission_token = *token;
+  }
   if (!view && (!url->empty() || !title->empty() || *back || *forward ||
                 *loading || *control)) {
     return std::nullopt;

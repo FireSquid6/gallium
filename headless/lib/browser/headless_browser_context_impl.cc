@@ -240,6 +240,12 @@ HeadlessBrowserContextImpl::GetSSLHostStateDelegate() {
   return nullptr;
 }
 
+void HeadlessBrowserContextImpl::SetPermissionControllerDelegate(
+    std::unique_ptr<content::PermissionControllerDelegate> delegate) {
+  CHECK(delegate);
+  permission_controller_delegate_ = std::move(delegate);
+}
+
 content::PermissionControllerDelegate*
 HeadlessBrowserContextImpl::GetPermissionControllerDelegate() {
   return permission_controller_delegate_.get();

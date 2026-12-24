@@ -32,6 +32,7 @@ source_set("snapshot") {
     "//crypto",
     "//gallium/protocol",
     "//third_party/zlib",
+    "//url",
   ]
 }
 

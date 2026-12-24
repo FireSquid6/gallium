@@ -31,6 +31,25 @@ std::string State(std::string_view view,
                        {"view":2,"title":"B","claimed":true}]})"});
 }
 
+TEST(BrowserTest, PermissionRequiresControllerAndMatchingOrigin) {
+  BrowserStream stream;
+  auto prompt = [](std::string state, std::string_view origin) {
+    state.pop_back();
+    return base::StrCat({state, R"(,"windowManagement":{"origin":")", origin,
+                         R"(","token":"0123456789ABCDEF0123456789ABCDEF"}})"});
+  };
+  for (auto invalid : {prompt(State("1", "0", "false"), "http://localhost"),
+                       prompt(State("1"), "http://localhost:81")}) {
+    EXPECT_EQ(std::get<PageResult>(stream.Apply(invalid)).error(),
+              PageError::kInvalid);
+  }
+  auto state = std::get<BrowserState>(
+      stream.Apply(prompt(State("1"), "http://localhost")));
+  EXPECT_EQ(state.permission_origin, "http://localhost");
+  EXPECT_TRUE(std::get<BrowserState>(stream.Apply(State("1")))
+                  .permission_token.empty());
+}
+
 TEST(BrowserTest, FileRequiresControllerAndFreshIdWithoutPaths) {
   BrowserStream stream;
   constexpr std::string_view prompt =

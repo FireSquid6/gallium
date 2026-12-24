@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Checking</title>
+<style>body { margin:0; background:#eef3fd; font:24px sans-serif } button,input { font:inherit; height:64px }</style>
+<button id="request" disabled>Get screen details</button>
+<a href="?next">Next document</a>
+<input value="clipboard-check">
+<p id="result"></p>
+<script>
+async function report(message) {
+  const {state} = await navigator.permissions.query({name:'window-management'});
+  document.title = result.textContent = message + ' / ' + state;
+  request.disabled = false;
+}
+request.onclick = async () => {
+  try {
+    const details = await window.getScreenDetails();
+    await report('Screens: ' + details.screens.length);
+  } catch (error) {
+    await report(error.name);
+  }
+};
+async function check() {
+  for (const name of ['camera', 'microphone', 'geolocation', 'clipboard-read', 'clipboard-write']) {
+    const {state} = await navigator.permissions.query({name});
+    if (state !== 'denied') {
+      await report(name + ' unexpectedly ' + state);
+      return;
+    }
+  }
+  try {
+    await window.getScreenDetails();
+    await report('Unexpected grant');
+  } catch (error) {
+    await report('No activation: ' + error.name);
+  }
+}
+check();
+</script>

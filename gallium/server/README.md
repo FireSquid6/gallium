@@ -111,6 +111,36 @@ in-flight packet and a stop slot per renderer. The attachment mailbox replaces
 PCM, never queues behind an image credit. See [wire limits](../protocol/README.md)
 and the fixture for playback, teardown and residual limitations.
 
+## Browser permission policy
+
+The only interactive permission is **Window management** (`getScreenDetails()`),
+for the headless virtual display, not screen capture or desktop access. Only a
+live, focused primary document on trustworthy HTTP(S), selected by its current
+controller, can ask. Chromium's secure-context and Permissions Policy checks
+still apply. The browser requires a recent controller gesture and consumes
+transient activation. Subframes and workers cannot receive this grant.
+
+The native client replaces its toolbar with the committed origin, permission,
+and Dismiss / Deny / Allow. Allow and Deny apply only to this document and
+controller. Dismiss or 30 seconds without an answer leaves it undecided. A
+navigation, changing tabs, losing control, connection loss, reset, or page
+teardown cancels pending requests and clears the decision. No profile or OS
+permission is written. This cannot recall details already returned to script.
+Other prompts are denied, including camera, microphone, geolocation, clipboard,
+notifications and capture. Existing headless GPU behavior and explicit native
+copy/paste commands are separate from site permissions.
+
+Serve `gallium/fixtures/permissions` on the disposable server with
+`python3 -m http.server 38805 --bind 127.0.0.1` from that directory. Run
+`python3 gallium/server/permissions_test.py HOST BUILD_ID` over strict SSH.
+In an isolated adm client visit `http://127.0.0.1:38805/`, wait for “No
+activation: NotAllowedError / prompt”, then click Get screen details. Dismiss
+must show `NotAllowedError / prompt`; repeat and Deny for `NotAllowedError /
+denied`. Reload and Allow for `Screens: 1 / granted`. Next document must
+return to the ungranted initial state. Results use the real API and a fresh
+Permissions query; the fixture also requires the device and clipboard queries
+to be denied before enabling the button.
+
 ## Small-file policy
 
 Only the controlled primary HTTP(S) document may request a transfer within

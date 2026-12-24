@@ -46,6 +46,8 @@ struct BrowserState {
   bool loading = false;
   int claim = 0;
   std::vector<Tab> tabs;
+  std::string permission_origin;
+  std::string permission_token;
 };
 
 struct FileMessage {

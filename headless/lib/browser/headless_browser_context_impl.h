@@ -75,6 +75,9 @@ class HEADLESS_EXPORT HeadlessBrowserContextImpl final
   content::PushMessagingService* GetPushMessagingService() override;
   content::StorageNotificationService* GetStorageNotificationService() override;
   content::SSLHostStateDelegate* GetSSLHostStateDelegate() override;
+  // Install before creating the first WebContents.
+  void SetPermissionControllerDelegate(
+      std::unique_ptr<content::PermissionControllerDelegate> delegate);
   content::PermissionControllerDelegate* GetPermissionControllerDelegate()
       override;
   content::ClientHintsControllerDelegate* GetClientHintsControllerDelegate()

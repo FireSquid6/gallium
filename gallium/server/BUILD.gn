@@ -66,6 +66,8 @@ executable("gallium_server") {
     "//headless:headless_shell_lib",
     "//mojo/public/cpp/bindings",
     "//net",
+    "//services/network/public/cpp:is_potentially_trustworthy",
+    "//services/network/public/mojom:mojom_permissions_policy_shared_cpp_sources",
     "//skia",
     "//skia:bridge_rust_side",
     "//skia:skia_core_public_headers",

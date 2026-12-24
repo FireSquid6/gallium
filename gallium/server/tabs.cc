@@ -23,12 +23,14 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
+#include "base/unguessable_token.h"
 #include "components/input/render_input_router.h"
 #include "content/browser/renderer_host/render_widget_host_impl.h"  // nogncheck
 #include "content/browser/renderer_host/render_widget_host_view_base.h"  // nogncheck
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
+#include "content/public/browser/permission_request_description.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/render_widget_host.h"
@@ -39,8 +41,12 @@
 #include "gallium/server/files.h"
 #include "gallium/server/input.h"
 #include "headless/lib/browser/headless_browser_context_impl.h"
+#include "headless/lib/browser/headless_permission_manager.h"
 #include "headless/lib/browser/headless_web_contents_impl.h"
 #include "headless/public/headless_browser_context.h"
+#include "services/network/public/cpp/is_potentially_trustworthy.h"
+#include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-shared.h"
+#include "third_party/blink/public/common/permissions/permission_utils.h"
 #include "ui/base/clipboard/scoped_clipboard_writer.h"
 #include "url/gurl.h"
 
@@ -110,6 +116,10 @@ struct Capture {
   int video_layer;
 };
 
+using Status = blink::mojom::PermissionStatus;
+using PermissionReply =
+    base::OnceCallback<void(const std::vector<content::PermissionResult>&)>;
+
 class Tab final : public content::WebContentsObserver {
  public:
   Tab(Session& session, content::WebContents* contents)
@@ -135,6 +145,15 @@ class Tab final : public content::WebContentsObserver {
   void Copy(const Client& client, int intent, bool cut);
   void Release(const Client& client);
 
+  Status PermissionStatus(Host* frame) const;
+  void RequestPermission(Host* frame, PermissionReply reply);
+  void AnswerPermission(const base::DictValue& command);
+  void ResetPermission();
+  void CancelPrompts() {
+    files.Cancel();
+    ResetPermission();
+  }
+
   Files files;
   const int view = ++g_next_view;
   std::weak_ptr<Attachment> controller;
@@ -154,7 +173,7 @@ class Tab final : public content::WebContentsObserver {
   void DidStopLoading() override;
   void DidStartNavigation(content::NavigationHandle* navigation) override {
     if (navigation->IsInPrimaryMainFrame()) {
-      files.Cancel();
+      CancelPrompts();
     }
   }
   void DidFinishNavigation(content::NavigationHandle*) override;
@@ -172,6 +191,13 @@ class Tab final : public content::WebContentsObserver {
   void OnTextCopiedToClipboard(content::RenderFrameHost* frame,
                                const std::u16string& text) override;
 
+  void ResolvePermission(Status decision);
+  Status decision_ = Status::ASK;
+  std::optional<blink::DocumentToken> permission_document_;
+  std::string permission_token_;
+  PermissionReply permission_reply_;
+  base::OneShotTimer permission_timer_;
+  base::TimeTicks permission_gesture_;
   const base::raw_ref<Session> session_;
   std::map<content::GlobalRenderFrameHostId, Capture> captures_;
   std::shared_ptr<const Frame> latest_;
@@ -242,6 +268,159 @@ auto& Sessions() {
   return *sessions;
 }
 
+Tab* PrimaryTab(Host* frame) {
+  for (auto& [id, session] : Sessions()) {
+    for (auto& [view, tab] : session.tabs) {
+      if (tab->web_contents()->GetPrimaryMainFrame() == frame) {
+        return tab.get();
+      }
+    }
+  }
+  return nullptr;
+}
+
+class Permissions final : public headless::HeadlessPermissionManager {
+ public:
+  void RequestPermissionsFromCurrentDocument(
+      Host* frame,
+      const content::PermissionRequestDescription& request,
+      PermissionReply reply) override {
+    if (request.permissions.size() == 1 && request.user_gesture &&
+        !request.embedded_permission_request_descriptor &&
+        IsWindowManagement(request.permissions.front())) {
+      if (auto* tab = PrimaryTab(frame)) {
+        tab->RequestPermission(frame, std::move(reply));
+        return;
+      }
+    }
+    std::move(reply).Run(std::vector<content::PermissionResult>(
+        request.permissions.size(), content::PermissionResult(Status::DENIED)));
+  }
+
+  content::PermissionResult GetPermissionResultForCurrentDocument(
+      const blink::mojom::PermissionDescriptorPtr& descriptor,
+      Host* frame,
+      bool include_device) override {
+    if (IsWindowManagement(descriptor)) {
+      auto* tab = PrimaryTab(frame);
+      return content::PermissionResult(tab ? tab->PermissionStatus(frame)
+                                           : Status::DENIED);
+    }
+    // Preserve headless GPU behavior, but do not advertise unavailable prompts.
+    if (descriptor && blink::PermissionDescriptorToPermissionType(descriptor) ==
+                          blink::PermissionType::GPU) {
+      return HeadlessPermissionManager::GetPermissionResultForCurrentDocument(
+          descriptor, frame, include_device);
+    }
+    return content::PermissionResult(Status::DENIED);
+  }
+
+  void ResetPermission(blink::PermissionType type,
+                       const GURL& requesting,
+                       const GURL& embedding) override {
+    if (type != blink::PermissionType::WINDOW_MANAGEMENT ||
+        requesting != embedding) {
+      return;
+    }
+    for (auto& [id, session] : Sessions()) {
+      for (auto& [view, tab] : session.tabs) {
+        if (tab->web_contents()
+                ->GetPrimaryMainFrame()
+                ->GetLastCommittedOrigin()
+                .GetURL() == requesting) {
+          tab->ResetPermission();
+        }
+      }
+    }
+  }
+
+ private:
+  static bool IsWindowManagement(
+      const blink::mojom::PermissionDescriptorPtr& descriptor) {
+    return descriptor && !descriptor->extension &&
+           blink::PermissionDescriptorToPermissionType(descriptor) ==
+               blink::PermissionType::WINDOW_MANAGEMENT;
+  }
+};
+
+Status Tab::PermissionStatus(Host* frame) const {
+  auto owner = controller.lock();
+  const auto& origin = frame->GetLastCommittedOrigin();
+  if (!owner || owner->closed || owner->view != view ||
+      !Directory().Current(owner->reconnect_id, owner->generation) ||
+      !frame->IsActive() || !frame->IsRenderFrameLive() ||
+      !origin.GetURL().SchemeIsHTTPOrHTTPS() ||
+      !origin.IsSameOriginWith(web_contents()->GetVisibleURL()) ||
+      web_contents()->GetVisibleURL().spec().size() > kMaxUrl ||
+      !network::IsOriginPotentiallyTrustworthy(origin) ||
+      !frame->IsFeatureEnabled(
+          network::mojom::PermissionsPolicyFeature::kWindowManagement)) {
+    return Status::DENIED;
+  }
+  return permission_document_ == frame->GetDocumentToken() ? decision_
+                                                           : Status::ASK;
+}
+
+void Tab::RequestPermission(Host* frame, PermissionReply reply) {
+  Status status = PermissionStatus(frame);
+  if (status != Status::ASK || permission_reply_ ||
+      permission_gesture_ <= base::TimeTicks::Now() ||
+      web_contents()->GetFocusedFrame() != frame ||
+      web_contents()->GetController().GetPendingEntry() ||
+      !frame->ConsumeTransientUserActivation()) {
+    std::move(reply).Run({content::PermissionResult(
+        status == Status::GRANTED ? status : Status::DENIED)});
+    return;
+  }
+  permission_gesture_ = {};
+  permission_document_ = frame->GetDocumentToken();
+  permission_reply_ = std::move(reply);
+  permission_token_ = base::UnguessableToken::Create().ToString();
+  permission_timer_.Start(FROM_HERE, base::Seconds(30), this,
+                          &Tab::ResetPermission);
+  State(controller.lock());
+}
+
+void Tab::AnswerPermission(const base::DictValue& command) {
+  auto* token = command.FindString("token");
+  auto* action = command.FindString("action");
+  auto* frame = web_contents()->GetPrimaryMainFrame();
+  if (!permission_reply_ || !token || *token != permission_token_) {
+    return;
+  }
+  if (command.size() != 5 || !action ||
+      (*action != "allow" && *action != "deny") ||
+      permission_timer_.desired_run_time() <= base::TimeTicks::Now() ||
+      PermissionStatus(frame) != Status::ASK ||
+      permission_document_ != frame->GetDocumentToken() ||
+      web_contents()->GetFocusedFrame() != frame ||
+      web_contents()->GetController().GetPendingEntry()) {
+    ResetPermission();
+    return;
+  }
+  ResolvePermission(*action == "allow" ? Status::GRANTED : Status::DENIED);
+}
+
+void Tab::ResolvePermission(Status decision) {
+  permission_timer_.Stop();
+  permission_token_.clear();
+  decision_ = decision;
+  if (auto reply = std::move(permission_reply_)) {
+    auto owner = controller.lock();
+    if (owner && !owner->closed && owner->view == view &&
+        !web_contents()->IsBeingDestroyed()) {
+      State(owner);
+    }
+    std::move(reply).Run({content::PermissionResult(decision)});
+  }
+}
+
+void Tab::ResetPermission() {
+  permission_gesture_ = {};
+  permission_document_.reset();
+  ResolvePermission(Status::ASK);
+}
+
 void Session::ShowList(const Client& client) {
   client->view = 0;
   Directory().Remember(client->reconnect_id, client->generation, 0);
@@ -275,18 +454,26 @@ void Tab::State(const Client& client) {
   auto& contents = *web_contents();
   auto& history = contents.GetController();
   const auto& url = contents.GetVisibleURL().spec();
-  auto state = base::WriteJson(
-      base::DictValue()
-          .Set("kind", "state")
-          .Set("view", view)
-          .Set("url", url.size() <= kMaxUrl ? url : "")
-          .Set("title", Title())
-          .Set("tabs", session_->TabList())
-          .Set("back", history.CanGoBack())
-          .Set("forward", history.CanGoForward())
-          .Set("loading", contents.IsLoading())
-          .Set("control", controller.lock() == client)
-          .Set("claim", controller.lock() == client ? claim : 0));
+  auto fields = base::DictValue()
+                    .Set("kind", "state")
+                    .Set("view", view)
+                    .Set("url", url.size() <= kMaxUrl ? url : "")
+                    .Set("title", Title())
+                    .Set("tabs", session_->TabList())
+                    .Set("back", history.CanGoBack())
+                    .Set("forward", history.CanGoForward())
+                    .Set("loading", contents.IsLoading())
+                    .Set("control", controller.lock() == client)
+                    .Set("claim", controller.lock() == client ? claim : 0);
+  if (permission_reply_ && controller.lock() == client) {
+    fields.Set("windowManagement",
+               base::DictValue()
+                   .Set("origin", contents.GetPrimaryMainFrame()
+                                      ->GetLastCommittedOrigin()
+                                      .Serialize())
+                   .Set("token", permission_token_));
+  }
+  auto state = base::WriteJson(fields);
   LOG(INFO) << "gallium state view=" << view
             << " loading=" << contents.IsLoading()
             << " tabs=" << session_->tabs.size();
@@ -336,7 +523,7 @@ void Tab::Select(const Client& client, bool claim_if_free) {
   Directory().Remember(client->reconnect_id, client->generation, view);
   if (controller.lock() == client) {
     CancelInput();
-    files.Cancel();
+    CancelPrompts();
     ++claim;
     LOG(INFO) << "gallium control view=" << view << " claim=" << claim;
     web_contents()->Focus();
@@ -483,6 +670,9 @@ void Tab::Finish(Host* target, gfx::PointF point) {
     auto* type = command.FindString("type");
     if (type && *type == "down" && (*op == "mouse" || *op == "key")) {
       files.Arm(owner, claim, target);
+      permission_gesture_ = target == web_contents()->GetPrimaryMainFrame()
+                                ? base::TimeTicks::Now() + base::Seconds(5)
+                                : base::TimeTicks();
     }
     input_.Forward(*web_contents(), *target, point, command);
   }
@@ -494,7 +684,7 @@ void Tab::Finish(Host* target, gfx::PointF point) {
 
 void Tab::Release(const Client& client) {
   if (controller.lock() == client) {
-    files.Cancel();
+    CancelPrompts();
     controller.reset();
     CancelInput();
     LOG(INFO) << "gallium release view=" << view << " claim=" << claim;
@@ -632,6 +822,7 @@ void Tab::DidFinishNavigation(content::NavigationHandle* navigation) {
     generation_ = 0;
     CancelInput();
     if (navigation->IsInPrimaryMainFrame()) {
+      ResetPermission();
       files.NewDocument();
       captures_.clear();
     } else {
@@ -645,6 +836,7 @@ void Tab::TitleWasSet(content::NavigationEntry*) {
   session_->Notify();
 }
 void Tab::PrimaryMainFrameRenderProcessGone(base::TerminationStatus) {
+  ResetPermission();
   files.NewDocument();
   intent_ = 0;
   captures_.clear();
@@ -652,6 +844,7 @@ void Tab::PrimaryMainFrameRenderProcessGone(base::TerminationStatus) {
 }
 
 void Tab::WebContentsDestroyed() {
+  ResetPermission();
   auto& session = *session_;
   auto dying = session.tabs.extract(view);
   if (session.tabs.empty()) {
@@ -702,7 +895,7 @@ void Tab::DidOpenRequestedURL(content::WebContents* child,
             auto& tab = session.Add(child.get());
             auto client = session.tabs.at(opener)->controller.lock();
             if (client && client->view == opener && !client->closed) {
-              session.tabs.at(opener)->files.Cancel();
+              session.tabs.at(opener)->CancelPrompts();
               session.tabs.at(opener)->CancelInput();
               tab.Select(client);
             }
@@ -776,18 +969,12 @@ void Attachment::Wake() {
 
 void StartTabs(headless::HeadlessBrowserContext* context) {
   g_context = context;
-  Files::Install(
-      headless::HeadlessBrowserContextImpl::From(context),
-      [](Host* frame) -> Files* {
-        for (auto& [id, session] : Sessions()) {
-          for (auto& [view, tab] : session.tabs) {
-            if (tab->web_contents()->GetPrimaryMainFrame() == frame) {
-              return &tab->files;
-            }
-          }
-        }
-        return nullptr;
-      });
+  auto* profile = headless::HeadlessBrowserContextImpl::From(context);
+  profile->SetPermissionControllerDelegate(std::make_unique<Permissions>());
+  Files::Install(profile, [](Host* frame) -> Files* {
+    auto* tab = PrimaryTab(frame);
+    return tab ? &tab->files : nullptr;
+  });
 }
 
 void Attach(Client client) {
@@ -879,7 +1066,7 @@ void Dispatch(Client client, base::DictValue command) {
     if (auto* added = session.NewTab()) {
       if (client->view &&
           session.tabs.at(client->view)->controller.lock() == client) {
-        session.tabs.at(client->view)->files.Cancel();
+        session.tabs.at(client->view)->CancelPrompts();
         session.tabs.at(client->view)->CancelInput();
       }
       added->Select(client);
@@ -897,7 +1084,7 @@ void Dispatch(Client client, base::DictValue command) {
     if (target != session.tabs.end() && target->first != client->view) {
       if (client->view &&
           session.tabs.at(client->view)->controller.lock() == client) {
-        session.tabs.at(client->view)->files.Cancel();
+        session.tabs.at(client->view)->CancelPrompts();
         session.tabs.at(client->view)->CancelInput();
       }
       target->second->Select(client);
@@ -910,6 +1097,9 @@ void Dispatch(Client client, base::DictValue command) {
   }
   auto& tab = *session.tabs.at(client->view);
   if (*op == "reset") {
+    if (tab.controller.lock() == client) {
+      tab.ResetPermission();
+    }
     tab.Refresh();
     tab.Render(client, true);
     return;
@@ -924,6 +1114,10 @@ void Dispatch(Client client, base::DictValue command) {
     return;
   }
   if (owner != client || command.FindInt("claim") != tab.claim) {
+    return;
+  }
+  if (*op == "permission") {
+    tab.AnswerPermission(command);
     return;
   }
   if (*op == "file") {

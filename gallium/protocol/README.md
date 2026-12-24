@@ -108,6 +108,17 @@ dispatch. Drop stale commands even if the same attachment regains control.
   printable `text` or CR on press, `mods`). Modifiers are Blink WebInputEvent
   bits, including held mouse buttons.
 
+### Window management permission
+
+Only the controlling attachment's `state` can contain `windowManagement`:
+`{"origin":"https://example.org","token":"…"}`. The origin is the browser's
+serialized primary document origin; the token is a fresh 128-bit intent (32
+uppercase hex digits). Absence removes the prompt. There is one pending
+request per tab. The only response is `op: "permission"` with current `view`,
+`claim`, `token` and `action` (`allow`, `deny`, `dismiss`). The browser
+rechecks ownership, document and deadline before accepting a decision. No
+client-supplied origin, permission type or persistent grant is accepted.
+
 ### Small-file exchange
 
 A `kind: "file"` snapshot or `op: "file"` command always includes the
