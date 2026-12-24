@@ -120,6 +120,47 @@ TEST(SnapshotTest, ClipsAndStrokesEvenOddConics) {
   EXPECT_EQ(page->bitmap.getColor(20, 41), SK_ColorGREEN);
 }
 
+TEST(SnapshotTest, ClipsInTargetSpaceAndIsolatesTransformedChildren) {
+  constexpr std::string_view corner =
+      R"(["path",[["M",10,30],["K",10,10,30,10,0.70710678],["L",50,10],)"
+      R"(["L",50,40],["L",10,40],["Z"]]])";
+  auto ops =
+      base::StrCat({R"(["save"],["clipPath",)", Id(corner), R"(,false,true],
+        ["matrix",1,0,0,1,10,10],)",
+                    kRed, R"(,["restore"],
+        ["matrix",2,0,0,2,60,10],["clip",0,0,20,20],["layer",0.5,3],
+        ["save"],["clip",0,0,12,20],["matrix",1,0,0,1,3,0],)",
+                    kRed,
+                    R"(,["restore"],["save"],["matrix",1,0,0,1,8,8],
+        ["rect",0,0,20,20,"ff0000ff"],["restore"],["restore"])"});
+  auto page =
+      RenderStream().Apply(Full(ops, base::StrCat({Id(corner), ":", corner})));
+  ASSERT_TRUE(page.has_value());
+  EXPECT_EQ(page->bitmap.getColor(11, 11), SK_ColorWHITE);
+  EXPECT_EQ(page->bitmap.getColor(15, 30), SK_ColorRED);
+  EXPECT_EQ(page->bitmap.getColor(52, 30), SK_ColorWHITE);
+  EXPECT_EQ(page->bitmap.getColor(64, 15), SK_ColorWHITE);
+  EXPECT_NEAR(SkColorGetG(page->bitmap.getColor(70, 15)), 127, 1);
+  EXPECT_EQ(page->bitmap.getColor(86, 15), SK_ColorWHITE);
+  EXPECT_EQ(page->bitmap.getColor(80, 30), page->bitmap.getColor(90, 30));
+  EXPECT_EQ(SkColorGetB(page->bitmap.getColor(80, 30)), 255u);
+  EXPECT_NEAR(SkColorGetR(page->bitmap.getColor(80, 30)), 127, 1);
+  EXPECT_EQ(page->bitmap.getColor(101, 30), SK_ColorWHITE);
+}
+
+TEST(SnapshotTest, InvertsOnlyTheIsolatedSourceWithoutChangingAlpha) {
+  auto page = RenderStream().Apply(Full(
+      R"(["rect",0,0,80,80,"ff000000"],["invert"],
+      ["rect",0,0,20,20,"80ff0000"],["restore"])"));
+  ASSERT_TRUE(page.has_value());
+  EXPECT_EQ(page->bitmap.getColor(10, 10), 0xff008080u);
+  EXPECT_EQ(page->bitmap.getColor(30, 10), SK_ColorBLACK);
+  for (auto ops : {R"(["invert",0],["restore"])", R"(["invert"])",
+                   R"(["invert"],["protected-image",0,0,1,1],["restore"])"}) {
+    EXPECT_EQ(RenderStream().Apply(Full(ops)).error(), PageError::kInvalid);
+  }
+}
+
 TEST(SnapshotTest, CompositesMaskedLayersWithGroupAlpha) {
   auto ops = base::StrCat(
       {R"(["layer",0.5,3],)", kRed, ",", kRed,

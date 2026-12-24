@@ -138,7 +138,9 @@ renderable update must reset. Invalid updates close the connection.
   SkPaint fill/stroke (0/1), cap/join (0–2), width and miter in [0,128].
   `["clipPath",ID,difference,antialias]` uses booleans. `["layer",alpha,blend]`
   saves an isolated group until restore. Blend is SrcOver (3) or DstIn (6);
-  only isolated groups also support Multiply (24).
+  only isolated groups also support Multiply (24). `["invert"]` starts an
+  isolated SrcOver group with unit opacity and RGB inversion on restore;
+  alpha is unchanged. It accepts no parameters or placeholders.
   `["shadow",ID,ARGBhex,sigma]` draws a filled path with normal blur (0–48).
   `["linear",x,y,w,h,x0,y0,x1,y1,tile,premul,stops]` fills a rectangle with
   a linear gradient, SkTileMode 0–3, boolean premultiplication and 2–32

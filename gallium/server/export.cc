@@ -23,8 +23,10 @@
 #include "base/values.h"
 #include "cc/layers/painted_scrollbar_layer_impl.h"
 #include "cc/layers/picture_layer_impl.h"
+#include "cc/layers/render_surface_impl.h"
 #include "cc/paint/display_item_list.h"
 #include "cc/paint/draw_looper.h"
+#include "cc/paint/paint_filter.h"
 #include "cc/paint/paint_op.h"
 #include "cc/paint/paint_op_buffer_iterator.h"
 #include "cc/paint/paint_shader.h"
@@ -38,10 +40,12 @@
 #include "mojo/public/cpp/bindings/shared_remote.h"
 #include "third_party/skia/include/core/SkBlurTypes.h"
 #include "third_party/skia/include/core/SkColorFilter.h"
+#include "third_party/skia/include/core/SkImageFilter.h"
 #include "third_party/skia/include/core/SkPath.h"
 #include "third_party/skia/include/core/SkPathBuilder.h"
 #include "third_party/skia/include/core/SkPixmap.h"
 #include "third_party/skia/include/utils/SkNoDrawCanvas.h"
+#include "ui/gfx/geometry/skia_conversions.h"
 #include "third_party/skia/src/core/SkMaskFilterBase.h"  // nogncheck
 #include "third_party/skia/src/shaders/SkShaderBase.h"   // nogncheck
 // Pinned Skia: the public Iter does not distinguish horizontal from full
@@ -62,6 +66,9 @@ struct Layer {
   gfx::Rect visible;
   gfx::Rect thumb;
   SkColor thumb_color = SK_ColorGRAY;
+  SkRRect mask = SkRRect::MakeEmpty();
+  std::vector<Layer> children = {};
+  cc::ScrollOffsetMap scroll_offsets = {};
 };
 
 struct Commit {
@@ -80,6 +87,8 @@ Commit Capture(cc::LayerTreeImpl& tree) {
                 tree.background_color().toSkColor(),
                 {}};
   size_t paint_bytes = 0;
+  size_t count = 0;
+  const cc::RenderSurfaceImpl* group = nullptr;
   for (auto* layer : tree) {
     if (!layer->draws_content() ||
         !layer->contributes_to_drawn_render_surface()) {
@@ -87,36 +96,83 @@ Commit Capture(cc::LayerTreeImpl& tree) {
     }
     const auto& effect =
         tree.property_trees()->effect_tree().Node(layer->effect_tree_index());
-    const bool masked = !layer->draw_properties().mask_filter_info.IsEmpty();
-    const bool root = layer->render_target() == tree.RootRenderSurface();
-    const bool flat = layer->ScreenSpaceTransform().Is2dTransform();
-    if (commit.layers.size() >= 128 ||
-        effect.blend_mode != SkBlendMode::kSrcOver || masked || !root ||
-        !flat) {
+    const auto& mask = layer->draw_properties().mask_filter_info;
+    const bool masked = !mask.IsEmpty();
+    const auto* target = layer->render_target();
+    if (!target) {
+      commit.supported = false;
+      break;
+    }
+    const bool root = target == tree.RootRenderSurface();
+    const auto transform =
+        root ? layer->ScreenSpaceTransform() : layer->DrawTransform();
+    const bool flat = transform.Is2dTransform();
+    if (++count > 128 || effect.blend_mode != SkBlendMode::kSrcOver || !flat ||
+        (masked &&
+         (!root || mask.HasGradientMask() || !mask.HasRoundedCorners() ||
+          layer->GetLayerType() != cc::mojom::LayerType::kSolidColor))) {
       LOG(ERROR) << "gallium unsupported layer count=" << commit.layers.size()
                  << " blend=" << static_cast<int>(effect.blend_mode)
                  << " mask=" << masked << " root=" << root << " 2d=" << flat;
       commit.supported = false;
       break;
     }
+    // Only one contiguous opacity surface directly under the root.
+    if (!root && group &&
+        (target != group || commit.layers.back().children.empty())) {
+      commit.supported = false;
+      break;
+    }
+    if (!root && !group) {
+      const auto reason = target->OwningEffectNode()->render_surface_reason;
+      if (target->render_target() != tree.RootRenderSurface() ||
+          (reason != cc::RenderSurfaceReason::kOpacity &&
+           reason != cc::RenderSurfaceReason::kOpacityAnimation) ||
+          target->BlendMode() != SkBlendMode::kSrcOver ||
+          !target->Filters().IsEmpty() ||
+          !target->BackdropFilters().IsEmpty() ||
+          !target->mask_filter_info().IsEmpty() ||
+          !target->draw_transform().Is2dTransform()) {
+        LOG(ERROR) << "gallium unsupported render surface reason="
+                   << static_cast<int>(reason);
+        commit.supported = false;
+        break;
+      }
+      group = target;
+      commit.layers.push_back(
+          {layer->id(),
+           target->draw_opacity(),
+           target->draw_transform(),
+           target->is_clipped() ? target->clip_rect() : commit.viewport,
+           {},
+           SK_ColorTRANSPARENT,
+           nullptr,
+           target->content_rect(),
+           {}});
+    }
+    const gfx::Rect target_bounds =
+        root ? commit.viewport : target->content_rect();
     Layer item{layer->id(),
                layer->draw_opacity(),
-               layer->ScreenSpaceTransform(),
-               layer->is_clipped() ? layer->clip_rect() : commit.viewport,
+               transform,
+               layer->is_clipped() ? layer->clip_rect() : target_bounds,
                layer->bounds(),
                layer->background_color().toSkColor(),
                nullptr,
                layer->visible_layer_rect(),
                {}};
     if (layer->GetLayerType() == cc::mojom::LayerType::kPicture) {
-      auto* source =
-          static_cast<cc::PictureLayerImpl*>(layer)->GetRasterSource();
+      auto* picture = static_cast<cc::PictureLayerImpl*>(layer);
+      auto* source = picture->GetRasterSource();
       if (!source || source->recording_scale_factor() != 1 ||
           !source->GetDisplayItemList()) {
         commit.supported = false;
         break;
       }
       item.display = source->GetDisplayItemList();
+      if (!item.display->raster_inducing_scrolls().empty()) {
+        item.scroll_offsets = picture->GetRasterInducingValues().scroll_offsets;
+      }
       paint_bytes += item.display->BytesUsed();
       if (paint_bytes > 8 * 1024 * 1024) {
         commit.supported = false;
@@ -138,7 +194,12 @@ Commit Capture(cc::LayerTreeImpl& tree) {
       commit.supported = false;
       break;
     }
-    commit.layers.push_back(std::move(item));
+    if (root) {
+      item.mask = static_cast<SkRRect>(mask.rounded_corner_bounds());
+      commit.layers.push_back(std::move(item));
+    } else {
+      commit.layers.back().children.push_back(std::move(item));
+    }
   }
   return commit;
 }
@@ -194,28 +255,85 @@ class Encoder {
     // cc IDs are positive; reserve 1 for the document backdrop.
     AddLayer(1, view, gfx::Transform(), view.size(), 1);
     for (const Layer& layer : commit.layers) {
-      if (!layer.display) {
-        Rect(SkRect::MakeWH(layer.bounds.width(), layer.bounds.height()),
-             layer.color);
-        if (!layer.thumb.IsEmpty()) {
-          const auto& thumb = layer.thumb;
-          Rect(SkRect::MakeXYWH(thumb.x(), thumb.y(), thumb.width(),
-                                thumb.height()),
-               layer.thumb_color);
-        }
-      } else {
-        std::vector<size_t> offsets;
-        layer.display->SearchOpsByRect(layer.visible, &offsets);
-        if (!Record(cc::PaintOpBuffer::OffsetIterator(
-                        layer.display->paint_op_buffer(), offsets),
-                    0)) {
+      if (!layer.children.empty()) {
+        if (!Surface(layer)) {
           return false;
         }
+        AddLayer(layer.id + 1, layer.clip, gfx::Transform(), view.size(), 1);
+      } else if (!layer.mask.isEmpty()) {
+        // cc supplies rounded corners in target space, not local space.
+        if (!Clip(SkPath::RRect(layer.mask), SkClipOp::kIntersect, true) ||
+            !Matrix(gfx::TransformToFlattenedSkMatrix(layer.transform)) ||
+            !PaintLayer(layer)) {
+          return false;
+        }
+        AddLayer(layer.id + 1, layer.clip, gfx::Transform(), view.size(),
+                 layer.opacity);
+      } else {
+        if (!PaintLayer(layer)) {
+          return false;
+        }
+        AddLayer(layer.id + 1, layer.clip, layer.transform, layer.bounds,
+                 layer.opacity);
       }
-      AddLayer(layer.id + 1, layer.clip, layer.transform, layer.bounds,
-               layer.opacity);
       if (op_count_ > kMaxPaintOps) {
         LOG(ERROR) << "gallium unsupported total paint ops=" << op_count_;
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void ClipRect(const gfx::Rect& rect) {
+    ops_.Append(
+        Command("clip", rect.x(), rect.y(), rect.width(), rect.height()));
+  }
+
+  bool Surface(const Layer& surface) {
+    if (!Matrix(gfx::TransformToFlattenedSkMatrix(surface.transform))) {
+      return false;
+    }
+    ClipRect(surface.visible);
+    ops_.Append(Command("layer", surface.opacity,
+                        static_cast<int>(SkBlendMode::kSrcOver)));
+    for (const auto& child : surface.children) {
+      ops_.Append(Command("save"));
+      ClipRect(child.clip);
+      if (!Matrix(gfx::TransformToFlattenedSkMatrix(child.transform))) {
+        return false;
+      }
+      ClipRect(gfx::Rect(child.bounds));
+      // A destination blend in one child's paint must not affect its siblings.
+      ops_.Append(Command("layer", child.opacity,
+                          static_cast<int>(SkBlendMode::kSrcOver)));
+      ++layer_depth_;
+      if (!PaintLayer(child)) {
+        return false;
+      }
+      --layer_depth_;
+      ops_.Append(Command("restore"));
+      ops_.Append(Command("restore"));
+    }
+    ops_.Append(Command("restore"));
+    return true;
+  }
+
+  bool PaintLayer(const Layer& layer) {
+    if (!layer.display) {
+      Rect(SkRect::MakeWH(layer.bounds.width(), layer.bounds.height()),
+           layer.color);
+      if (!layer.thumb.IsEmpty()) {
+        const auto& thumb = layer.thumb;
+        Rect(SkRect::MakeXYWH(thumb.x(), thumb.y(), thumb.width(),
+                              thumb.height()),
+             layer.thumb_color);
+      }
+    } else {
+      std::vector<size_t> offsets;
+      layer.display->SearchOpsByRect(layer.visible, &offsets);
+      if (!Record(cc::PaintOpBuffer::OffsetIterator(
+                      layer.display->paint_op_buffer(), offsets),
+                  layer.scroll_offsets, 0)) {
         return false;
       }
     }
@@ -493,7 +611,9 @@ class Encoder {
   }
 
   template <typename Buffer>
-  bool Record(const Buffer& buffer, int depth) {
+  bool Record(const Buffer& buffer,
+              const cc::ScrollOffsetMap& offsets,
+              int depth) {
     if (depth > 16) {
       LOG(ERROR) << "gallium unsupported record depth";
       return false;
@@ -504,7 +624,7 @@ class Encoder {
                    << " ops=" << ops_.size();
         return false;
       }
-      if (!Paint(op, depth)) {
+      if (!Paint(op, offsets, depth)) {
         LOG(ERROR) << "gallium unsupported paint="
                    << cc::PaintOpTypeToString(op.GetType());
         return false;
@@ -597,7 +717,30 @@ class Encoder {
     return valid;
   }
 
-  bool Paint(const cc::PaintOp& op, int depth) {
+  bool IsInvert(const cc::PaintFlags& flags) {
+    const auto& filter = flags.getImageFilter();
+    if (flags.getBlendMode() != SkBlendMode::kSrcOver ||
+        flags.getAlphaf() != 1 ||
+        filter->type() != cc::PaintFilter::Type::kColorFilter ||
+        filter->GetCropRect() ||
+        static_cast<const cc::ColorFilterPaintFilter&>(*filter).input()) {
+      return false;
+    }
+    SkColorFilter* raw = nullptr;
+    auto paint = flags.ToSkPaint();
+    if (!paint.getImageFilter() ||
+        !paint.getImageFilter()->asAColorFilter(&raw)) {
+      return false;
+    }
+    sk_sp<SkColorFilter> color(raw);
+    std::array<float, 20> matrix;
+    return color && color->asAColorMatrix(matrix.data()) &&
+           matrix == kInvertRGB;
+  }
+
+  bool Paint(const cc::PaintOp& op,
+             const cc::ScrollOffsetMap& offsets,
+             int depth) {
     if (op.IsPaintOpWithFlags()) {
       const auto& flags = static_cast<const cc::PaintOpWithFlags&>(op).flags;
       // Blink clears an opaque document background with Src. With full
@@ -619,7 +762,9 @@ class Encoder {
           ((flags.getShader() || flags.getLooper()) &&
            (!shape || flags.getStyle() != cc::PaintFlags::kFill_Style ||
             flags.getBlendMode() != SkBlendMode::kSrcOver)) ||
-          flags.getColorFilter() || flags.getImageFilter() ||
+          flags.getColorFilter() ||
+          (flags.getImageFilter() &&
+           (op.GetType() != kSaveLayer || !IsInvert(flags))) ||
           (flags.getPathEffect() && op.GetType() != kDrawLine) ||
           (flags.getBlendMode() != SkBlendMode::kSrcOver && !opaque_rect &&
            !mask && !multiply_layer)) {
@@ -657,8 +802,13 @@ class Encoder {
       case kSaveLayer: {
         ++layer_depth_;
         const auto& flags = static_cast<const cc::SaveLayerOp&>(op).flags;
-        if (!mask_depth_ && flags.getBlendMode() != SkBlendMode::kSrcOver) {
+        if (!mask_depth_ && (flags.getImageFilter() ||
+                             flags.getBlendMode() != SkBlendMode::kSrcOver)) {
           mask_depth_ = layer_depth_;
+        }
+        if (flags.getImageFilter()) {
+          ops_.Append(Command("invert"));
+          break;
         }
         ops_.Append(Command("layer", flags.getAlphaf(),
                             static_cast<int>(flags.getBlendMode())));
@@ -701,12 +851,28 @@ class Encoder {
             Command("clip", rect.x(), rect.y(), rect.width(), rect.height()));
         break;
       }
+      case kDrawScrollingContents: {
+        const auto& draw = static_cast<const cc::DrawScrollingContentsOp&>(op);
+        auto offset = offsets.find(draw.scroll_element_id);
+        if (offset == offsets.end() || !draw.display_item_list) {
+          return false;
+        }
+        ops_.Append(Command("save"));
+        ops_.Append(Command("matrix", 1, 0, 0, 1, -offset->second.x(),
+                            -offset->second.y()));
+        if (!Record(draw.display_item_list->paint_op_buffer(), offsets,
+                    depth + 1)) {
+          return false;
+        }
+        ops_.Append(Command("restore"));
+        return true;
+      }
       case kDrawRecord: {
         const auto& draw = static_cast<const cc::DrawRecordOp&>(op);
         if (draw.local_ctm) {
           ops_.Append(Command("save"));
         }
-        if (!Record(draw.record, depth + 1)) {
+        if (!Record(draw.record, offsets, depth + 1)) {
           return false;
         }
         if (draw.local_ctm) {
@@ -806,7 +972,7 @@ class Encoder {
   size_t op_count_ = 0;
   // Save depth relative to the outermost active saveLayer, zero outside.
   size_t layer_depth_ = 0;
-  size_t mask_depth_ = 0;  // Outermost non-SrcOver group, including nested saves.
+  size_t mask_depth_ = 0;  // Outermost filtered or non-SrcOver group.
   size_t placeholders_ = 0;
   size_t records_ = 0;
   size_t verbs_ = 0;

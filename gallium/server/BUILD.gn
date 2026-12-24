@@ -46,6 +46,7 @@ executable("gallium_server") {
     "//ui/aura",
     "//ui/base/clipboard",
     "//ui/events:dom_keycode_converter",
+    "//ui/gfx/geometry:geometry_skia",
     "//url",
   ]
 }

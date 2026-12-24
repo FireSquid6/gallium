@@ -80,18 +80,21 @@ scheduler finishes the BeginFrame via its no-damage path.
 
 ## Contribution inventory
 
-This is a fixture subset. Only picture and solid-color contributions to the
-root render target are supported, with rectangular clips, affine transforms
-(including composed scroll offsets) and per-layer opacity. Nested render
-surfaces, masks, unsupported paint/shaders, GPU-backed images, animated
-images and non-picture types other than solid color fail visibly, not via a
+This is a fixture subset. Picture, solid-color and themed painted scrollbar
+contributions support rectangular clips, affine transforms (including realized
+scroll offsets) and per-layer opacity. A rounded-corner mask on a root-target
+solid is a target-space path clip. One contiguous, unfiltered SrcOver opacity
+surface under the root can group unmasked children. Its content clip and child
+transforms stay in surface space. Paint groups support exact RGB inversion,
+not arbitrary image filters. Other compositor masks or surfaces, unsupported
+paint/shaders, GPU-backed images and animated images fail visibly, not via a
 readback. In particular, an OOPIF contributes a `kSurface` referencing Viz
 content, not paint in the parent; the child renderer's export is not a
 replacement for that contribution. Browser routing matches the primary
 frame's process **and** the embed token from its Aura window's LocalSurfaceId
 to the cc tree's parent-assigned surface. Neither a shared process nor an
 identical cc source frame number can route paint to another tab. Accelerated canvas/WebGL can contribute
-`kTexture` or texture-backed paint; `kVideo`, UI resources, scrollbars,
+`kTexture` or texture-backed paint; `kVideo`, UI resources, other scrollbars,
 mirrors and view transitions also need separate representations. No Viz
 aggregation, remote resource handles or OOPIF stitching is implemented.
 Changes solely inside such external resources have no supported paint update.

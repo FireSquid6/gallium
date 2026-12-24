@@ -25,6 +25,7 @@
 #include "gallium/protocol/session.h"
 #include "third_party/skia/include/core/SkBlurTypes.h"
 #include "third_party/skia/include/core/SkCanvas.h"
+#include "third_party/skia/include/core/SkColorFilter.h"
 #include "third_party/skia/include/core/SkImage.h"
 #include "third_party/skia/include/core/SkMaskFilter.h"
 #include "third_party/skia/include/core/SkMatrix.h"
@@ -194,7 +195,8 @@ struct Replay {
     }
     canvas.saveLayer(nullptr, &paint);
     layer_depths.push_back(canvas.getSaveCount());
-    if (!mask_depth && paint.asBlendMode() != SkBlendMode::kSrcOver) {
+    if (!mask_depth && (paint.getColorFilter() ||
+                        paint.asBlendMode() != SkBlendMode::kSrcOver)) {
       mask_depth = canvas.getSaveCount();
     }
     return true;
@@ -347,6 +349,11 @@ bool Draw(SkCanvas& canvas,
     return Coordinates(op, matrix) && Transform(canvas, matrix);
   }
   SkPaint paint;
+  if (name == "invert" && op.size() == 1 &&
+      canvas.getSaveCount() - floor < kMaxSaveDepth) {
+    paint.setColorFilter(SkColorFilters::Matrix(kInvertRGB.data()));
+    return replay.SaveLayer(canvas, paint);
+  }
   if (name == "layer" && op.size() == 3) {
     double alpha = op[1].GetIfDouble().value_or(-1);
     if (!(alpha >= 0 && alpha <= 1) || !Blend(op[2], paint, /*layer=*/true) ||
