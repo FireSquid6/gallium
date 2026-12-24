@@ -73,6 +73,16 @@ the 1 MiB image budget. Canvas-bearing commits are encoded at most 30 times
 per second per renderer, with the latest pending draw replacing older work.
 Tainted, missing and unrecognized texture contributions fail visibly.
 
+For [silent local VP8](../fixtures/media-rendering/README.md#gallium-video-check),
+the player supplies an immutable image only to its own surface layer. An
+independent one-shot frame notification coalesces updates; the main sequence
+samples at most once per 1/30 second during playback and requests a commit
+without a page repaint. Only same-origin, unredirected loopback HTTP(S) URL
+loads with no audio track, explicit clear libvpx decoding and unprotected
+owned I420 CPU frames qualify. The coded size is limited to 1024 per axis
+and 262144 pixels. These images share the canvas budgets above. Missing or
+revoked bridge images fail visibly, never as child-frame slots or Viz readback.
+
 ## Retention and backpressure
 
 - One replacing pending capture per surface (32 pending per renderer), plus
@@ -105,7 +115,7 @@ solid is a target-space path clip. One contiguous, unfiltered SrcOver opacity
 surface under the root can group unmasked children. Its content clip and child
 transforms stay in surface space. Paint groups support exact RGB inversion,
 not arbitrary image filters. Other compositor masks or surfaces, unsupported
-paint/shaders, GPU-backed images and video images fail visibly, not via a
+paint/shaders, GPU-backed images and generic video paint fail visibly, not via a
 readback. In particular, an OOPIF contributes a `kSurface` referencing Viz
 content, not paint in the parent; the child renderer's export is not a
 replacement for that contribution. Browser routing matches the primary

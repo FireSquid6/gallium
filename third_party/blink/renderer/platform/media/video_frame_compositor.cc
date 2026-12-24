@@ -299,6 +299,11 @@ void VideoFrameCompositor::SetOnNewProcessedFrameCallback(
   new_processed_frame_cb_ = std::move(cb);
 }
 
+void VideoFrameCompositor::SetVideoExportCallback(base::OnceClosure callback) {
+  base::AutoLock lock(current_frame_lock_);
+  video_export_cb_ = std::move(callback);
+}
+
 void VideoFrameCompositor::SetOnFramePresentedCallback(
     OnNewFramePresentedCB present_cb) {
   base::AutoLock lock(current_frame_lock_);
@@ -379,6 +384,7 @@ bool VideoFrameCompositor::ProcessNewFrame(
   // Copy to a local variable to avoid potential deadlock when executing the
   // callback.
   OnNewFramePresentedCB frame_presented_cb;
+  base::OnceClosure video_export_cb;
   {
     base::AutoLock lock(current_frame_lock_);
 
@@ -388,6 +394,11 @@ bool VideoFrameCompositor::ProcessNewFrame(
 
     SetCurrentFrame_Locked(std::move(frame), presentation_time);
     frame_presented_cb = std::move(new_presented_frame_cb_);
+    video_export_cb = std::move(video_export_cb_);
+  }
+
+  if (video_export_cb) {
+    std::move(video_export_cb).Run();
   }
 
   if (new_processed_frame_cb_) {

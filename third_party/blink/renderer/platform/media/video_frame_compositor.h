@@ -145,6 +145,9 @@ class PLATFORM_EXPORT VideoFrameCompositor : public media::VideoRendererSink,
 
   virtual void SetOnFramePresentedCallback(OnNewFramePresentedCB present_cb);
 
+  // Independent of the page's requestVideoFrameCallback and first-frame signal.
+  void SetVideoExportCallback(base::OnceClosure callback);
+
   // Gets the metadata for the last frame that was presented to the compositor.
   // Used to populate the VideoFrameCallbackMetadata of
   // video.requestVideoFrameCallback callbacks. See
@@ -257,6 +260,7 @@ class PLATFORM_EXPORT VideoFrameCompositor : public media::VideoRendererSink,
   // Callback used to satisfy video.rVFC requests.
   // Set on the main thread, fired on the compositor thread.
   OnNewFramePresentedCB new_presented_frame_cb_ GUARDED_BY(current_frame_lock_);
+  base::OnceClosure video_export_cb_ GUARDED_BY(current_frame_lock_);
 
   // Set on the compositor thread, but also read on the media thread. Lock is
   // not used when reading |current_frame_| on the compositor thread.

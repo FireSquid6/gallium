@@ -15,6 +15,7 @@ include_rules = [
   "+base/threading/thread.h",
   "+cc/base",
   "+cc/layers",
+  "+cc/trees/layer_tree_export.h",
   "+components/viz/common",
   "+media/audio/null_audio_sink.h",
   "+media/base",

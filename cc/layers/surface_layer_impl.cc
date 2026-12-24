@@ -148,6 +148,7 @@ void SurfaceLayerImpl::CopyPropertiesTo(LayerImpl* layer) const {
   layer_impl->SetStretchContentToFillBounds(stretch_content_to_fill_bounds_);
   layer_impl->SetSurfaceHitTestable(surface_hit_testable_);
   layer_impl->SetHasPointerEventsNone(has_pointer_events_none_);
+  layer_impl->SetVideoExport(video_export_);
   layer_impl->SetIsReflection(is_reflection_);
   layer_impl->SetOverrideChildPaintFlags(override_child_paint_flags_);
 }

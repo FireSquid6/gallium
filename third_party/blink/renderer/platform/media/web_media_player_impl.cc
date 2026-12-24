@@ -36,6 +36,7 @@
 #include "base/trace_event/memory_dump_manager.h"
 #include "base/trace_event/trace_event.h"
 #include "build/build_config.h"
+#include "cc/trees/layer_tree_export.h"
 #include "components/viz/common/gpu/raster_context_provider.h"
 #include "media/audio/null_audio_sink.h"
 #include "media/base/audio_renderer_sink.h"
@@ -60,6 +61,7 @@
 #include "media/filters/ffmpeg_demuxer.h"
 #include "media/filters/memory_data_source.h"
 #include "media/filters/pipeline_controller.h"
+#include "media/gfx/paint_canvas_video_renderer.h"
 #include "media/media_buildflags.h"
 #include "media/mojo/mojom/media_metrics_provider.mojom-blink.h"
 #include "media/mojo/mojom/media_types.mojom-blink.h"
@@ -69,9 +71,11 @@
 #include "mojo/public/cpp/bindings/pending_receiver.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "net/base/data_url.h"
+#include "net/base/url_util.h"
 #include "net/http/http_request_headers.h"
 #include "net/url_request/url_request_job.h"
 #include "services/device/public/mojom/battery_monitor.mojom-blink.h"
+#include "skia/ext/skia_utils_base.h"
 #include "third_party/blink/public/common/thread_safe_browser_interface_broker_proxy.h"
 #include "third_party/blink/public/platform/cross_variant_mojo_util.h"
 #include "third_party/blink/public/platform/web_audio_source_provider_impl.h"
@@ -107,6 +111,8 @@
 #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
 #include "third_party/blink/renderer/platform/wtf/functional.h"
 #include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
+#include "third_party/skia/include/core/SkData.h"
+#include "third_party/skia/include/core/SkImage.h"
 #include "ui/gfx/geometry/size.h"
 #include "url/gurl.h"
 #include "url/origin.h"
@@ -650,6 +656,7 @@ void WebMediaPlayerImpl::Shutdown() {
   DVLOG(1) << __func__;
   DCHECK(main_task_runner_->BelongsToCurrentThread());
 
+  RevokeVideoExport();
   ReportSessionUMAs();
 
   if (set_cdm_result_) {
@@ -745,6 +752,9 @@ WebMediaPlayer::LoadTiming WebMediaPlayerImpl::Load(
     const WebMediaPlayerSource& source,
     CorsMode cors_mode,
     bool is_cache_disabled) {
+  if (!demuxer_manager_->LoadedUrl().is_empty()) {
+    RevokeVideoExport();
+  }
   // Only URL or MSE blob URL is supported.
   DCHECK(source.IsURL());
   WebURL url = source.GetAsURL();
@@ -773,6 +783,7 @@ void WebMediaPlayerImpl::RegisterContentsLayer(cc::Layer* layer) {
 }
 
 void WebMediaPlayerImpl::UnregisterContentsLayer(cc::Layer* layer) {
+  RevokeVideoExport();
   // `client_` will unregister its cc::Layer if given a nullptr.
   client_->SetCcLayer(nullptr);
 }
@@ -1708,6 +1719,7 @@ void WebMediaPlayerImpl::OnEncryptedMediaInitData(
     const std::vector<uint8_t>& init_data) {
   DCHECK(init_data_type != media::EmeInitDataType::UNKNOWN);
 
+  RevokeVideoExport();
   RecordEncryptedEvent(true);
 
   // Recreate the watch time reporter if necessary.
@@ -1799,6 +1811,7 @@ WebMediaPlayerImpl::GetHlsDataSourceProvider() {
 void WebMediaPlayerImpl::SetCdmInternal(WebContentDecryptionModule* cdm) {
   DCHECK(main_task_runner_->BelongsToCurrentThread());
   DCHECK(cdm);
+  RevokeVideoExport();
 
   const bool was_encrypted = is_encrypted_;
   is_encrypted_ = true;
@@ -2023,6 +2036,7 @@ void WebMediaPlayerImpl::OnFallback(media::PipelineStatus status) {
 }
 
 void WebMediaPlayerImpl::StopForDemuxerReset() {
+  RevokeVideoExport();
   DVLOG(1) << __func__;
   DCHECK(main_task_runner_->BelongsToCurrentThread());
   DCHECK(pipeline_controller_);
@@ -2052,6 +2066,7 @@ void WebMediaPlayerImpl::OnError(media::PipelineStatus status) {
   DVLOG(1) << __func__ << ": status=" << status;
   DCHECK(main_task_runner_->BelongsToCurrentThread());
   DCHECK(status != media::PIPELINE_OK);
+  RevokeVideoExport();
 
   if (suppress_destruction_errors_)
     return;
@@ -2219,6 +2234,97 @@ void WebMediaPlayerImpl::OnMetadata(const media::PipelineMetadata& metadata) {
   UpdatePlayState();
 }
 
+void WebMediaPlayerImpl::RevokeVideoExport(VideoExport state) {
+  DCHECK(main_task_runner_->BelongsToCurrentThread());
+  // A player never regains permission after a source or protection change.
+  if (video_export_ == VideoExport::kRevoked || video_export_ == state) {
+    return;
+  }
+  video_export_ = state;
+  video_export_callbacks_.InvalidateWeakPtrs();
+  exported_frame_id_.reset();
+  if (cc::GetLayerTreeExport() && bridge_ && bridge_->GetSurfaceLayer()) {
+    compositor_->SetVideoExportCallback({});
+    bridge_->GetSurfaceLayer()->SetVideoExport(nullptr);
+  }
+}
+
+void WebMediaPlayerImpl::UpdateVideoExport() {
+  DCHECK(main_task_runner_->BelongsToCurrentThread());
+  if (video_export_ != VideoExport::kClear || !cc::GetLayerTreeExport() ||
+      !bridge_ || !bridge_->GetSurfaceLayer()) {
+    return;
+  }
+  const auto& config = pipeline_metadata_.video_decoder_config;
+  const auto& source = demuxer_manager_->LoadedUrl();
+  if (client_->IsAudioElement() || load_type_ != kLoadTypeURL ||
+      !source.SchemeIsHTTPOrHTTPS() || !net::IsLocalhost(source) ||
+      GetSrcAfterRedirects() != source ||
+      !security_origin_->ToUrlOrigin().IsSameOriginWith(source) ||
+      IsStreaming() || WouldTaintOrigin() || is_encrypted_ || cdm_config_ ||
+      cdm_context_ref_ || pending_cdm_context_ref_ || set_cdm_result_ ||
+      !HasVideo() || HasAudio() || !config.IsValidConfig() ||
+      config.is_encrypted() || config.codec() != media::VideoCodec::kVP8 ||
+      config.video_transformation() != media::kNoTransformation ||
+      config.color_space_info().IsHDR()) {
+    RevokeVideoExport();
+    return;
+  }
+
+  // Arm before sampling: even a paused seek racing this read gets a wakeup.
+  // Only one task can be outstanding; it never retains a decoded frame.
+  compositor_->SetVideoExportCallback(
+      ConvertToBaseOnceCallback(CrossThreadBindOnce(
+          [](scoped_refptr<base::SingleThreadTaskRunner> runner,
+             CrossThreadOnceClosure update) {
+            PostDelayedCrossThreadTask(*runner, FROM_HERE, std::move(update),
+                                       base::Seconds(1) / 30);
+          },
+          main_task_runner_,
+          CrossThreadBindOnce(&WebMediaPlayerImpl::UpdateVideoExport,
+                              video_export_callbacks_.GetWeakPtr()))));
+  auto frame = compositor_->GetCurrentFrameOnAnyThread();
+  if (!frame) {
+    bridge_->GetSurfaceLayer()->SetVideoExport(nullptr);
+    exported_frame_id_.reset();
+    return;
+  }
+  const auto& metadata = frame->metadata();
+  const auto& visible = frame->visible_rect();
+  if (frame->storage_type() != media::VideoFrame::STORAGE_OWNED_MEMORY ||
+      !frame->HasDirectCpuAccess() || frame->HasSharedImage() ||
+      frame->format() != media::PIXEL_FORMAT_I420 || metadata.protected_video ||
+      metadata.hw_protected || metadata.dcomp_surface ||
+      metadata.end_of_stream ||
+#if BUILDFLAG(USE_VAAPI)
+      metadata.hw_va_protected_session_id ||
+#endif
+      metadata.transformation.value_or(media::kNoTransformation) !=
+          media::kNoTransformation ||
+      frame->ColorSpace().IsHDR() || visible.IsEmpty() ||
+      visible != config.visible_rect() || !visible.origin().IsOrigin() ||
+      !gfx::Rect(frame->coded_size()).Contains(visible) ||
+      frame->coded_size().width() > 1024 ||
+      frame->coded_size().height() > 1024 ||
+      frame->coded_size().Area64() > 1024 * 1024 / 4) {
+    RevokeVideoExport();
+    return;
+  }
+  if (exported_frame_id_ == frame->unique_id()) {
+    return;
+  }
+  const auto info = SkImageInfo::MakeN32(visible.width(), visible.height(),
+                                         kOpaque_SkAlphaType);
+  auto pixels = SkData::MakeZeroInitialized(info.computeMinByteSize());
+  media::PaintCanvasVideoRenderer::ConvertVideoFrameToRGBPixels(
+      frame.get(), skia::as_writable_byte_span(*pixels), info.minRowBytes(),
+      kN32_SkColorType, true, media::PaintCanvasVideoRenderer::kFilterNone,
+      /*disable_threading=*/true);
+  bridge_->GetSurfaceLayer()->SetVideoExport(
+      SkImages::RasterFromData(info, std::move(pixels), info.minRowBytes()));
+  exported_frame_id_ = frame->unique_id();
+}
+
 void WebMediaPlayerImpl::ActivateSurfaceLayerForVideo() {
   if (surface_layer_for_video_enabled_) {
     // Surface layer has already been activated.
@@ -2230,6 +2336,7 @@ void WebMediaPlayerImpl::ActivateSurfaceLayerForVideo() {
   bridge_ = std::move(create_bridge_callback_)
                 .Run(this, compositor_->GetUpdateSubmissionStateCallback());
   bridge_->CreateSurfaceLayer();
+  UpdateVideoExport();
 
   // TODO(tmathmeyer) does this need support for the reflection transformation
   // as well?
@@ -2573,6 +2680,7 @@ void WebMediaPlayerImpl::OnAudioConfigChange(
   const bool codec_profile_change =
       pipeline_metadata_.audio_decoder_config.profile() != config.profile();
 
+  RevokeVideoExport();
   pipeline_metadata_.audio_decoder_config = config;
 
   if (observer_)
@@ -2600,6 +2708,7 @@ void WebMediaPlayerImpl::OnVideoConfigChange(
       pipeline_metadata_.video_decoder_config.color_space_info().IsHDR() !=
       config.color_space_info().IsHDR();
 
+  RevokeVideoExport();
   pipeline_metadata_.video_decoder_config = config;
 
   if (observer_)
@@ -2644,6 +2753,18 @@ void WebMediaPlayerImpl::OnAudioPipelineInfoChange(
 
 void WebMediaPlayerImpl::OnVideoPipelineInfoChange(
     const media::VideoPipelineInfo& info) {
+  // After idle suspension the new decoder also starts with no buffer info.
+  if (info.is_platform_decoder || info.has_decrypting_demuxer_stream ||
+      info.decoder_type != media::VideoDecoderType::kVpx) {
+    RevokeVideoExport();
+  } else if (info.encryption_type == media::EncryptionType::kNone) {
+    RevokeVideoExport(VideoExport::kWaitingForDecoder);
+  } else if (info.encryption_type != media::EncryptionType::kClear) {
+    RevokeVideoExport();
+  } else if (video_export_ == VideoExport::kWaitingForDecoder) {
+    video_export_ = VideoExport::kClear;
+    UpdateVideoExport();
+  }
   media_metrics_provider_->SetVideoPipelineInfo(info);
   if (info.decoder_type == video_decoder_type_)
     return;
@@ -2658,6 +2779,7 @@ void WebMediaPlayerImpl::OnVideoPipelineInfoChange(
 }
 
 void WebMediaPlayerImpl::OnRendererSwitchRequired() {
+  RevokeVideoExport();
   DVLOG(1) << __func__;
   DCHECK(main_task_runner_->BelongsToCurrentThread());
   // A Renderer was already created, so startup did not suspend after metadata.
@@ -2942,6 +3064,7 @@ void WebMediaPlayerImpl::OnDataSourceTainted(const media::DataSource*) {
   DVLOG(1) << __func__;
   DCHECK(main_task_runner_->BelongsToCurrentThread());
   audio_source_provider_->TaintOrigin();
+  RevokeVideoExport();
   is_origin_tainted_ = true;
 }
 

@@ -43,6 +43,7 @@ class BLINK_PLATFORM_EXPORT WebSurfaceLayerBridge {
       cc::UpdateSubmissionStateCB);
   virtual ~WebSurfaceLayerBridge();
   virtual cc::Layer* GetCcLayer() const = 0;
+  virtual cc::SurfaceLayer* GetSurfaceLayer() const { return nullptr; }
   virtual const viz::FrameSinkId& GetFrameSinkId() const = 0;
   virtual const viz::SurfaceId& GetSurfaceId() const = 0;
   virtual void SetContentsOpaque(bool) = 0;

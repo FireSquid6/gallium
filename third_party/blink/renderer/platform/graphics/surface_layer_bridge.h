@@ -50,6 +50,9 @@ class PLATFORM_EXPORT SurfaceLayerBridge
 
   // Implementation of WebSurfaceLayerBridge.
   cc::Layer* GetCcLayer() const override;
+  cc::SurfaceLayer* GetSurfaceLayer() const override {
+    return surface_layer_.get();
+  }
   const viz::FrameSinkId& GetFrameSinkId() const override;
   void SetContentsOpaque(bool) override;
   void CreateSurfaceLayer() override;

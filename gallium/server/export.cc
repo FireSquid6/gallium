@@ -219,35 +219,45 @@ Commit Capture(cc::LayerTreeImpl& tree) {
     } else if (layer->GetLayerType() == cc::mojom::LayerType::kTexture) {
       const auto* texture = static_cast<cc::TextureLayerImpl*>(layer);
       item.canvas = texture->canvas_export();
-      SkPixmap pixels;
-      if (!item.canvas || !item.canvas->peekPixels(&pixels) ||
-          pixels.computeByteSize() > 1024 * 1024 - commit.canvas_bytes ||
-          texture->uv_top_left() != gfx::PointF() ||
+      if (!item.canvas || texture->uv_top_left() != gfx::PointF() ||
           texture->uv_bottom_right() != gfx::PointF(1, 1) ||
           texture->force_texture_to_opaque()) {
         LOG(ERROR) << "gallium unsupported texture: no eligible canvas";
         commit.supported = false;
         break;
       }
-      commit.canvas_bytes += pixels.computeByteSize();
       if (!texture->blend_background_color()) {
         item.color = SK_ColorTRANSPARENT;
       }
     } else if (layer->GetLayerType() == cc::mojom::LayerType::kSurface) {
       const auto* surface = static_cast<cc::SurfaceLayerImpl*>(layer);
+      item.canvas = surface->video_export();
+      const bool video = !!item.canvas;
+      // Player bridges require both flags; child-frame slots require neither.
       if (!root || tree.device_scale_factor() != 1 ||
           !surface->range().IsValid() || surface->is_reflection() ||
-          surface->override_child_paint_flags() ||
-          surface->stretch_content_to_fill_bounds()) {
+          surface->override_child_paint_flags() != video ||
+          surface->stretch_content_to_fill_bounds() != video) {
         commit.supported = false;
         break;
       }
-      commit.slots.emplace(layer->id() + 1, surface->range().end());
+      if (!video) {
+        commit.slots.emplace(layer->id() + 1, surface->range().end());
+      }
     } else if (layer->GetLayerType() != cc::mojom::LayerType::kSolidColor) {
       LOG(ERROR) << "gallium unsupported layer type="
                  << static_cast<int>(layer->GetLayerType());
       commit.supported = false;
       break;
+    }
+    if (item.canvas) {
+      SkPixmap pixels;
+      if (!item.canvas->peekPixels(&pixels) ||
+          pixels.computeByteSize() > 1024 * 1024 - commit.canvas_bytes) {
+        commit.supported = false;
+        break;
+      }
+      commit.canvas_bytes += pixels.computeByteSize();
     }
     if (root) {
       item.mask = static_cast<SkRRect>(mask.rounded_corner_bounds());

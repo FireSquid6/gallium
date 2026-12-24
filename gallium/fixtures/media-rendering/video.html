@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Video loading</title>
+<link rel="icon" href="data:,">
+<style>
+  body { margin: 32px; font: bold 20px sans-serif; }
+  strong { position: absolute; left: 256px; top: 144px; background: white; padding: 12px; }
+</style>
+<video width="320" height="180" muted loop preload="auto"></video>
+<strong>DOM above video</strong>
+<p><button disabled>Seek to 3 s</button> <button disabled>Play loop</button> <button disabled>Cross-origin source</button> <output>Loading</output></p>
+<script>
+  const video = document.querySelector('video');
+  const [seek, play, change] = document.querySelectorAll('button');
+  function report(message) {
+    document.title = document.querySelector('output').value = message;
+  }
+  video.requestVideoFrameCallback((now, frame) => {
+    if (frame.mediaTime !== 0) return report('Unexpected first frame');
+    seek.disabled = false;
+    report('Video ready');
+  });
+  seek.onclick = () => {
+    seek.disabled = true;
+    report('Video seeking');
+    video.requestVideoFrameCallback((now, frame) => {
+      if (frame.mediaTime !== 3) return report('Unexpected seek frame');
+      play.disabled = false;
+      report('Video at 3 s');
+    });
+    video.currentTime = 3;
+  };
+  play.onclick = async () => {
+    play.disabled = true;
+    try {
+      await video.play();
+      change.disabled = false;
+      report('Video playing');
+    } catch (error) {
+      report('Video play failed: ' + error.name);
+    }
+  };
+  change.onclick = () => {
+    change.disabled = true;
+    video.pause();
+    const source = new URL('motion.webm', location.href);
+    source.hostname = 'localhost';
+    video.src = source.href;
+    video.requestVideoFrameCallback(() => report('Cross-origin video ready'));
+  };
+  video.onerror = () => report('Video failed');
+  video.src = 'motion.webm';
+</script>
+</html>

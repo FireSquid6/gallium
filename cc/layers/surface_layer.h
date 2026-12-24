@@ -13,6 +13,7 @@
 #include "components/viz/common/surfaces/surface_info.h"
 #include "components/viz/common/surfaces/surface_range.h"
 #include "third_party/skia/include/core/SkColor.h"
+#include "third_party/skia/include/core/SkImage.h"
 #include "ui/gfx/geometry/size.h"
 
 namespace base {
@@ -59,6 +60,9 @@ class CC_EXPORT SurfaceLayer : public Layer {
 
   void SetIsReflection(bool is_reflection);
 
+  // Supplied only by the owning media player, never from surface pixels.
+  void SetVideoExport(sk_sp<SkImage> image);
+
   void SetOverrideChildPaintFlags(bool override_child_paint_flags);
 
   // Layer overrides.
@@ -95,6 +99,7 @@ class CC_EXPORT SurfaceLayer : public Layer {
       update_submission_state_callback_;
 
   ProtectedSequenceReadable<viz::SurfaceRange> surface_range_;
+  ProtectedSequenceReadable<sk_sp<SkImage>> video_export_;
   ProtectedSequenceWritable<std::optional<uint32_t>> deadline_in_frames_;
 
   ProtectedSequenceReadable<bool> stretch_content_to_fill_bounds_;
