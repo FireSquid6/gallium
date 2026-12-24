@@ -17,6 +17,18 @@ Use a dedicated `adm` workspace, the real Wayland client and `firesquid@minibox-
 
 Destroy only the test workspace after retaining app/compositor logs. Stop only the test units, remove only the private siblings, and check service inactive, socket, fixture port and IPv6 listener gone and unrelated IPv4 listener unchanged.
 
+## Late-paint regression (separate from the article gate)
+
+Use a fresh sandboxed test unit and `adm` workspace as above. Stage `gallium/fixtures/m2/signal.png` under `fixture/m2/` too. Wait for the title, loading indicator to clear, matching wire/present commits and the visible result at each transition. Inspect intervening updates for unsupported states, not just the final frame.
+
+- Open `https://en.wikipedia.org/wiki/Main_Page`, hover the featured article link until the preview text and late image slot appear, move off the card until it disappears, and scroll to later sections. Repeat after reload and move into the preview before leaving. Content changes daily. Protected images should be gray with a partial-rendering warning, not decoded. Test `https://www.wikipedia.org/` separately; it is a different page.
+- Open `http://127.0.0.1:38762/m8/late-paint.html` with Noto Color Emoji on the server. At **Late paint ready**, hover the button: expect a soft shadow and a teal triangle. Toggle on: expect A and B around a gray glyph box, green then gray image slots and a partial-rendering warning. Toggle off: the warning must disappear. The second draw of one 400×400 PNG exceeds the per-draw cumulative 1 MiB cap.
+- Open `http://127.0.0.1:38762/m8/protected.html`. Expect a narrower gray cropped slot between two signals, the dense text and a warning. Remove the protected image and check the warning clears.
+
+**Follow-up evidence:** `/data/gallium/wiki.fyVd2mmJ/`, matching build `wiki.fyVd2mmJg` (GN check, 17 protocol, 32 client, 5 bridge; sandboxed renderer 1883453). Hovering **Nativity** at (292,439) had cleared the page (`a.hover.png`): a normal sigma-45 shadow, then a path clip and cropped protected image blocked export on successive builds. `g.main`, `g.hover`, `g.leave`, `g.scroll` show presentations 7 → 12 → 18 → 19, with no unsupported update and byte-identical before/after dismissal. After reload the same sequence passed at 47 → 51 → 57 → 58. `g.late` and `g.removed` show the glyph and image budget placeholders and recovery; `g.protected` and `g.unprotected` show the crop and removal. The live desktop glyph and image budget failures were reproduced with fixtures, not attributed to this public page.
+
+**Remaining limits:** moving into and out of the preview settings gear triggered transient unsupported updates 32 and 35 (protected 32×32 image without generator metadata). Fresh baselines 33 and 36 recovered; `g.gear.png` shows only the settled state. The multilingual portal separately rejected a compositor mask (`g.portal.png`, wire 65). No mask bypass, protected image decoding or page raster fallback. This follow-up did not rerun the other M8 journeys.
+
 ## Recorded evidence
 
 `/data/gallium/m8.qIp4RoRk/`, candidate `m8.qIp4RoRkf`. `f.build` (GN check, 17 protocol, 28 client, 5 bridge), `f.args.gn`, `f.sources`, `f.sha`, `f.extra`, `f.ldd`, `f.start`, `f.sandbox`, `f.*.journal`, `f.apps.log`, `f.compositor.log` and `f.cleanup`. Renderer 1859260 for Next and 1860932 for HN had nested PIDs, NoNewPrivs 1 and Seccomp 2. No unsupported wire updates or fatal guards in the candidate journeys through the front page.

@@ -50,6 +50,8 @@ enum class SessionStatus {
 
 using SessionNames = std::vector<std::string>;
 inline constexpr size_t kMaxSnapshotBytes = 2 * 1024 * 1024;
+inline constexpr size_t kMaxPaintOps = 8192;
+inline constexpr int kMaxShadowSigma = 48;
 
 inline constexpr size_t kMaxCommandBytes = 128 * 1024;
 

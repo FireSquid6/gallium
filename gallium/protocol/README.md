@@ -137,12 +137,21 @@ renderable update must reset. Invalid updates close the connection.
 * `["shape",ID,ARGBhex,style,width,cap,join,miter,blend]` draws a path with
   SkPaint fill/stroke (0/1), cap/join (0–2), width and miter in [0,128].
   `["clipPath",ID,difference,antialias]` uses booleans. `["layer",alpha,blend]`
-  saves an isolated group until restore. Blend is SrcOver (3) or DstIn (6).
-  `["shadow",ID,ARGBhex,sigma]` draws a filled path with normal blur (0–32).
+  saves an isolated group until restore. Blend is SrcOver (3) or DstIn (6);
+  only isolated groups also support Multiply (24).
+  `["shadow",ID,ARGBhex,sigma]` draws a filled path with normal blur (0–48).
   `["linear",x,y,w,h,x0,y0,x1,y1,tile,premul,stops]` fills a rectangle with
   a linear gradient, SkTileMode 0–3, boolean premultiplication and 2–32
   `[offset,ARGBhex]` stops ordered within [0,1].
-* Per replay: 4096 ops, save depth 64, 32768 unique path verbs, 131072
+* `["protected-image",x,y,w,h]` and `["budget-image",x,y,w,h]` mark static
+  images blocked by readback policy or the per-replay byte cap. No bytes are
+  decoded or transferred for these draws. `["missing-glyph",x,y,w,h]` marks
+  nonempty ink bounds without an outline, at the shaped glyph position.
+  Only plain, full-alpha SrcOver draws qualify. Protected images may also
+  have a contained source crop or enclosing SrcOver opacity groups, never
+  a mask. Other placeholders require no enclosing paint group. The client
+  draws gray boxes and reports partial rendering while retained.
+* Per replay: 8192 ops, 4096 incoming assets, save depth 64, 32768 unique path verbs, 131072
   expanded verbs, 1 MiB RGBA (each dimension at most 1024), counting repeated
   draws even on cache hits. Up to eight nested groups and 32 Mi pixels of
   cumulative device clips for groups and shadows. Coordinates within ±262144.

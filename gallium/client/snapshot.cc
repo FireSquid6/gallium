@@ -38,7 +38,7 @@ namespace gallium {
 namespace {
 
 constexpr size_t kMaxLayers = 129;
-constexpr size_t kMaxOps = 4096;
+constexpr size_t kMaxAssets = 4096;
 constexpr int kMaxSaveDepth = 64;
 constexpr int kMaxImageDimension = 1024;
 constexpr float kMaxCoordinate = 262144;
@@ -168,12 +168,15 @@ struct Replay {
   const raw_ref<const base::DictValue> incoming;
   Assets used;
   size_t introduced = 0;
-  size_t ops = kMaxOps;
+  size_t ops = kMaxPaintOps;
+  bool protected_images = false;
+  bool missing_content = false;
   size_t unique_verbs = 32768;
   size_t verbs = 131072;
   size_t image_bytes = 1024 * 1024;
   size_t offscreen_pixels = 32 * 1024 * 1024;
   std::vector<int> layer_depths = {};
+  int mask_depth = 0;
 
   bool ChargeClip(SkCanvas& canvas) {
     const auto clip = canvas.getDeviceClipBounds();
@@ -191,6 +194,9 @@ struct Replay {
     }
     canvas.saveLayer(nullptr, &paint);
     layer_depths.push_back(canvas.getSaveCount());
+    if (!mask_depth && paint.asBlendMode() != SkBlendMode::kSrcOver) {
+      mask_depth = canvas.getSaveCount();
+    }
     return true;
   }
 
@@ -248,8 +254,12 @@ bool Transform(SkCanvas& canvas, base::span<const float, 6> matrix) {
   return true;
 }
 
-bool Blend(const base::Value& value, SkPaint& paint) {
+bool Blend(const base::Value& value, SkPaint& paint, bool layer = false) {
   int mode = value.GetIfInt().value_or(-1);
+  if (layer && mode == static_cast<int>(SkBlendMode::kMultiply)) {
+    paint.setBlendMode(SkBlendMode::kMultiply);
+    return true;
+  }
   if (mode != 3 && mode != 6) {
     return false;
   }
@@ -324,6 +334,9 @@ bool Draw(SkCanvas& canvas,
   if (name == "restore" && op.size() == 1 && canvas.getSaveCount() > floor) {
     if (!replay.layer_depths.empty() &&
         replay.layer_depths.back() == canvas.getSaveCount()) {
+      if (replay.mask_depth == canvas.getSaveCount()) {
+        replay.mask_depth = 0;
+      }
       replay.layer_depths.pop_back();
     }
     canvas.restore();
@@ -336,7 +349,7 @@ bool Draw(SkCanvas& canvas,
   SkPaint paint;
   if (name == "layer" && op.size() == 3) {
     double alpha = op[1].GetIfDouble().value_or(-1);
-    if (!(alpha >= 0 && alpha <= 1) || !Blend(op[2], paint) ||
+    if (!(alpha >= 0 && alpha <= 1) || !Blend(op[2], paint, /*layer=*/true) ||
         canvas.getSaveCount() - floor >= kMaxSaveDepth) {
       return false;
     }
@@ -358,7 +371,8 @@ bool Draw(SkCanvas& canvas,
   if (name == "shadow" && op.size() == 4 && Color(op[2], paint)) {
     double sigma = op[3].GetIfDouble().value_or(-1);
     const auto* asset = replay.Resolve(op[1], false);
-    if (!asset || !(sigma >= 0 && sigma <= 32) || !replay.ChargeClip(canvas)) {
+    if (!asset || !(sigma >= 0 && sigma <= kMaxShadowSigma) ||
+        !replay.ChargeClip(canvas)) {
       return false;
     }
     if (sigma > 0) {
@@ -403,6 +417,20 @@ bool Draw(SkCanvas& canvas,
     return true;
   }
   if (name == "rect" && op.size() == 6 && Color(op[5], paint)) {
+    canvas.drawRect(rect, paint);
+    return true;
+  }
+  if ((name == "protected-image" || name == "budget-image" ||
+       name == "missing-glyph") &&
+      op.size() == 5 && !rect.isEmpty()) {
+    if (replay.mask_depth ||
+        (name != "protected-image" && !replay.layer_depths.empty() &&
+         replay.layer_depths.back() > floor)) {
+      return false;
+    }
+    replay.protected_images |= name == "protected-image";
+    replay.missing_content |= name != "protected-image";
+    paint.setColor(name == "missing-glyph" ? SK_ColorGRAY : SK_ColorLTGRAY);
     canvas.drawRect(rect, paint);
     return true;
   }
@@ -550,7 +578,7 @@ PageResult RenderStream::ApplyParsed(base::DictValue root, size_t bytes) {
   auto* layers = root.FindList("layers");
   const auto* assets = root.FindDict("assets");
   if (base_id < 0 || base_id >= commit || (!base_id && !order) || !layers ||
-      !assets || assets->size() > kMaxOps || !valid_size ||
+      !assets || assets->size() > kMaxAssets || !valid_size ||
       root.size() != 6u + !!order) {
     return invalid;
   }
@@ -592,7 +620,8 @@ PageResult RenderStream::ApplyParsed(base::DictValue root, size_t bytes) {
   state_ = std::move(state);
   waiting_ = false;
   bitmap.setImmutable();
-  return Page{commit, std::move(bitmap)};
+  return Page{commit, std::move(bitmap), replay.protected_images,
+              replay.missing_content};
 }
 
 }  // namespace gallium

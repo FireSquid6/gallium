@@ -33,6 +33,7 @@
 #include "cc/trees/layer_tree_impl.h"
 #include "content/public/renderer/render_thread.h"
 #include "crypto/hash.h"
+#include "gallium/protocol/session.h"
 #include "gallium/server/export.mojom.h"
 #include "mojo/public/cpp/bindings/shared_remote.h"
 #include "third_party/skia/include/core/SkBlurTypes.h"
@@ -86,11 +87,15 @@ Commit Capture(cc::LayerTreeImpl& tree) {
     }
     const auto& effect =
         tree.property_trees()->effect_tree().Node(layer->effect_tree_index());
+    const bool masked = !layer->draw_properties().mask_filter_info.IsEmpty();
+    const bool root = layer->render_target() == tree.RootRenderSurface();
+    const bool flat = layer->ScreenSpaceTransform().Is2dTransform();
     if (commit.layers.size() >= 128 ||
-        effect.blend_mode != SkBlendMode::kSrcOver ||
-        !layer->draw_properties().mask_filter_info.IsEmpty() ||
-        layer->render_target() != tree.RootRenderSurface() ||
-        !layer->ScreenSpaceTransform().Is2dTransform()) {
+        effect.blend_mode != SkBlendMode::kSrcOver || masked || !root ||
+        !flat) {
+      LOG(ERROR) << "gallium unsupported layer count=" << commit.layers.size()
+                 << " blend=" << static_cast<int>(effect.blend_mode)
+                 << " mask=" << masked << " root=" << root << " 2d=" << flat;
       commit.supported = false;
       break;
     }
@@ -165,7 +170,8 @@ class Encoder {
       if (json && json->size() <= kSnapshotLimit - 64) {
         LOG(INFO) << "gallium export commit=" << commit.number
                   << " layers=" << commit.layers.size() << " glyphs=" << glyphs_
-                  << " images=" << images_ << " bytes=" << json->size();
+                  << " images=" << images_ << " bytes=" << json->size()
+                  << " placeholders=" << placeholders_ << " ops=" << op_count_;
         return std::move(*json);
       }
     }
@@ -208,7 +214,8 @@ class Encoder {
       }
       AddLayer(layer.id + 1, layer.clip, layer.transform, layer.bounds,
                layer.opacity);
-      if (op_count_ > 4096) {
+      if (op_count_ > kMaxPaintOps) {
+        LOG(ERROR) << "gallium unsupported total paint ops=" << op_count_;
         return false;
       }
     }
@@ -258,32 +265,64 @@ class Encoder {
     return id;
   }
 
-  bool Image(const cc::PaintImage& image, SkRect dst) {
+  bool Placeholder(const char* kind,
+                   SkRect bounds,
+                   float alpha,
+                   bool allow_opacity = false) {
+    // Paint() already requires plain SrcOver for image and text draws.
+    if (mask_depth_ || (layer_depth_ && !allow_opacity) || alpha != 1 ||
+        !bounds.isFinite() || bounds.isEmpty()) {
+      LOG(ERROR) << "gallium unsupported " << kind << " depth=" << layer_depth_
+                 << " mask_depth=" << mask_depth_ << " alpha=" << alpha;
+      return false;
+    }
+    ++placeholders_;
+    ops_.Append(
+        Command(kind, bounds.x(), bounds.y(), bounds.width(), bounds.height()));
+    return true;
+  }
+
+  bool Image(const cc::PaintImage& image, SkRect dst, float alpha) {
     // Metadata requires an image generator. Never decode a record or a GPU
     // backing, either of which could turn into page raster or readback.
     if (!image.GetImageHeaderMetadata() || image.IsTextureBacked() ||
-        image.is_read_back_disallowed() || image.ShouldAnimate() ||
-        image.width() <= 0 || image.height() <= 0 || image.width() > 1024 ||
-        image.height() > 1024) {
+        image.ShouldAnimate() || image.width() <= 0 || image.height() <= 0 ||
+        image.width() > 1024 || image.height() > 1024) {
+      LOG(ERROR) << "gallium unsupported image metadata="
+                 << !!image.GetImageHeaderMetadata()
+                 << " texture=" << image.IsTextureBacked()
+                 << " protected=" << image.is_read_back_disallowed()
+                 << " animated=" << image.ShouldAnimate()
+                 << " size=" << image.width() << "x" << image.height();
       return false;
+    }
+    const bool is_static =
+        image.animation_type() == cc::PaintImage::AnimationType::kStatic;
+    if (image.is_read_back_disallowed()) {
+      return is_static && Placeholder("protected-image", dst, alpha,
+                                      /*allow_opacity=*/true);
     }
     auto info =
         SkImageInfo::Make(image.width(), image.height(), kRGBA_8888_SkColorType,
                           kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
-    image_bytes_ += info.computeMinByteSize();
-    if (image_bytes_ > 1024 * 1024) {
-      return false;
+    if (info.computeMinByteSize() > 1024 * 1024 - image_bytes_) {
+      LOG(INFO) << "gallium image byte budget used=" << image_bytes_
+                << " size=" << image.width() << "x" << image.height();
+      return is_static && Placeholder("budget-image", dst, alpha);
     }
+    image_bytes_ += info.computeMinByteSize();
     std::vector<uint8_t> pixels(info.computeMinByteSize());
     SkPixmap pixmap(info, pixels.data(), info.minRowBytes());
     if (!image.Decode(pixmap, 0, cc::AuxImage::kDefault,
                       cc::PaintImage::kDefaultGeneratorClientId)) {
+      LOG(ERROR) << "gallium unsupported image decode";
       return false;
     }
     if (!pixmap.computeIsOpaque()) {
       std::vector<uint8_t> rgba(pixels.size());
       if (!pixmap.readPixels(info.makeAlphaType(kUnpremul_SkAlphaType),
                              rgba.data(), info.minRowBytes())) {
+        LOG(ERROR) << "gallium unsupported image alpha conversion";
         return false;
       }
       pixels.swap(rgba);
@@ -358,10 +397,15 @@ class Encoder {
       return Shadow(path, flags);
     }
     if (flags.getStrokeWidth() > 128 || flags.getStrokeMiter() > 128) {
+      LOG(ERROR) << "gallium unsupported stroke width="
+                 << flags.getStrokeWidth()
+                 << " miter=" << flags.getStrokeMiter()
+                 << " style=" << flags.getStyle();
       return false;
     }
     auto id = Path(path);
     if (id.empty()) {
+      LOG(ERROR) << "gallium unsupported shape path unique=" << unique_verbs_;
       return false;
     }
     ops_.Append(
@@ -374,6 +418,10 @@ class Encoder {
   }
 
   bool Clip(const SkPath& path, SkClipOp op, bool antialias) {
+    if (path.isInverseFillType()) {
+      LOG(ERROR) << "gallium unsupported inverse clip";
+      return false;
+    }
     if (path.isEmpty()) {
       if (op == SkClipOp::kIntersect) {
         ops_.Append(Command("clip", 0, 0, 0, 0));
@@ -415,7 +463,8 @@ class Encoder {
       SkSpan<const float> positions(run.pos(),
                                     ids.size() * run.scalarsPerGlyph());
       for (size_t index = 0; index < ids.size(); ++index) {
-        if (++glyphs_ > 4096) {
+        if (++glyphs_ > kMaxPaintOps) {
+          LOG(ERROR) << "gallium unsupported glyph budget";
           return false;
         }
         SkPoint origin = {text.x + positions[horizontal ? index : index * 2],
@@ -423,8 +472,11 @@ class Encoder {
                                                : positions[index * 2 + 1])};
         auto path = run.font().getPath(ids[index]);
         if (!path) {
-          if (!run.font().getBounds(ids[index], nullptr).isEmpty()) {
-            LOG(ERROR) << "gallium unsupported glyph without outline";
+          // SkFont::getPath already disables embedded bitmaps and hinting.
+          const auto bounds = run.font().getBounds(ids[index], nullptr);
+          if (!bounds.isEmpty() &&
+              !Placeholder("missing-glyph", bounds.makeOffset(origin),
+                           text.flags.getAlphaf())) {
             return false;
           }
         } else if (!path->isEmpty()) {
@@ -443,10 +495,16 @@ class Encoder {
   template <typename Buffer>
   bool Record(const Buffer& buffer, int depth) {
     if (depth > 16) {
+      LOG(ERROR) << "gallium unsupported record depth";
       return false;
     }
     for (const cc::PaintOp& op : buffer) {
-      if (++records_ > 8192 || ops_.size() >= 4096 || !Paint(op, depth)) {
+      if (++records_ > 8192 || op_count_ + ops_.size() >= kMaxPaintOps) {
+        LOG(ERROR) << "gallium unsupported paint budget records=" << records_
+                   << " ops=" << ops_.size();
+        return false;
+      }
+      if (!Paint(op, depth)) {
         LOG(ERROR) << "gallium unsupported paint="
                    << cc::PaintOpTypeToString(op.GetType());
         return false;
@@ -459,6 +517,12 @@ class Encoder {
     if (draw.flags.getShader()->shader_type() !=
             cc::PaintShader::Type::kLinearGradient ||
         draw.flags.getAlphaf() != 1 || draw.flags.getLooper()) {
+      LOG(ERROR) << "gallium unsupported rect shader="
+                 << static_cast<int>(draw.flags.getShader()->shader_type())
+                 << " alpha=" << draw.flags.getAlphaf()
+                 << " looper=" << !!draw.flags.getLooper()
+                 << " depth=" << layer_depth_ << " size=" << draw.rect.width()
+                 << "x" << draw.rect.height();
       return false;
     }
     const auto paint = draw.flags.ToSkPaint();
@@ -474,6 +538,9 @@ class Encoder {
             SkShaderBase::GradientType::kLinear ||
         !matrix.isTranslate() || info.fColorCount < 2 ||
         info.fColorCount > 32) {
+      LOG(ERROR) << "gallium unsupported linear shader=" << !!paint.getShader()
+                 << " matrix_type=" << static_cast<int>(matrix.getType())
+                 << " stops=" << info.fColorCount;
       return false;
     }
     base::ListValue stops;
@@ -498,14 +565,17 @@ class Encoder {
     bool valid = true;
     flags.getLooper()->Apply(
         &canvas, flags.ToSkPaint(), [&](SkCanvas* state, const SkPaint& paint) {
-          if (!valid || ops_.size() >= 4096) {
+          if (!valid || op_count_ + ops_.size() >= kMaxPaintOps) {
             valid = false;
             return;
           }
           SkMaskFilterBase::BlurRec blur{};
           if (paint.getMaskFilter() &&
               (!as_MFB(paint.getMaskFilter())->asABlur(&blur) ||
-               blur.fStyle != kNormal_SkBlurStyle || blur.fSigma > 32)) {
+               blur.fStyle != kNormal_SkBlurStyle ||
+               !(blur.fSigma > 0 && blur.fSigma <= kMaxShadowSigma))) {
+            LOG(ERROR) << "gallium unsupported shadow sigma=" << blur.fSigma
+                       << " style=" << static_cast<int>(blur.fStyle);
             valid = false;
             return;
           }
@@ -516,6 +586,8 @@ class Encoder {
           }
           auto id = Path(path.makeTransform(state->getTotalMatrix()));
           if (id.empty()) {
+            LOG(ERROR) << "gallium unsupported shadow path unique="
+                       << unique_verbs_;
             valid = false;
             return;
           }
@@ -540,6 +612,8 @@ class Encoder {
                    op.GetType() == kDrawLine || op.GetType() == kDrawOval;
       bool mask = flags.getBlendMode() == SkBlendMode::kDstIn &&
                   (op.GetType() == kSaveLayer || shape);
+      bool multiply_layer = op.GetType() == kSaveLayer &&
+                            flags.getBlendMode() == SkBlendMode::kMultiply;
       if ((!shape && flags.getStyle() != cc::PaintFlags::kFill_Style) ||
           (flags.getShader() && op.GetType() != kDrawRect) ||
           ((flags.getShader() || flags.getLooper()) &&
@@ -548,11 +622,15 @@ class Encoder {
           flags.getColorFilter() || flags.getImageFilter() ||
           (flags.getPathEffect() && op.GetType() != kDrawLine) ||
           (flags.getBlendMode() != SkBlendMode::kSrcOver && !opaque_rect &&
-           !mask)) {
+           !mask && !multiply_layer)) {
         LOG(ERROR) << "gallium unsupported paint flags style="
                    << flags.getStyle()
                    << " mode=" << static_cast<int>(flags.getBlendMode())
-                   << " shader=" << !!flags.getShader();
+                   << " shader=" << !!flags.getShader()
+                   << " color_filter=" << !!flags.getColorFilter()
+                   << " image_filter=" << !!flags.getImageFilter()
+                   << " path_effect=" << !!flags.getPathEffect()
+                   << " looper=" << !!flags.getLooper();
         return false;
       }
     }
@@ -562,18 +640,32 @@ class Encoder {
       case kSetNodeId:
         break;
       case kSave:
+        if (layer_depth_) {
+          ++layer_depth_;
+        }
         ops_.Append(Command("save"));
         break;
       case kRestore:
+        if (layer_depth_) {
+          if (layer_depth_ == mask_depth_) {
+            mask_depth_ = 0;
+          }
+          --layer_depth_;
+        }
         ops_.Append(Command("restore"));
         break;
       case kSaveLayer: {
+        ++layer_depth_;
         const auto& flags = static_cast<const cc::SaveLayerOp&>(op).flags;
+        if (!mask_depth_ && flags.getBlendMode() != SkBlendMode::kSrcOver) {
+          mask_depth_ = layer_depth_;
+        }
         ops_.Append(Command("layer", flags.getAlphaf(),
                             static_cast<int>(flags.getBlendMode())));
         break;
       }
       case kSaveLayerAlpha:
+        ++layer_depth_;
         ops_.Append(Command("layer",
                             static_cast<const cc::SaveLayerAlphaOp&>(op).alpha,
                             static_cast<int>(SkBlendMode::kSrcOver)));
@@ -585,6 +677,10 @@ class Encoder {
       case kConcat: {
         const auto& matrix = static_cast<const cc::ConcatOp&>(op).matrix;
         return matrix == SkM44(matrix.asM33()) && Matrix(matrix.asM33());
+      }
+      case kClipPath: {
+        const auto& clip = static_cast<const cc::ClipPathOp&>(op);
+        return Clip(clip.path, clip.op, clip.antialias);
       }
       case kClipRRect: {
         const auto& clip = static_cast<const cc::ClipRRectOp&>(op);
@@ -672,15 +768,26 @@ class Encoder {
       }
       case kDrawImageRect: {
         const auto& draw = static_cast<const cc::DrawImageRectOp&>(op);
-        return draw.src ==
-                   SkRect::MakeWH(draw.image.width(), draw.image.height()) &&
-               Image(draw.image, draw.dst);
+        const auto full =
+            SkRect::MakeWH(draw.image.width(), draw.image.height());
+        // A contained crop still covers exactly dst for a protected
+        // placeholder.
+        if (draw.src != full && (!draw.image.is_read_back_disallowed() ||
+                                 !full.contains(draw.src))) {
+          LOG(ERROR) << "gallium unsupported image source subset protected="
+                     << draw.image.is_read_back_disallowed()
+                     << " contained=" << full.contains(draw.src)
+                     << " depth=" << layer_depth_;
+          return false;
+        }
+        return Image(draw.image, draw.dst, draw.flags.getAlphaf());
       }
       case kDrawImage: {
         const auto& draw = static_cast<const cc::DrawImageOp&>(op);
         return Image(draw.image,
                      SkRect::MakeXYWH(draw.left, draw.top, draw.image.width(),
-                                      draw.image.height()));
+                                      draw.image.height()),
+                     draw.flags.getAlphaf());
       }
       case kDrawTextBlob:
         return Glyphs(static_cast<const cc::DrawTextBlobOp&>(op));
@@ -697,6 +804,10 @@ class Encoder {
   base::DictValue assets_;
   base::ListValue ops_;
   size_t op_count_ = 0;
+  // Save depth relative to the outermost active saveLayer, zero outside.
+  size_t layer_depth_ = 0;
+  size_t mask_depth_ = 0;  // Outermost non-SrcOver group, including nested saves.
+  size_t placeholders_ = 0;
   size_t records_ = 0;
   size_t verbs_ = 0;
   size_t unique_verbs_ = 0;

@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Protected image and dense text</title>
+<!-- Serve gallium/fixtures on 127.0.0.1:38762 and open via that IP, not localhost. -->
+<style>pre { font: 10px/11px monospace }</style>
+<p>Signal, gray placeholder, signal:</p>
+<img src="../m2/signal.png" width="96" height="96">
+<img src="http://localhost:38762/m2/signal.png" width="64" height="96" style="object-fit: cover">
+<img src="../m2/signal.png" width="96" height="96">
+<button onclick="document.images[1].remove()">Remove protected image</button>
+<pre></pre>
+<script>
+  document.querySelector('pre').textContent = ('x'.repeat(120) + '\n').repeat(36) + 'End of 4320 glyphs';
+</script>

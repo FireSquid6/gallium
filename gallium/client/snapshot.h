@@ -19,6 +19,8 @@ inline constexpr int kMaxViewportDimension = 2048;
 struct Page {
   int commit;
   SkBitmap bitmap;
+  bool protected_images;
+  bool missing_content;
 };
 
 enum class PageError { kOffline, kInvalid, kUnsupported, kNeedReset, kWaiting };

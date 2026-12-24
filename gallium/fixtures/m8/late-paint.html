@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Late paint</title>
+<style>
+  body { font: 24px sans-serif }
+  img { width: 96px; height: 96px }
+  #emoji { font-family: 'Noto Color Emoji' }
+  #preview { display: none; background: white; padding: 20px;
+             box-shadow: 0 10px 90px #555; position: absolute; left: 300px }
+  button:hover + #preview { display: block }
+  #preview::before { content: ''; display: block; background: teal;
+                     height: 48px; clip-path: polygon(0 0, 100% 0, 50% 100%) }
+</style>
+<button onclick="late.hidden = !late.hidden">Toggle late paint</button>
+<div id="preview">Article preview</div>
+<p>Always visible</p>
+<div hidden id="late">
+  <p>A <span id="emoji">😀</span> B</p>
+  <p>Repeated image: green then placeholder</p>
+  <img><img>
+</div>
+<script>
+  // Two draws of one 400² PNG exceed the per-replay RGBA budget.
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 400;
+  const context = canvas.getContext('2d');
+  context.fillStyle = 'green';
+  context.fillRect(0, 0, 400, 400);
+  for (const image of document.images) image.src = canvas.toDataURL();
+  Promise.all(Array.from(document.images, image => image.decode()))
+    .then(() => document.title = 'Late paint ready');
+</script>

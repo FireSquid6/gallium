@@ -84,7 +84,12 @@ TEST(SnapshotTest, DrawsLinearStopsAndBlurredPathLocally) {
   auto edge = page->bitmap.getColor(20, 10);
   EXPECT_NE(edge, SK_ColorBLACK);
   EXPECT_NE(edge, SK_ColorWHITE);
-  auto huge = base::StrCat({R"(["shadow",)", Id(kPath), R"(,"ff000000",33])"});
+  auto preview =
+      base::StrCat({R"(["shadow",)", Id(kPath), R"(,"ff000000",45])"});
+  page = RenderStream().Apply(Full(preview, assets));
+  ASSERT_TRUE(page.has_value());
+  EXPECT_NE(page->bitmap.getColor(40, 10), SK_ColorWHITE);
+  auto huge = base::StrCat({R"(["shadow",)", Id(kPath), R"(,"ff000000",49])"});
   EXPECT_EQ(RenderStream().Apply(Full(huge, assets)).error(),
             PageError::kInvalid);
   EXPECT_EQ(
@@ -335,6 +340,68 @@ TEST(SnapshotTest, BoundsLayerDepthAndCumulativeOffscreenPixels) {
   EXPECT_EQ(RenderStream().Apply(Full(ops)).error(), PageError::kInvalid);
 }
 
+TEST(SnapshotTest, MissingContentIsVisibleAndCannotSupplyAMask) {
+  auto page = RenderStream().Apply(Full(base::StrCat(
+      {kRed,
+       R"(,["missing-glyph",10,10,10,20],["budget-image",30,10,20,20])"})));
+  ASSERT_TRUE(page.has_value());
+  EXPECT_TRUE(page->missing_content);
+  EXPECT_EQ(page->bitmap.getColor(15, 15), SK_ColorGRAY);
+  EXPECT_EQ(page->bitmap.getColor(25, 15), SK_ColorRED);
+  EXPECT_EQ(page->bitmap.getColor(35, 15), SK_ColorLTGRAY);
+  for (auto op : {R"(["missing-glyph",1,2,0,10])",
+                  R"(["layer",1,6],["budget-image",1,2,3,4],["restore"])"}) {
+    EXPECT_EQ(RenderStream().Apply(Full(op)).error(), PageError::kInvalid);
+  }
+}
+
+TEST(SnapshotTest, MultipliesPreviewLayerWithoutAllowingPlaceholdersInIt) {
+  auto page = RenderStream().Apply(Full(base::StrCat(
+      {kRed, R"(,["layer",1,24],["rect",0,0,20,20,"ff0000ff"],["restore"])"})));
+  ASSERT_TRUE(page.has_value());
+  EXPECT_EQ(page->bitmap.getColor(5, 5), SK_ColorBLACK);
+  EXPECT_EQ(page->bitmap.getColor(25, 5), SK_ColorRED);
+  EXPECT_EQ(
+      RenderStream()
+          .Apply(Full(
+              R"(["layer",1,24],["protected-image",0,0,20,20],["restore"])"))
+          .error(),
+      PageError::kInvalid);
+}
+
+TEST(SnapshotTest, ProtectedCropAllowsOpacityButNeverAnEnclosingMask) {
+  constexpr std::string_view opacity =
+      R"(["layer",0.5,3],["protected-image",0,0,20,20],["restore"])";
+  auto page = RenderStream().Apply(Full(
+      base::StrCat({R"(["layer",1,6],["restore"],)", kRed, ",", opacity})));
+  ASSERT_TRUE(page.has_value());
+  EXPECT_TRUE(page->protected_images);
+  EXPECT_NE(page->bitmap.getColor(5, 5), SK_ColorLTGRAY);
+  EXPECT_NE(page->bitmap.getColor(5, 5), SK_ColorRED);
+  auto mask = base::StrCat(
+      {R"(["layer",1,6],["save"],)", opacity, R"(,["restore"],["restore"])"});
+  EXPECT_EQ(RenderStream().Apply(Full(mask)).error(), PageError::kInvalid);
+}
+
+TEST(SnapshotTest, ProtectedImageWarningFollowsRetainedPaint) {
+  RenderStream stream;
+  auto page = stream.Apply(
+      Full(base::StrCat({kRed, R"(,["protected-image",10,10,20,20])"})));
+  ASSERT_TRUE(page.has_value());
+  EXPECT_TRUE(page->protected_images);
+  EXPECT_EQ(page->bitmap.getColor(5, 5), SK_ColorRED);
+  EXPECT_EQ(page->bitmap.getColor(15, 15), SK_ColorLTGRAY);
+  page = stream.Apply(R"({"commit":2,"base":1,"width":960,"height":540,
+                         "assets":{},"layers":[]})");
+  ASSERT_TRUE(page.has_value());
+  EXPECT_TRUE(page->protected_images);
+  page = stream.Apply(R"({"commit":3,"base":2,"width":960,"height":540,
+    "assets":{},"layers":[{"id":1,"ops":[["rect",0,0,80,80,"ffff0000"]]}]})");
+  ASSERT_TRUE(page.has_value());
+  EXPECT_FALSE(page->protected_images);
+  EXPECT_EQ(page->bitmap.getColor(15, 15), SK_ColorRED);
+}
+
 TEST(SnapshotTest, BoundsSizeDepthAndRetainedOperationCount) {
   EXPECT_EQ(RenderStream().Apply(std::string(2097153, ' ')).error(),
             PageError::kInvalid);
@@ -348,7 +415,7 @@ TEST(SnapshotTest, BoundsSizeDepthAndRetainedOperationCount) {
   }
   EXPECT_EQ(RenderStream().Apply(Full(ops)).error(), PageError::kInvalid);
   ops.clear();
-  for (int index = 0; index < 2048; ++index) {
+  for (int index = 0; index < 4096; ++index) {
     ops += R"(["save"],["restore"],)";
   }
   ops.pop_back();

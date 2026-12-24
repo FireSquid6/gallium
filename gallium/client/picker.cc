@@ -941,7 +941,14 @@ void Picker::Present(Update update) {
   } else {
     auto& result = std::get<PageResult>(update);
     if (result.has_value()) {
-      render_status_.clear();
+      if (result->missing_content) {
+        render_status_ =
+            u"Partial rendering — missing images or glyphs shown in gray.";
+      } else {
+        render_status_ = result->protected_images
+                             ? u"Partial rendering — protected images hidden."
+                             : u"";
+      }
       page_->ShowPage(*result);
     } else {
       page_->ClearPage();
