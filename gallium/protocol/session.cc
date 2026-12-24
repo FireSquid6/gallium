@@ -114,18 +114,19 @@ Frame ReadJson(SessionStream& stream, size_t limit) {
 
 }  // namespace
 
-bool ValidRadialGradient(float cx,
-                         float cy,
-                         float radius,
-                         const std::array<float, 6>& matrix) {
+bool ValidRadialGradient(float cx, float cy, float radius) {
+  constexpr float limit = 262144;
+  return std::abs(cx) <= limit && std::abs(cy) <= limit &&
+         radius >= 1.f / 256 && radius <= limit;
+}
+
+bool ValidGradientMatrix(const std::array<float, 6>& matrix) {
   const auto [a, b, c, d, tx, ty] = matrix;
   constexpr float limit = 262144;
   // Bound both the local transform and the inverse used for sampling.
   const float determinant = a * d - b * c;
-  return std::abs(cx) <= limit && std::abs(cy) <= limit &&
-         radius >= 1.f / 256 && radius <= limit && std::abs(tx) <= limit &&
-         std::abs(ty) <= limit && std::isfinite(determinant) &&
-         std::abs(determinant) >= 1.f / 16384 &&
+  return std::abs(tx) <= limit && std::abs(ty) <= limit &&
+         std::isfinite(determinant) && std::abs(determinant) >= 1.f / 16384 &&
          std::max({std::abs(a), std::abs(b), std::abs(c), std::abs(d)}) <=
              128 * std::min(1.f, std::abs(determinant));
 }

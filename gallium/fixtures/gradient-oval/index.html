@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Gallium gradient ovals</title>
+<style>body { margin: 24px; background: white; }</style>
+<svg width="480" height="160" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="split" gradientTransform="rotate(65 .5 .5)">
+      <stop offset="50%" stop-color="red"/>
+      <stop offset="50%" stop-color="blue"/>
+    </linearGradient>
+    <radialGradient id="fade">
+      <stop stop-color="lime"/>
+      <stop offset="100%" stop-color="blue"/>
+    </radialGradient>
+  </defs>
+  <ellipse cx="80.5" cy="80.5" rx="60" ry="40" fill="url(#split)"/>
+  <ellipse cx="240.5" cy="80.5" rx="60" ry="40" fill="url(#fade)" fill-opacity="0.5"/>
+  <circle cx="360" cy="80" r="10.492" fill="url(#split)"/>
+  <rect x="400" y="60" width="40" height="40" fill="red"/>
+</svg>

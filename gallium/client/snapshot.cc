@@ -317,17 +317,23 @@ bool Gradient(const base::ListValue& op, SkPaint& paint) {
   }
   SkGradient gradient({colors, positions, static_cast<SkTileMode>(tile)},
                       interpolation);
-  if (op[0] == "radial") {
-    std::array<float, 3> circle;
+  const bool radial = op[0] == "radial" || op[0] == "radialOval";
+  SkMatrix matrix = SkMatrix::I();
+  if (radial || op[0] == "linearOval") {
     std::array<float, 6> affine;
-    const auto* local = op[8].GetIfList();
-    if (!Coordinates(op, circle, 5) || !local ||
-        local->size() != affine.size() || !Coordinates(*local, affine, 0) ||
-        !ValidRadialGradient(circle[0], circle[1], circle[2], affine)) {
+    const auto* local = op[radial ? 8 : 14].GetIfList();
+    if (!local || local->size() != affine.size() ||
+        !Coordinates(*local, affine, 0) || !ValidGradientMatrix(affine)) {
       return false;
     }
-    SkMatrix matrix;
     matrix.setAffine(affine.data());
+  }
+  if (radial) {
+    std::array<float, 3> circle;
+    if (!Coordinates(op, circle, 5) ||
+        !ValidRadialGradient(circle[0], circle[1], circle[2])) {
+      return false;
+    }
     paint.setShader(SkShaders::RadialGradient({circle[0], circle[1]}, circle[2],
                                               gradient, &matrix));
   } else {
@@ -337,7 +343,7 @@ bool Gradient(const base::ListValue& op, SkPaint& paint) {
     }
     const SkPoint endpoints[] = {{points[0], points[1]},
                                  {points[2], points[3]}};
-    paint.setShader(SkShaders::LinearGradient(endpoints, gradient));
+    paint.setShader(SkShaders::LinearGradient(endpoints, gradient, &matrix));
   }
   return paint.getShader() != nullptr;
 }
@@ -436,6 +442,18 @@ bool Draw(SkCanvas& canvas,
   auto rect = SkRect::MakeXYWH(bounds[0], bounds[1], bounds[2], bounds[3]);
   if (name == "clip" && op.size() == 5) {
     canvas.clipRect(rect, true);
+    return true;
+  }
+  if ((name == "linearOval" && op.size() == 15) ||
+      (name == "radialOval" && op.size() == 14)) {
+    const double alpha = op[12].GetIfDouble().value_or(-1);
+    if (replay.mask_depth || !(alpha >= 0 && alpha <= 1) || !op[13].is_bool() ||
+        !Gradient(op, paint)) {
+      return false;
+    }
+    paint.setAlphaf(alpha);
+    paint.setAntiAlias(op[13].GetBool());
+    canvas.drawOval(rect, paint);
     return true;
   }
   if ((name == "linear" || name == "radial") && op.size() == 12 &&

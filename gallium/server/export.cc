@@ -861,24 +861,24 @@ class Encoder {
     return true;
   }
 
-  bool Gradient(const cc::DrawRectOp& draw) {
+  bool Gradient(const SkRect& rect, const cc::PaintFlags& flags, bool oval) {
     using Type = cc::PaintShader::Type;
-    const auto type = draw.flags.getShader()->shader_type();
+    const auto type = flags.getShader()->shader_type();
     // Blink builds CSS radials with two circles. Only accept them when Skia
     // has reduced them to a genuine single-center radial shader.
     const bool radial =
         type == Type::kRadialGradient || type == Type::kTwoPointConicalGradient;
-    if ((!radial && type != Type::kLinearGradient) ||
-        draw.flags.getAlphaf() != 1 || draw.flags.getLooper()) {
-      LOG(ERROR) << "gallium unsupported rect shader="
-                 << static_cast<int>(draw.flags.getShader()->shader_type())
-                 << " alpha=" << draw.flags.getAlphaf()
-                 << " looper=" << !!draw.flags.getLooper()
-                 << " depth=" << layer_depth_ << " size=" << draw.rect.width()
-                 << "x" << draw.rect.height();
+    const float alpha = flags.getAlphaf();
+    if ((!radial && type != Type::kLinearGradient) || flags.getLooper() ||
+        (oval ? mask_depth_ || !(alpha >= 0 && alpha <= 1) : alpha != 1)) {
+      LOG(ERROR) << "gallium unsupported gradient type="
+                 << static_cast<int>(type) << " alpha=" << alpha
+                 << " looper=" << !!flags.getLooper()
+                 << " depth=" << layer_depth_ << " size=" << rect.width() << "x"
+                 << rect.height();
       return false;
     }
-    const auto paint = draw.flags.ToSkPaint();
+    const auto paint = flags.ToSkPaint();
     std::array<SkColor4f, 32> colors;
     std::array<float, 32> positions;
     SkShaderBase::GradientInfo info;
@@ -890,7 +890,7 @@ class Encoder {
         as_SB(paint.getShader())->asGradient(&info, &matrix) !=
             (radial ? SkShaderBase::GradientType::kRadial
                     : SkShaderBase::GradientType::kLinear) ||
-        (!radial && !matrix.isTranslate()) || info.fColorCount < 2 ||
+        (!radial && !oval && !matrix.isTranslate()) || info.fColorCount < 2 ||
         info.fColorCount > 32) {
       LOG(ERROR) << "gallium unsupported gradient shader="
                  << !!paint.getShader()
@@ -904,8 +904,8 @@ class Encoder {
                        .Append(positions[index])
                        .Append(Color(colors[index].toSkColor())));
     }
-    const auto& rect = draw.rect;
-    if (radial) {
+    base::ListValue local;
+    if (radial || oval) {
       const auto* shader = as_SB(paint.getShader());
       auto inner = shader->makeAsALocalMatrixShader(nullptr);
       if (inner) {
@@ -918,30 +918,45 @@ class Encoder {
       using Space = SkGradient::Interpolation::ColorSpace;
       const auto space = gradient->interpolation().fColorSpace;
       std::array<float, 6> affine;
-      const auto center = info.fPoint[0];
-      const float radius = info.fRadius[0];
       if ((space != Space::kDestination && space != Space::kSRGB) ||
           !gradient->colorSpace()->isSRGB() ||
-          !matrix.asAffine(affine.data()) ||
-          !ValidRadialGradient(center.x(), center.y(), radius, affine)) {
+          !matrix.asAffine(affine.data()) || !ValidGradientMatrix(affine)) {
         return false;
       }
-      base::ListValue local;
       for (float value : affine) {
         local.Append(value);
       }
-      ops_.Append(Command("radial", rect.x(), rect.y(), rect.width(),
-                          rect.height(), center.x(), center.y(), radius,
-                          std::move(local), static_cast<int>(info.fTileMode),
-                          info.fPremulInterp, std::move(stops)));
-      return true;
     }
-    const auto start = matrix.mapPoint(info.fPoint[0]);
-    const auto end = matrix.mapPoint(info.fPoint[1]);
-    ops_.Append(Command("linear", rect.x(), rect.y(), rect.width(),
-                        rect.height(), start.x(), start.y(), end.x(), end.y(),
-                        static_cast<int>(info.fTileMode), info.fPremulInterp,
-                        std::move(stops)));
+    base::ListValue command;
+    if (radial) {
+      const auto center = info.fPoint[0];
+      const float radius = info.fRadius[0];
+      if (!ValidRadialGradient(center.x(), center.y(), radius)) {
+        return false;
+      }
+      command = Command(oval ? "radialOval" : "radial", rect.x(), rect.y(),
+                        rect.width(), rect.height(), center.x(), center.y(),
+                        radius, std::move(local));
+    } else {
+      // A nonuniform local transform cannot be folded into the two endpoints.
+      const auto start =
+          oval ? info.fPoint[0] : matrix.mapPoint(info.fPoint[0]);
+      const auto end = oval ? info.fPoint[1] : matrix.mapPoint(info.fPoint[1]);
+      command = Command(oval ? "linearOval" : "linear", rect.x(), rect.y(),
+                        rect.width(), rect.height(), start.x(), start.y(),
+                        end.x(), end.y());
+    }
+    command.Append(static_cast<int>(info.fTileMode));
+    command.Append(info.fPremulInterp);
+    command.Append(std::move(stops));
+    if (oval) {
+      command.Append(alpha);
+      command.Append(flags.isAntiAlias());
+      if (!radial) {
+        command.Append(std::move(local));
+      }
+    }
+    ops_.Append(std::move(command));
     return true;
   }
 
@@ -1024,7 +1039,8 @@ class Encoder {
       bool multiply_layer = op.GetType() == kSaveLayer &&
                             flags.getBlendMode() == SkBlendMode::kMultiply;
       if ((!shape && flags.getStyle() != cc::PaintFlags::kFill_Style) ||
-          (flags.getShader() && op.GetType() != kDrawRect) ||
+          (flags.getShader() && op.GetType() != kDrawRect &&
+           op.GetType() != kDrawOval) ||
           ((flags.getShader() || flags.getLooper()) &&
            (!shape || flags.getStyle() != cc::PaintFlags::kFill_Style ||
             flags.getBlendMode() != SkBlendMode::kSrcOver)) ||
@@ -1150,7 +1166,7 @@ class Encoder {
       case kDrawRect: {
         const auto& draw = static_cast<const cc::DrawRectOp&>(op);
         if (draw.flags.getShader()) {
-          return Gradient(draw);
+          return Gradient(draw.rect, draw.flags, /*oval=*/false);
         }
         if (draw.flags.getLooper() ||
             draw.flags.getStyle() != cc::PaintFlags::kFill_Style ||
@@ -1181,6 +1197,9 @@ class Encoder {
       }
       case kDrawOval: {
         const auto& draw = static_cast<const cc::DrawOvalOp&>(op);
+        if (draw.flags.getShader()) {
+          return Gradient(draw.oval, draw.flags, /*oval=*/true);
+        }
         return Shape(SkPath::Oval(draw.oval), draw.flags);
       }
       case kDrawRRect: {

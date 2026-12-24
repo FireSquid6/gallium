@@ -53,10 +53,8 @@ using SessionNames = std::vector<std::string>;
 inline constexpr size_t kMaxSnapshotBytes = 2 * 1024 * 1024;
 inline constexpr size_t kMaxPaintOps = 8192;
 inline constexpr int kMaxShadowSigma = 48;
-bool ValidRadialGradient(float cx,
-                         float cy,
-                         float radius,
-                         const std::array<float, 6>& matrix);
+bool ValidGradientMatrix(const std::array<float, 6>& matrix);
+bool ValidRadialGradient(float cx, float cy, float radius);
 inline constexpr std::array<float, 20> kInvertRGB = {
     -1, 0, 0, 0, 1, 0, -1, 0, 0, 1, 0, 0, -1, 0, 1, 0, 0, 0, 1, 0};
 

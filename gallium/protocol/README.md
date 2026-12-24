@@ -158,6 +158,12 @@ renderable update must reset. Invalid updates close the connection.
   The local affine matrix uses the `matrix` order, with linear coefficients
   and their inverse bounded by 128. Ellipses retain this transform. Sweep
   and unreduced two-circle gradients are unsupported.
+  `linearOval` and `radialOval` fill the ellipse inscribed in the same bounds.
+  Both append paint alpha (0–1) and boolean antialiasing after `stops`.
+  `linearOval` also appends the six-number local affine matrix after those
+  fields; its endpoints are in shader space. `radialOval` retains the matrix
+  in the radial command's usual position. The same matrix limits apply.
+  Only plain SrcOver fills outside mask or filtered groups qualify.
 * `["protected-image",x,y,w,h]` and `["budget-image",x,y,w,h]` mark static
   images blocked by readback policy or the per-replay byte cap. No bytes are
   decoded or transferred for these draws. `["missing-glyph",x,y,w,h]` marks

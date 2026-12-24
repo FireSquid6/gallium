@@ -160,6 +160,39 @@ TEST(SnapshotTest, RadialUsesLocalEllipseAndPremultipliedAlpha) {
   }
 }
 
+TEST(SnapshotTest, GradientOvalsKeepLocalMatrixCoverageAndPaintAlpha) {
+  auto page = RenderStream().Apply(Full(R"(
+    ["linearOval",10.5,10.5,40,20,0,0,1,0,0,true,
+     [[0,"ffff0000"],[0.5,"ffff0000"],[0.5,"ff0000ff"],[1,"ff0000ff"]],
+     1,true,[0,20,-40,0,50.5,10.5]],
+    ["radialOval",60,10,40,20,0,0,1,[20,0,0,10,80.5,20.5],0,true,
+     [[0,"ff00ff00"],[1,"ff0000ff"]],0.5,false],
+    ["rect",110,10,10,10,"ffff0000"])"));
+  ASSERT_TRUE(page.has_value());
+  const auto& bitmap = page->bitmap;
+  EXPECT_EQ(bitmap.getColor(10, 10), SK_ColorWHITE);
+  EXPECT_EQ(bitmap.getColor(30, 19), SK_ColorRED);
+  EXPECT_EQ(bitmap.getColor(30, 21), SK_ColorBLUE);
+  const auto edge = bitmap.getColor(30, 10);
+  EXPECT_EQ(SkColorGetR(edge), 255u);
+  EXPECT_GT(SkColorGetG(edge), 0u);
+  EXPECT_LT(SkColorGetG(edge), 255u);
+  EXPECT_EQ(bitmap.getColor(60, 10), SK_ColorWHITE);
+  const auto center = bitmap.getColor(80, 20);
+  EXPECT_NEAR(SkColorGetR(center), 128, 1);
+  EXPECT_EQ(SkColorGetG(center), 255u);
+  EXPECT_NEAR(SkColorGetB(center), 128, 1);
+  EXPECT_EQ(bitmap.getColor(90, 20), bitmap.getColor(80, 25));
+  EXPECT_EQ(bitmap.getColor(115, 15), SK_ColorRED);
+  for (auto options : {"1,true", "1,true,[0,0,0,1,0,0]", "1,1,[1,0,0,1,0,0]",
+                       "1.1,true,[1,0,0,1,0,0]", "1,true,[1,0,0,1,0,0,0]"}) {
+    auto op =
+        base::StrCat({R"(["linearOval",0,0,20,20,0,0,1,0,0,true,)",
+                      R"([[0,"ffff0000"],[1,"ff0000ff"]],)", options, "]"});
+    EXPECT_EQ(RenderStream().Apply(Full(op)).error(), PageError::kInvalid);
+  }
+}
+
 TEST(SnapshotTest, ClipsAndStrokesEvenOddConics) {
   constexpr std::string_view path =
       R"(["path",[["M",0,40],["K",20,0,40,40,3],["Z"],)"
