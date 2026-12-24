@@ -1,1 +1,25 @@
-<!doctype html><iframe width=350 height=240 src="http://127.0.0.1:38785/child.html"></iframe>
+<!doctype html>
+<meta charset="utf-8">
+<title>Gallium middle frame</title>
+<style>
+  body { margin: 16px; background: #633881; color: white; font: 20px/32px sans-serif; }
+  main { width: 352px; height: 160px; overflow: hidden; background: #506080; }
+  iframe { display: block; border: 0; transform: translate(16px, 8px); }
+  @media (max-width: 450px) { iframe { width: 384px; height: 232px; } }
+</style>
+<header>Middle · localhost</header>
+<main>
+  <iframe title="Leaf" src="http://127.0.0.1:38785/child.html" width="400" height="240"></iframe>
+</main>
+<script>
+  const frame = document.querySelector('iframe');
+  window.onmessage = event => {
+    if (event.source !== parent || event.origin !== 'http://127.0.0.1:38785') return;
+    if (event.data === 'toggle') {
+      if (frame.isConnected) frame.remove();
+      else document.querySelector('main').append(frame);
+    } else if (event.data === 'update' && frame.isConnected) {
+      frame.contentWindow.postMessage('update', 'http://127.0.0.1:38785');
+    }
+  };
+</script>

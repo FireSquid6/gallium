@@ -41,17 +41,30 @@ titles or logs. Coordinates are CSS pixels from the content viewport origin.
    and require `Revision 1`. Reject blank, stale or unsupported presentations.
 
 5. Open `http://127.0.0.1:38785/nested.html` (127 → localhost → 127).
-   Require **Unsupported rendering** with no prior content, not offline.
-   Navigate to `/` again; require a fresh baseline with Revision 0.
+   Require `slots=1/1/0` in the same view for the parent, middle and leaf,
+   with different simultaneous sandboxed renderer PIDs on each adjacent hop.
+   Parent and leaf may share a PID. The purple middle starts at (48,120),
+   green leaf at (80,176), clipped to 336×152. The amber parent label at
+   (352,256) must cover green, purple and navy in that order. No red strip.
+6. **Update leaf** twice, observing Revision 1 and 2. Only the leaf document
+   changes. Require a new wire commit on the 400×240 leaf export without
+   waiting for another parent export. Repeat the two resize cycles and reset
+   from step 3. Here the middle changes 500×360 → 416×280, leaf 400×240 →
+   384×232, and the content and label move down 32px. Revision 2 persists.
+7. **Toggle leaf** removes green but keeps purple; toggle back to Revision 0,
+   then update to 1. **Remove middle** leaves only slate under the label;
+   **Reinsert middle** restores both frames at Revision 0. Return to `/`
+   and require the original direct-child fixture at Revision 0.
 
 Stop the fixture with Ctrl-C. Run `out/Gallium/gallium_server_unittests`
 for generation, clip containment and aggregate budget checks. This checks
 ordinary embedding, not provider challenges or cross-frame input.
 
-Gallium resolves only direct child widgets in the tab's live primary tree.
+Gallium resolves up to two direct widget edges in the live primary tree.
 The browser matches the authenticated renderer and exact LocalSurfaceId
 (token and both sequences) to one widget, then supplies its FrameSinkId.
-Only an exact match to the private slot's range end is eligible. Missing,
-stale, nested or mismatched contributions fail closed; a fresh matching
+At each hop the private slot's range end must match a direct child of the
+embedding widget. Missing, stale, deeper or mismatched contributions fail
+closed; a fresh matching
 export restores the view. The initial scope is DSF 1, matching bounds and
 ordinary flat layers. No surface IDs or page pixels go to the client.

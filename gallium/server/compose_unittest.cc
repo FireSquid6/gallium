@@ -24,11 +24,13 @@ class ComposeTest : public testing::Test {
  protected:
   const base::UnguessableToken token = base::UnguessableToken::Create();
   const viz::SurfaceId surface{{1, 2}, {3, 4, token}};
+  const viz::SurfaceId main{{1, 1}, {1, 1, token}};
+  const viz::SurfaceId leaf{{1, 3}, {1, 1, token}};
   Frame root = Example();
   Frame child = Example();
 
   bool Rejected() {
-    return Compose(root, {{1, surface}}, {{surface, &child}})
+    return Compose(main, root, {{1, surface}}, {{surface, {main, &child, {}}}})
         ->state.contains("error");
   }
 };
@@ -39,12 +41,14 @@ TEST_F(ComposeTest, RequiresExactLiveSinkAndBothSequences) {
         viz::SurfaceId({1, 2}, {2, 4, token}),
         viz::SurfaceId({1, 2}, {3, 5, token}),
         viz::SurfaceId({1, 2}, {3, 4, base::UnguessableToken::Create()})}) {
-    EXPECT_TRUE(Compose(root, {{1, other}}, {{surface, &child}})
-                    ->state.contains("error"));
+    EXPECT_TRUE(
+        Compose(main, root, {{1, other}}, {{surface, {main, &child, {}}}})
+            ->state.contains("error"));
   }
-  EXPECT_TRUE(Compose(root, {{1, surface}}, {})->state.contains("error"));
-  EXPECT_TRUE(Compose(root, {{2, surface}}, {{surface, &child}})
-                  ->state.contains("error"));
+  EXPECT_TRUE(Compose(main, root, {{1, surface}}, {})->state.contains("error"));
+  EXPECT_TRUE(
+      Compose(main, root, {{2, surface}}, {{surface, {main, &child, {}}}})
+          ->state.contains("error"));
   child.state.Set("width", 41);
   EXPECT_TRUE(Rejected());
 }
@@ -61,7 +65,8 @@ TEST_F(ComposeTest, ReplacesOnlySlotPaintAndKeepsIndependentBackdrop) {
                   .Append(40)
                   .Append(30)
                   .Append("FF00FF00"));
-  auto result = Compose(root, {{1, surface}}, {{surface, &child}});
+  auto result =
+      Compose(main, root, {{1, surface}}, {{surface, {main, &child, {}}}});
   ASSERT_FALSE(result->state.contains("error"));
   EXPECT_EQ(*geometry,
             *result->state.FindListByDottedPath("layers.1.geometry"));
@@ -69,6 +74,77 @@ TEST_F(ComposeTest, ReplacesOnlySlotPaintAndKeepsIndependentBackdrop) {
   ASSERT_EQ(8u, paint->size());
   EXPECT_EQ((*ops)[0], (*paint)[5]);
   EXPECT_TRUE(root.state.FindListByDottedPath("layers.1.ops")->empty());
+}
+
+TEST_F(ComposeTest, RequiresExactBrowserEdgeAtEveryHop) {
+  Frame grandchild = Example();
+  auto* paint = grandchild.state.FindListByDottedPath("layers.1.ops");
+  paint->Append(base::ListValue()
+                    .Append("rect")
+                    .Append(0)
+                    .Append(0)
+                    .Append(10)
+                    .Append(10)
+                    .Append("FFFF0000"));
+  std::map<viz::SurfaceId, ChildFrame> children{
+      {surface, {main, &child, {{1, leaf}}}},
+      {leaf, {surface, &grandchild, {}}}};
+  auto compose = [&] { return Compose(main, root, {{1, surface}}, children); };
+  auto result = compose();
+  const auto* ops = result->state.FindListByDottedPath("layers.1.ops");
+  ASSERT_TRUE(ops);
+  ASSERT_EQ(15u, ops->size());
+  EXPECT_EQ((*paint)[0], (*ops)[10]);
+  EXPECT_TRUE(
+      Compose(main, root, {{1, leaf}}, children)->state.contains("error"));
+
+  children.at(leaf).parent = main;
+  EXPECT_TRUE(compose()->state.contains("error"));
+  children.at(leaf).parent = viz::SurfaceId({1, 2}, {3, 5, token});
+  EXPECT_TRUE(compose()->state.contains("error"));
+  children.at(leaf).parent = surface;
+
+  const viz::SurfaceId extra{{1, 4}, {1, 1, token}};
+  children.at(leaf).slots = {{1, extra}};
+  children.emplace(extra, ChildFrame{leaf, &root, {}});
+  paint->clear();
+  EXPECT_TRUE(compose()->state.contains("error"));
+  children.erase(leaf);
+  EXPECT_TRUE(compose()->state.contains("error"));
+}
+
+TEST_F(ComposeTest, ChargesNestedGroupsAndOffscreenWork) {
+  Frame grandchild = Example();
+  auto* paint = grandchild.state.FindListByDottedPath("layers.1.ops");
+  for (int depth = 0; depth < 7; ++depth) {
+    paint->Append(base::ListValue().Append("invert"));
+  }
+  for (int depth = 0; depth < 7; ++depth) {
+    paint->Append(base::ListValue().Append("restore"));
+  }
+  auto compose = [&] {
+    return Compose(main, root, {{1, surface}},
+                   {{surface, {main, &child, {{1, leaf}}}},
+                    {leaf, {surface, &grandchild, {}}}});
+  };
+  EXPECT_TRUE(compose()->state.contains("error"));
+  paint->clear();
+  for (auto* frame : {&root, &child, &grandchild}) {
+    frame->state.Set("width", 2048);
+    frame->state.Set("height", 2048);
+    auto* geometry = frame->state.FindListByDottedPath("layers.1.geometry");
+    for (int index : {2, 3, 10, 11}) {
+      (*geometry)[index] = base::Value(2048);
+    }
+  }
+  for (int group = 0; group < 6; ++group) {
+    paint->Append(base::ListValue().Append("invert"));
+    paint->Append(base::ListValue().Append("restore"));
+  }
+  EXPECT_FALSE(compose()->state.contains("error"));
+  paint->Append(base::ListValue().Append("invert"));
+  paint->Append(base::ListValue().Append("restore"));
+  EXPECT_TRUE(compose()->state.contains("error"));
 }
 
 TEST_F(ComposeTest, RejectsClipEscapeAndChargesBrowserCommands) {

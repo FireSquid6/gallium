@@ -116,15 +116,20 @@ surface under the root can group unmasked children. Its content clip and child
 transforms stay in surface space. Paint groups support exact RGB inversion,
 not arbitrary image filters. Other compositor masks or surfaces, unsupported
 paint/shaders, GPU-backed images and generic video paint fail visibly, not via a
-readback. In particular, an OOPIF contributes a `kSurface` referencing Viz
-content, not paint in the parent; the child renderer's export is not a
-replacement for that contribution. Browser routing matches the primary
-frame's process **and** the embed token from its Aura window's LocalSurfaceId
-to the cc tree's parent-assigned surface. Neither a shared process nor an
-identical cc source frame number can route paint to another tab. Accelerated canvas/WebGL can contribute
+readback. An [out-of-process frame](../fixtures/embedded-frame/README.md)
+can occupy an empty flat `kSurface` slot up to two widget hops below the
+primary frame. The browser matches the exporting process and exact live
+LocalSurfaceId to one widget. Each slot must name a current direct widget
+child in that tab by full SurfaceId, with matching dimensions at DSF 1.
+Only paint and assets enter the wire state. Missing edges, deeper nesting
+and budget overflow fail visibly. Per tab, at most 129 captures and 4 MiB of
+capture JSON are retained; the final 129-layer and 2 MiB limits apply to the
+whole tree. The browser bounds group and shadow work by the enclosing root
+layer clips; the client independently charges actual device clips.
+Accelerated canvas/WebGL can contribute
 `kTexture` or texture-backed paint; `kVideo`, UI resources, other scrollbars,
 mirrors and view transitions also need separate representations. No Viz
-aggregation, remote resource handles or OOPIF stitching is implemented.
+aggregation or remote resource handles are implemented.
 Changes solely inside such external resources have no supported paint update.
 
 ## Stage manually (not part of connecting)

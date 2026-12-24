@@ -9,6 +9,7 @@
 #include <memory>
 
 #include "base/containers/flat_map.h"
+#include "base/memory/raw_ptr.h"
 #include "base/values.h"
 #include "components/viz/common/surfaces/surface_id.h"
 
@@ -18,13 +19,23 @@ struct Frame {
   base::DictValue state;
 };
 
+inline constexpr int kMaxFrameHops = 2;
+
+// Browser-owned edges, never serialized into Frame::state.
+struct ChildFrame {
+  viz::SurfaceId parent;
+  raw_ptr<const Frame> frame;
+  base::flat_map<int, viz::SurfaceId> slots;
+};
+
 bool ValidViewport(const base::DictValue& value);
 bool ValidFrame(const base::DictValue& state);
 std::shared_ptr<const Frame> Unsupported();
 std::shared_ptr<const Frame> Compose(
+    const viz::SurfaceId& root_surface,
     const Frame& root,
     const base::flat_map<int, viz::SurfaceId>& slots,
-    const std::map<viz::SurfaceId, const Frame*>& children);
+    const std::map<viz::SurfaceId, ChildFrame>& children);
 }  // namespace gallium
 
 #endif  // GALLIUM_SERVER_COMPOSE_H_

@@ -1,1 +1,38 @@
-<!doctype html><title>Unsupported nested</title><iframe width=500 height=360 src="http://localhost:38785/middle.html"></iframe>
+<!doctype html>
+<meta charset="utf-8">
+<title>Gallium nested frames</title>
+<style>
+  body { margin: 32px; background: #122040; color: white; font: 20px/32px sans-serif; }
+  button { font: inherit; }
+  main { position: absolute; left: 32px; top: 112px; width: 448px; height: 240px;
+         overflow: hidden; background: #506080; }
+  iframe { display: block; border: 0; transform: translate(16px, 8px); }
+  aside { position: absolute; left: 352px; top: 256px; width: 176px; line-height: 48px;
+          background: #ffbd40; color: #122040; text-align: center; }
+  @media (max-width: 700px) {
+    main { top: 144px; }
+    iframe { width: 416px; height: 280px; }
+    aside { top: 288px; }
+  }
+</style>
+<header>Parent · 127.0.0.1</header>
+<button id="update">Update leaf</button>
+<button id="toggle">Toggle leaf</button>
+<button id="outer">Remove middle</button>
+<main>
+  <iframe title="Middle" src="http://localhost:38785/middle.html" width="500" height="360"></iframe>
+</main>
+<aside>Parent on top</aside>
+<script>
+  const frame = document.querySelector('iframe');
+  const send = action => frame.contentWindow.postMessage(action, 'http://localhost:38785');
+  document.querySelector('#update').onclick = () => send('update');
+  document.querySelector('#toggle').onclick = () => send('toggle');
+  document.querySelector('#outer').onclick = event => {
+    if (frame.isConnected) frame.remove();
+    else document.querySelector('main').append(frame);
+    event.target.textContent = frame.isConnected ? 'Remove middle' : 'Reinsert middle';
+    document.querySelector('#update').disabled = !frame.isConnected;
+    document.querySelector('#toggle').disabled = !frame.isConnected;
+  };
+</script>

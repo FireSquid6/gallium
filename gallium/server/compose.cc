@@ -4,9 +4,13 @@
 
 #include "gallium/server/compose.h"
 
+#include <algorithm>
 #include <set>
+#include <vector>
 
 #include "base/json/json_writer.h"
+#include "base/logging.h"
+#include "base/memory/raw_ref.h"
 #include "base/strings/string_number_conversions.h"
 #include "gallium/protocol/session.h"
 
@@ -54,8 +58,13 @@ bool ValidFrame(const Dict& state) {
 namespace {
 // Check each renderer's stack independently before nesting its commands. A
 // child restore must never pop the browser's clip or touch a sibling layer.
-bool Balanced(const List& ops) {
+bool Balanced(const List& ops, bool opacity, size_t& groups) {
   int depth = 0;
+  std::vector<int> layers;
+  if (opacity) {
+    layers.push_back(0);
+    ++groups;
+  }
   for (const auto& item : ops) {
     auto* op = item.GetIfList();
     if (!op || op->empty() || !(*op)[0].is_string()) {
@@ -66,8 +75,22 @@ bool Balanced(const List& ops) {
       if (++depth > 64) {
         return false;
       }
-    } else if (name == "restore" && --depth < 0) {
-      return false;
+      if (name != "save") {
+        layers.push_back(depth);
+        ++groups;
+        if (layers.size() > 8) {
+          return false;
+        }
+      }
+    } else if (name == "shadow") {
+      ++groups;
+    } else if (name == "restore") {
+      if (!layers.empty() && layers.back() == depth) {
+        layers.pop_back();
+      }
+      if (--depth < 0) {
+        return false;
+      }
     }
   }
   return depth == 0;
@@ -85,9 +108,6 @@ bool AppendChild(Dict& slot, const Dict& child) {
         *child.FindDict("layers")->FindDict(base::NumberToString(id.GetInt()));
     const auto& geometry = *layer.FindList("geometry");
     const auto& paint = *layer.FindList("ops");
-    if (!Balanced(paint)) {
-      return false;
-    }
     ops.Append(List().Append("save"));
     ops.Append(List()
                    .Append("clip")
@@ -116,7 +136,7 @@ bool AppendChild(Dict& slot, const Dict& child) {
   return true;
 }
 
-bool WithinBudget(const Dict& state) {
+bool WithinBudget(const Dict& state, bool composed) {
   const auto& assets = *state.FindDict("assets");
   if (assets.size() > 4096) {
     return false;
@@ -134,11 +154,26 @@ bool WithinBudget(const Dict& state) {
       unique += (*asset)[1].GetList().size();
     }
   }
+  size_t remaining = 32 * 1024 * 1024;
   for (auto [key, value] : *state.FindDict("layers")) {
     const auto& ops = *value.GetDict().FindList("ops");
     count += ops.size();
-    if (count > kMaxPaintOps || !Balanced(ops)) {
+    const auto& geometry = *value.GetDict().FindList("geometry");
+    size_t groups = 0;
+    if (count > kMaxPaintOps ||
+        !Balanced(ops, geometry[12].GetDouble() < 1, groups)) {
       return false;
+    }
+    if (composed) {
+      // Every nested device clip is contained in this outer layer clip.
+      int width = std::min(*state.FindInt("width"),
+                           geometry[2].GetIfInt().value_or(2048));
+      int height = std::min(*state.FindInt("height"),
+                            geometry[3].GetIfInt().value_or(2048));
+      if (width < 0 || height < 0 || groups * width * height > remaining) {
+        return false;
+      }
+      remaining -= groups * width * height;
     }
     for (const auto& item : ops) {
       const auto& op = item.GetList();
@@ -177,6 +212,52 @@ bool WithinBudget(const Dict& state) {
   }
   return unique <= 32768 && expanded <= 131072 && pixels <= 1024 * 1024 / 4;
 }
+
+struct Composition {
+  raw_ref<const std::map<viz::SurfaceId, ChildFrame>> children;
+  raw_ref<Dict> assets;
+  std::set<viz::SurfaceId> used;
+  size_t layers = 0;
+
+  bool Fill(Dict& state,
+            const viz::SurfaceId& parent,
+            const base::flat_map<int, viz::SurfaceId>& slots,
+            int depth) {
+    if (slots.size() > 128 || (depth == kMaxFrameHops && !slots.empty()) ||
+        (layers += state.FindList("order")->size()) > 129) {
+      return false;
+    }
+    for (const auto& [id, surface] : slots) {
+      auto* slot = state.FindDict("layers")->FindDict(base::NumberToString(id));
+      auto found = children->find(surface);
+      if (!slot || !surface.is_valid() || found == children->end() ||
+          found->second.parent != parent || !used.insert(surface).second) {
+        VLOG(1) << "gallium missing or invalid direct frame edge";
+        return false;
+      }
+      const auto& child = found->second;
+      if (!child.frame || !ValidFrame(child.frame->state) ||
+          !WithinBudget(child.frame->state, false)) {
+        return false;
+      }
+      auto nested = child.frame->state.Clone();
+      if (!Fill(nested, surface, child.slots, depth + 1) ||
+          !AppendChild(*slot, nested)) {
+        return false;
+      }
+      for (auto [key, asset] : *nested.FindDict("assets")) {
+        if (const auto* existing = assets->Find(key)) {
+          if (*existing != asset) {
+            return false;
+          }
+        } else {
+          assets->Set(key, asset.Clone());
+        }
+      }
+    }
+    return true;
+  }
+};
 }  // namespace
 
 std::shared_ptr<const Frame> Unsupported() {
@@ -184,40 +265,20 @@ std::shared_ptr<const Frame> Unsupported() {
 }
 
 std::shared_ptr<const Frame> Compose(
+    const viz::SurfaceId& root_surface,
     const Frame& root,
     const base::flat_map<int, viz::SurfaceId>& slots,
-    const std::map<viz::SurfaceId, const Frame*>& children) {
-  if (!ValidFrame(root.state) || slots.size() > 128) {
+    const std::map<viz::SurfaceId, ChildFrame>& children) {
+  if (!root_surface.is_valid() || !ValidFrame(root.state) ||
+      !WithinBudget(root.state, false)) {
     return Unsupported();
   }
   auto state = root.state.Clone();
-  auto& assets = *state.FindDict("assets");
-  size_t layers = state.FindList("order")->size();
-  std::set<viz::SurfaceId> used;
-  for (const auto& [id, surface] : slots) {
-    auto* slot = state.FindDict("layers")->FindDict(base::NumberToString(id));
-    auto found = children.find(surface);
-    if (!slot || !surface.is_valid() || found == children.end() ||
-        !used.insert(surface).second) {
-      return Unsupported();
-    }
-    const auto& child = found->second->state;
-    if (!ValidFrame(child) ||
-        (layers += child.FindList("order")->size()) > 129 ||
-        !AppendChild(*slot, child)) {
-      return Unsupported();
-    }
-    for (auto [key, asset] : *child.FindDict("assets")) {
-      if (const auto* existing = assets.Find(key)) {
-        if (*existing != asset) {
-          return Unsupported();
-        }
-      } else {
-        assets.Set(key, asset.Clone());
-      }
-    }
-  }
-  if (!WithinBudget(state)) {
+  Composition composition{
+      raw_ref(children), raw_ref(*state.FindDict("assets")), {root_surface}};
+  if (!composition.Fill(state, root_surface, slots, 0) ||
+      !WithinBudget(state, true)) {
+    VLOG(1) << "gallium unsupported frame composition or aggregate budget";
     return Unsupported();
   }
   auto json = base::WriteJson(state);

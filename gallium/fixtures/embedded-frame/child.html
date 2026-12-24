@@ -9,9 +9,12 @@
 <div>Revision 0</div>
 <aside>Outside clip</aside>
 <script>
+  const nested = location.hostname === '127.0.0.1';
+  const parentOrigin = nested ? 'http://localhost:38785' : 'http://127.0.0.1:38785';
+  if (nested) document.querySelector('header').textContent = 'Leaf · 127.0.0.1';
   let revision = 0;
   window.onmessage = event => {
-    if (event.source !== parent || event.origin !== 'http://127.0.0.1:38785' ||
+    if (event.source !== parent || event.origin !== parentOrigin ||
         event.data !== 'update') return;
     document.querySelector('div').textContent = `Revision ${++revision}`;
   };

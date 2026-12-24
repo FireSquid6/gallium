@@ -56,12 +56,25 @@ struct Session;
 using Host = content::RenderFrameHost;
 using Widget = content::RenderWidgetHostImpl;
 
-bool DirectChild(Host* host, Host* main) {
-  // A local subframe shares its ancestor's widget. Only a distinct widget
-  // embedded by this root can occupy one of its surface slots.
-  return host->GetParent() && host->GetMainFrame() == main &&
-         host->GetParent()->GetRenderWidgetHost() ==
-             main->GetRenderWidgetHost();
+Host* EmbeddingRoot(Host* host) {
+  // Same-widget local frames contribute to one export, not separate slots.
+  auto* parent = host->GetParent();
+  while (parent && parent->GetParent() &&
+         parent->GetParent()->GetRenderWidgetHost() ==
+             parent->GetRenderWidgetHost()) {
+    parent = parent->GetParent();
+  }
+  return parent;
+}
+
+bool InScope(Host* host, Host* main) {
+  if (host->GetMainFrame() != main) {
+    return false;
+  }
+  for (int hops = 0; host && host != main && hops < kMaxFrameHops; ++hops) {
+    host = EmbeddingRoot(host);
+  }
+  return host == main;
 }
 
 viz::SurfaceId Current(Host* host) {
@@ -321,12 +334,13 @@ void Tab::Receive(Host* host, Capture capture) {
 
 void Tab::Refresh() {
   auto* main = web_contents()->GetPrimaryMainFrame();
-  std::map<viz::SurfaceId, const Frame*> children;
+  std::map<viz::SurfaceId, ChildFrame> children;
+  bool ambiguous = false;
   std::set<content::GlobalRenderFrameHostId> live;
   size_t bytes = 0;
   main->ForEachRenderFrameHost([&](Host* host) {
     const auto surface = Current(host);
-    if (!surface.is_valid() || (host != main && !DirectChild(host, main))) {
+    if (!surface.is_valid() || !InScope(host, main)) {
       return;
     }
     auto found = captures_.find(host->GetGlobalId());
@@ -342,16 +356,21 @@ void Tab::Refresh() {
     const auto& capture = found->second;
     live.insert(found->first);
     bytes += capture.bytes;
-    if (host != main && capture.slots.empty() &&
-        Widget::From(host->GetRenderWidgetHost())
-                ->GetView()
-                ->GetDeviceScaleFactor() == 1) {
-      children.emplace(capture.surface, capture.frame.get());
+    if (host != main && Widget::From(host->GetRenderWidgetHost())
+                                ->GetView()
+                                ->GetDeviceScaleFactor() == 1) {
+      auto parent = Current(EmbeddingRoot(host));
+      ambiguous |=
+          !children
+               .emplace(surface,
+                        ChildFrame{parent, capture.frame.get(), capture.slots})
+               .second;
     }
   });
   std::erase_if(captures_,
                 [&](const auto& item) { return !live.contains(item.first); });
-  if (bytes > 2 * kMaxSnapshotBytes || captures_.size() > 129) {
+  if (ambiguous || bytes > 2 * kMaxSnapshotBytes || captures_.size() > 129) {
+    children.clear();
     captures_.clear();
   }
   auto root = captures_.find(main->GetGlobalId());
@@ -366,7 +385,7 @@ void Tab::Refresh() {
     Update(capture.frame);
     return;
   }
-  Update(Compose(*capture.frame, capture.slots, children));
+  Update(Compose(capture.surface, *capture.frame, capture.slots, children));
 }
 
 void Tab::RenderFrameDeleted(Host* host) {
@@ -735,7 +754,7 @@ void Publish(content::ChildProcessId process,
     return;
   }
   auto* main = owner->web_contents()->GetPrimaryMainFrame();
-  if (match != main && !DirectChild(match, main)) {
+  if (!InScope(match, main)) {
     return;
   }
   VLOG(1) << "gallium widget view=" << owner->view
