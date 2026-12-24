@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Record tile ready</title>
+<style>
+  body { margin: 32px; background: white; }
+  button { position: relative; width: 160px; height: 48px; border: 0;
+           color: white; background: #16469c; }
+  .tile::after { content: ''; position: absolute; top: 50%; right: 16px;
+    transform: translateY(-50%); width: 7px; height: 12px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 6.7 12'%3E%3Cpath fill='white' d='M0 0L6.7 6 0 12V9L3.4 6 0 3Z'/%3E%3C/svg%3E"); }
+  .repeat::after { width: 14px; background-size: 7px 12px; }
+</style>
+<button onclick="this.className = 'tile'; document.title = 'One tile'">Show arrow</button>
+<button onclick="this.className = 'tile repeat'; document.title = 'Repeated tile'">Repeat arrow</button>

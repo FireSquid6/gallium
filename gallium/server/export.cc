@@ -874,6 +874,38 @@ class Encoder {
     return true;
   }
 
+  bool RecordTile(const cc::DrawRectOp& draw,
+                  const cc::ScrollOffsetMap& offsets,
+                  int depth) {
+    const auto& rect = draw.rect;
+    const auto* shader = draw.flags.getShader();
+    const auto* record = shader->paint_record();
+    // Blink can use a repeating SVG background for exactly one icon tile.
+    if (layer_depth_ || draw.flags.getLooper() || draw.flags.getAlphaf() != 1 ||
+        rect.isEmpty() || !rect.isFinite() || rect.width() > 64 ||
+        rect.height() > 64 || shader->tile() != rect ||
+        !shader->GetLocalMatrix().isIdentity() ||
+        shader->tx() != SkTileMode::kRepeat ||
+        shader->ty() != SkTileMode::kRepeat || !record ||
+        record->is_read_back_disallowed() ||
+        shader->HasReadBackDisallowedContent()) {
+      return false;
+    }
+
+    // Isolate the tile's blends from the page and charge normal replay limits.
+    ops_.Append(Command("save"));
+    ops_.Append(Command("clip", rect.x(), rect.y(), rect.width(), rect.height()));
+    ops_.Append(Command("layer", 1.0, static_cast<int>(SkBlendMode::kSrcOver)));
+    ++layer_depth_;
+    if (!Record(*record, offsets, depth + 1)) {
+      return false;
+    }
+    --layer_depth_;
+    ops_.Append(Command("restore"));
+    ops_.Append(Command("restore"));
+    return true;
+  }
+
   bool Gradient(const SkRect& rect, const cc::PaintFlags& flags, bool oval) {
     using Type = cc::PaintShader::Type;
     const auto type = flags.getShader()->shader_type();
@@ -1178,7 +1210,10 @@ class Encoder {
       }
       case kDrawRect: {
         const auto& draw = static_cast<const cc::DrawRectOp&>(op);
-        if (draw.flags.getShader()) {
+        if (const auto* shader = draw.flags.getShader()) {
+          if (shader->shader_type() == cc::PaintShader::Type::kPaintRecord) {
+            return RecordTile(draw, offsets, depth);
+          }
           return Gradient(draw.rect, draw.flags, /*oval=*/false);
         }
         if (draw.flags.getLooper() ||
