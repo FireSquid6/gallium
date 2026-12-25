@@ -35,4 +35,13 @@ Initial setup: clean tracked base; only the original checkout has unrelated untr
 - Child verification: `/usr/bin/python3 -B gallium/server/bridge_test.py -v` passed 5/5. An empty isolated `adm` workspace was created, inspected and destroyed; no app was launched. These are not rendering acceptance checks.
 - Native/runtime limitation: missing pinned GN/autoninja/gclient, DEPS and a matching build workspace/binaries on minibox-one. `/data/gallium` is absent. An existing listener owns `/run/user/1000/gallium/server.sock`; left untouched. No native/rendering tests claimed. R2–R5 remain unchecked.
 - Implementation scope was refined from R1 evidence, not reduced to bypass environment limitations. Before R2 mutation, find an approved provisioned workspace or obtain the user's help; do not substitute host tools or unverified source-only checks.
-- This checklist and R1 report are being committed/pushed together as the first checkpoint. No product or test code changed.
+- R1 checklist/report committed and pushed as `4443edd3d0ac4ffaf4f9fa298c4ce96c95ccedec` to `origin/fix/rendering-prefetched-scroll`. No product or test code changed.
+
+### R2 prerequisite checkpoint — not accepted
+
+- Astra 6.3 child `t1k1` (`gallium-r2-build-astra`) completed bounded read-only build discovery; report collected and child closed. Manager read `GALLIUM_BUILD_READINESS.md` and inspected status: only that report was added; no implementation/test edits or native checks.
+- Documented `desktop` builder is unreachable via Herdr and strict noninteractive SSH (port 22 timeouts). Its `/data/gallium/workspace` remains unverified, not known missing.
+- Accessible alternatives do not resolve prerequisites: minibox-one has no mounted `/data`/pinned toolchain and project instructions prohibit using its rotational `/archive` or staging role for build trees; deisslaptop has 72 GiB free and no provisioned build workspace; mac-mini is Darwin. No global installation, privilege escalation, storage migration, service change or live socket contact attempted.
+- Missing tools include pinned depot_tools/gclient/autoninja and Chromium GN/DEPS/compiler/sysroot. Cannot install them safely within the approved build layout here; stop implementation rather than claim unverified work.
+- Human action needed: restore trusted access to `desktop` and confirm exclusive handoff of `/data/gallium/workspace`, or designate an approved provisioned Linux x86-64 builder. Also establish an approved isolated runtime for both test server and SSH bridge, not the occupied UID-1000 socket. R2–R5 stay unchecked.
+- Resume at this prerequisite checkpoint; do not rerun R1 or start implementation before build readiness is established. No more children remain running.
