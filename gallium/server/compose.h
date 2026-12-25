@@ -7,6 +7,7 @@
 
 #include <map>
 #include <memory>
+#include <string_view>
 
 #include "base/containers/flat_map.h"
 #include "base/memory/raw_ptr.h"
@@ -50,8 +51,11 @@ bool AllowsHit(const InputSlots& slots,
                gfx::PointF local);
 
 bool ValidViewport(const base::DictValue& value);
-bool ValidFrame(const base::DictValue& state);
 bool ValidCapture(const base::DictValue& state, size_t bytes);
+std::shared_ptr<const Frame> ParseCapture(int source,
+                                          std::string_view json,
+                                          size_t slots,
+                                          int& video_layer);
 std::shared_ptr<const Frame> Unsupported();
 std::shared_ptr<const Frame> Compose(
     const viz::SurfaceId& root_surface,

@@ -713,6 +713,12 @@ bool PaintShader::IsOpaque() const {
   return fallback_color_.isOpaque();
 }
 
+PaintShader::SweepGradient PaintShader::GetSweepGradient() const {
+  DCHECK_EQ(Type::kSweepGradient, shader_type_);
+  return {center_, start_degrees_, end_degrees_, colors_, positions_,
+          gradient_interpolation_};
+}
+
 bool PaintShader::IsValid() const {
   switch (shader_type_) {
     case Type::kEmpty:

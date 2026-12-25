@@ -17,6 +17,10 @@ namespace gallium {
 
 inline constexpr int kMaxViewportDimension = 2048;
 
+// Preflight a complete capture with the same decoder and limits as the client,
+// but no raster device. Only browser composition may introduce missing-frame.
+bool ValidatePaint(const base::DictValue& state, size_t bytes, bool composed);
+
 struct Page {
   int commit;
   SkBitmap bitmap;

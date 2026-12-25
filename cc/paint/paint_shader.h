@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "base/gtest_prod_util.h"
+#include "base/memory/raw_span.h"
 #include "cc/paint/image_analysis_state.h"
 #include "cc/paint/paint_export.h"
 #include "cc/paint/paint_flags.h"
@@ -176,6 +177,18 @@ class CC_PAINT_EXPORT PaintShader : public SkRefCnt {
     return local_matrix_ ? *local_matrix_ : SkMatrix::I();
   }
   Type shader_type() const { return shader_type_; }
+
+  // Skia normalizes angles, tiling and stops when building the shader.
+  struct SweepGradient {
+    SkPoint center;
+    SkScalar start_degrees;
+    SkScalar end_degrees;
+    base::raw_span<const SkColor4f> colors;
+    base::raw_span<const SkScalar> positions;
+    SkGradient::Interpolation interpolation;
+  };
+  SweepGradient GetSweepGradient() const LIFETIME_BOUND;
+
   const PaintImage& paint_image() const {
     DCHECK_EQ(Type::kImage, shader_type_);
     return image_;

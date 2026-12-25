@@ -76,7 +76,7 @@ bool ValidId(std::string_view id) {
 
 std::string Identity(std::string_view build_id) {
   CHECK(ValidName(build_id));
-  return base::StrCat({"gallium/9\t", build_id});
+  return base::StrCat({"gallium/10\t", build_id});
 }
 
 bool ReadExactly(SessionStream& stream, base::span<char> remaining) {
@@ -134,6 +134,12 @@ Frame ReadJson(SessionStream& stream, size_t limit) {
 }
 
 }  // namespace
+
+bool ValidSweepAngles(double start, double end) {
+  return std::abs(start) <= 262144 && std::abs(end) <= 262144 &&
+         end - start == 360 &&
+         static_cast<float>(end) - static_cast<float>(start) == 360;
+}
 
 bool ValidRadialGradient(float cx, float cy, float radius) {
   constexpr float limit = 262144;

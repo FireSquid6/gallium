@@ -29,7 +29,7 @@ case $3 in
 stream = sys.stdin.buffer
 size = stream.read(2)
 hello = stream.read(int.from_bytes(size, "big"))
-assert hello == b"hello\tgallium/9\tlocal-123456"
+assert hello == b"hello\tgallium/10\tlocal-123456"
 sys.stdout.buffer.write(size + b"ready" + hello[5:])' ;;
   'tar '*) bash -c "$3"
     if [[ ${FAIL-} == checksum ]]; then echo corrupt >"$HOME"/.local/opt/gallium-releases/*/VERSION; fi ;;

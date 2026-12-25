@@ -60,6 +60,7 @@ inline constexpr size_t kCaptureLimit = 2 * kMaxSnapshotBytes;
 inline constexpr size_t kMaxPaintOps = 8192;
 inline constexpr int kMaxShadowSigma = 48;
 bool ValidGradientMatrix(const std::array<float, 6>& matrix);
+bool ValidSweepAngles(double start, double end);
 bool ValidRadialGradient(float cx, float cy, float radius);
 inline constexpr std::array<float, 20> kInvertRGB = {
     -1, 0, 0, 0, 1, 0, -1, 0, 0, 1, 0, 0, -1, 0, 1, 0, 0, 0, 1, 0};

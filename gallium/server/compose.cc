@@ -4,15 +4,16 @@
 
 #include "gallium/server/compose.h"
 
-#include <algorithm>
+#include <climits>
 #include <cmath>
 #include <set>
-#include <vector>
 
+#include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
 #include "base/memory/raw_ref.h"
 #include "base/strings/string_number_conversions.h"
+#include "gallium/client/snapshot.h"
 #include "gallium/protocol/session.h"
 #include "ui/gfx/geometry/rect_f.h"
 #include "ui/gfx/geometry/transform.h"
@@ -22,110 +23,17 @@ namespace {
 using List = base::ListValue;
 using Dict = base::DictValue;
 
-}  // namespace
-
-bool ValidViewport(const Dict& value) {
-  int width = value.FindInt("width").value_or(0);
-  int height = value.FindInt("height").value_or(0);
-  return width > 0 && width <= 2048 && height > 0 && height <= 2048;
-}
-
-bool ValidFrame(const Dict& state) {
-  const auto* order = state.FindList("order");
-  const auto* layers = state.FindDict("layers");
-  if (!ValidViewport(state) || !state.FindDict("assets") || !order ||
-      order->empty() || !layers || layers->size() > 129 ||
-      order->size() != layers->size() || state.contains("error")) {
-    return false;
-  }
-  std::set<int> seen;
-  for (const auto& id : *order) {
-    if (!id.is_int() || id.GetInt() <= 0 || !seen.insert(id.GetInt()).second) {
-      return false;
-    }
-    auto* layer = layers->FindDict(base::NumberToString(id.GetInt()));
-    if (!layer || layer->FindInt("id") != id.GetInt() ||
-        !layer->FindList("ops") || !layer->FindList("geometry") ||
-        layer->FindList("geometry")->size() != 13) {
-      return false;
-    }
-    // Only the browser can attest that a frame slot is isolated.
-    for (const auto& item : *layer->FindList("ops")) {
-      const auto* op = item.GetIfList();
-      if (op && !op->empty() && (*op)[0] == "missing-frame") {
-        return false;
-      }
-    }
-    for (const auto& value : *layer->FindList("geometry")) {
-      if (!value.is_double() && !value.is_int()) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-namespace {
-// Check each renderer's stack independently before nesting its commands. A
-// child restore must never pop the browser's clip or touch a sibling layer.
-bool Balanced(const List& ops, bool opacity, size_t& groups) {
-  int depth = 0;
-  std::vector<int> layers;
-  if (opacity) {
-    layers.push_back(0);
-    ++groups;
-  }
-  for (const auto& item : ops) {
-    auto* op = item.GetIfList();
-    if (!op || op->empty() || !(*op)[0].is_string()) {
-      return false;
-    }
-    const auto& name = (*op)[0];
-    if (name == "save" || name == "layer" || name == "invert" ||
-        name == "luma") {
-      if (++depth > 64) {
-        return false;
-      }
-      if (name != "save") {
-        layers.push_back(depth);
-        ++groups;
-        if (layers.size() > 8) {
-          return false;
-        }
-      }
-    } else if (name == "shadow") {
-      ++groups;
-    } else if (name == "restore") {
-      if (!layers.empty() && layers.back() == depth) {
-        layers.pop_back();
-      }
-      if (--depth < 0) {
-        return false;
-      }
-    }
-  }
-  return depth == 0;
-}
-
-bool ValidPlacement(const List& geometry) {
-  for (size_t index = 0; index < geometry.size(); ++index) {
-    const double limit = index >= 4 && index < 8 ? 128 : 262144;
-    if (std::abs(geometry[index].GetDouble()) > limit) {
-      return false;
-    }
-  }
-  return geometry[2].GetDouble() >= 0 && geometry[3].GetDouble() >= 0 &&
-         geometry[12].GetDouble() >= 0 && geometry[12].GetDouble() <= 1 &&
+bool ValidPlacement(const List& geometry, const ChildFrame& child) {
+  return child.width > 0 && child.width <= kMaxViewportDimension &&
+         child.height > 0 && child.height <= kMaxViewportDimension &&
+         geometry[10].GetIfInt() == child.width &&
+         geometry[11].GetIfInt() == child.height &&
          geometry[4].GetDouble() * geometry[7].GetDouble() !=
              geometry[5].GetDouble() * geometry[6].GetDouble();
 }
 
 bool MarkMissing(Dict& slot, const ChildFrame& child) {
-  const auto& bounds = *slot.FindList("geometry");
-  if (!child.slots.empty() || child.width <= 0 || child.width > 2048 ||
-      child.height <= 0 || child.height > 2048 ||
-      bounds[10].GetIfInt() != child.width ||
-      bounds[11].GetIfInt() != child.height) {
+  if (!child.slots.empty()) {
     return false;
   }
   slot.FindList("ops")->Append(List()
@@ -139,7 +47,7 @@ bool MarkMissing(Dict& slot, const ChildFrame& child) {
   return true;
 }
 
-bool AppendChild(Dict& slot, const Dict& child) {
+bool AppendChild(Dict& slot, const Dict& child, bool& unavailable) {
   const auto& bounds = *slot.FindList("geometry");
   auto& ops = *slot.FindList("ops");
   if (bounds[10].GetIfInt() != child.FindInt("width") ||
@@ -157,7 +65,8 @@ bool AppendChild(Dict& slot, const Dict& child) {
                    .Append(geometry[0].Clone())
                    .Append(geometry[1].Clone())
                    .Append(geometry[2].Clone())
-                   .Append(geometry[3].Clone()));
+                   .Append(geometry[3].Clone())
+                   .Append(true));
     auto matrix = List().Append("matrix");
     for (size_t index = 4; index < 10; ++index) {
       matrix.Append(geometry[index].Clone());
@@ -168,125 +77,34 @@ bool AppendChild(Dict& slot, const Dict& child) {
                    .Append(0)
                    .Append(0)
                    .Append(geometry[10].Clone())
-                   .Append(geometry[11].Clone()));
+                   .Append(geometry[11].Clone())
+                   .Append(true));
     ops.Append(List().Append("layer").Append(geometry[12].Clone()).Append(3));
     for (const auto& op : paint) {
-      ops.Append(op.Clone());
+      // These have already passed standalone replay, but cannot live inside
+      // the browser's isolation group. Charge the entire tree before omission.
+      const auto& name = op.GetList()[0];
+      if (name == "missing-media") {
+        unavailable = true;
+        ops.Append(List()
+                       .Append("missing-frame")
+                       .Append(0)
+                       .Append(0)
+                       .Append(geometry[10].Clone())
+                       .Append(geometry[11].Clone()));
+      } else if (name == "budget-image" || name == "missing-glyph") {
+        unavailable = true;
+        auto marker = op.Clone();
+        marker.GetList()[0] = base::Value("missing-frame");
+        ops.Append(std::move(marker));
+      } else {
+        ops.Append(op.Clone());
+      }
     }
     ops.Append(List().Append("restore"));
     ops.Append(List().Append("restore"));
   }
   return true;
-}
-
-bool WithinBudget(const Dict& state, bool composed, size_t bytes = 0) {
-  const auto& assets = *state.FindDict("assets");
-  if (assets.size() > 4096) {
-    return false;
-  }
-  size_t unique = 0, expanded = 0, count = 0;
-  size_t static_bodies = 0, static_bytes = 0;
-  size_t deferred = kStaticDrawBytes, inline_bytes = kMaxImageBytes;
-  for (auto [key, value] : assets) {
-    auto* asset = value.GetIfList();
-    if (!asset || asset->size() < 2) {
-      return false;
-    }
-    if ((*asset)[0] == "static") {
-      if (asset->size() != 4 || key.size() != 64 || !(*asset)[3].is_string()) {
-        return false;
-      }
-      int width = (*asset)[1].GetIfInt().value_or(0);
-      int height = (*asset)[2].GetIfInt().value_or(0);
-      if (width <= 0 || width > 1024 || height <= 0 || height > 1024) {
-        return false;
-      }
-      size_t cost = width * height * 4;
-      if (cost > kMaxImageBytes || cost > kStaticDrawBytes - static_bytes ||
-          (*asset)[3].GetString().size() != (cost + 2) / 3 * 4) {
-        return false;
-      }
-      static_bytes += cost;
-      static_bodies += (*asset)[3].GetString().size();
-    }
-    if ((*asset)[0] == "path") {
-      if (!(*asset)[1].is_list()) {
-        return false;
-      }
-      unique += (*asset)[1].GetList().size();
-    }
-  }
-  size_t remaining = 32 * 1024 * 1024;
-  for (auto [key, value] : *state.FindDict("layers")) {
-    const auto& ops = *value.GetDict().FindList("ops");
-    count += ops.size();
-    const auto& geometry = *value.GetDict().FindList("geometry");
-    size_t groups = 0;
-    if (count > kMaxPaintOps ||
-        !Balanced(ops, geometry[12].GetDouble() < 1, groups)) {
-      return false;
-    }
-    if (composed) {
-      // Every nested device clip is contained in this outer layer clip.
-      int width = std::min(*state.FindInt("width"),
-                           geometry[2].GetIfInt().value_or(2048));
-      int height = std::min(*state.FindInt("height"),
-                            geometry[3].GetIfInt().value_or(2048));
-      if (width < 0 || height < 0 || groups * width * height > remaining) {
-        return false;
-      }
-      remaining -= groups * width * height;
-    }
-    for (const auto& item : ops) {
-      const auto& op = item.GetList();
-      const auto& name = op[0];
-      if (name == "missing-media" &&
-          (ops.size() != 1 || op.size() != 1 || !ValidPlacement(geometry) ||
-           geometry[10].GetDouble() <= 0 || geometry[11].GetDouble() <= 0)) {
-        return false;
-      }
-      size_t index = 1;
-      if (name == "image") {
-        index = 5;
-      } else if (name == "path") {
-        index = 4;
-      } else if (name != "shape" && name != "shadow" && name != "clipPath" &&
-                 name != "linearPath") {
-        continue;
-      }
-      if (index >= op.size() || !op[index].is_string()) {
-        return false;
-      }
-      auto* asset = assets.FindList(op[index].GetString());
-      if (!asset) {
-        return false;
-      }
-      if (name == "image") {
-        if (((*asset)[0] != "image" && (*asset)[0] != "static" &&
-             (*asset)[0] != "video-zlib") ||
-            asset->size() != 4) {
-          return false;
-        }
-        int width = (*asset)[1].GetIfInt().value_or(0);
-        int height = (*asset)[2].GetIfInt().value_or(0);
-        if (width <= 0 || height <= 0 || width > 1024 || height > 1024) {
-          return false;
-        }
-        size_t& budget = (*asset)[0] == "static" ? deferred : inline_bytes;
-        size_t cost = width * height * 4;
-        if (cost > budget) {
-          return false;
-        }
-        budget -= cost;
-      } else if ((*asset)[0] == "path") {
-        expanded += (*asset)[1].GetList().size();
-      } else {
-        return false;
-      }
-    }
-  }
-  return unique <= 32768 && expanded <= 131072 && bytes <= kCaptureLimit &&
-         bytes <= kMaxSnapshotBytes - 64 + static_bodies;
 }
 
 struct Composition {
@@ -295,6 +113,7 @@ struct Composition {
   std::set<viz::SurfaceId> used;
   InputSlots approved = {};
   size_t layers = 0;
+  std::set<viz::SurfaceId> unavailable = {};
 
   bool Fill(Dict& state,
             const viz::SurfaceId& parent,
@@ -307,15 +126,16 @@ struct Composition {
     for (const auto& [id, surface] : slots) {
       auto* slot = state.FindDict("layers")->FindDict(base::NumberToString(id));
       auto found = children->find(surface);
-      if (!slot || !slot->FindList("ops")->empty() ||
-          !ValidPlacement(*slot->FindList("geometry")) || !surface.is_valid() ||
+      if (!slot || !slot->FindList("ops")->empty() || !surface.is_valid() ||
           found == children->end() || found->second.parent != parent ||
+          !ValidPlacement(*slot->FindList("geometry"), found->second) ||
           !used.insert(surface).second) {
         VLOG(1) << "gallium missing or invalid direct frame edge";
         return false;
       }
       const auto& child = found->second;
-      bool ready = child.frame && !child.frame->explicitly_unsupported;
+      bool ready = child.frame && !child.frame->explicitly_unsupported &&
+                   !unavailable.contains(surface);
       approved.emplace(
           surface,
           InputSlot{parent, slot->FindList("geometry")->Clone(), ready});
@@ -325,14 +145,17 @@ struct Composition {
         }
         continue;
       }
-      if (!ValidFrame(child.frame->state) ||
-          !WithinBudget(child.frame->state, false)) {
+      if (!ValidCapture(child.frame->state, 0)) {
         return false;
       }
       auto nested = child.frame->state.Clone();
+      bool omit = false;
       if (!Fill(nested, surface, child.slots, depth + 1) ||
-          !AppendChild(*slot, nested)) {
+          !AppendChild(*slot, nested, omit)) {
         return false;
+      }
+      if (omit) {
+        unavailable.insert(surface);
       }
       for (auto [key, asset] : *nested.FindDict("assets")) {
         if (const auto* existing = assets->Find(key)) {
@@ -348,6 +171,13 @@ struct Composition {
   }
 };
 }  // namespace
+
+bool ValidViewport(const Dict& value) {
+  int width = value.FindInt("width").value_or(0);
+  int height = value.FindInt("height").value_or(0);
+  return width > 0 && width <= kMaxViewportDimension && height > 0 &&
+         height <= kMaxViewportDimension;
+}
 
 bool AllowsHit(const InputSlots& slots,
                const viz::SurfaceId& parent,
@@ -387,7 +217,31 @@ bool AllowsHit(const InputSlots& slots,
 }
 
 bool ValidCapture(const Dict& state, size_t bytes) {
-  return ValidFrame(state) && WithinBudget(state, false, bytes);
+  return ValidatePaint(state, bytes, /*composed=*/false);
+}
+
+std::shared_ptr<const Frame> ParseCapture(int source,
+                                          std::string_view json,
+                                          size_t slots,
+                                          int& video_layer) {
+  if (source < 0 || json.empty() || json.size() > kCaptureLimit ||
+      slots > 128) {
+    return nullptr;
+  }
+  if (!slots && json == R"({"error":"unsupported"})") {
+    // A later paint failure can invalidate a previously selected player.
+    video_layer = 0;
+    return std::make_shared<Frame>(source, Dict().Set("error", "unsupported"),
+                                   true);
+  }
+  auto state = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC, 12);
+  if (!state || !ValidCapture(*state, json.size()) ||
+      (video_layer > 0 && (video_layer == INT_MAX ||
+                           !state->FindDict("layers")->contains(
+                               base::NumberToString(video_layer + 1))))) {
+    return nullptr;
+  }
+  return std::make_shared<Frame>(source, std::move(*state));
 }
 
 std::shared_ptr<const Frame> Unsupported() {
@@ -403,24 +257,32 @@ std::shared_ptr<const Frame> Compose(
   if (approved) {
     approved->clear();
   }
-  if (!root_surface.is_valid() || !ValidFrame(root.state) ||
-      !WithinBudget(root.state, false)) {
+  if (!root_surface.is_valid() || !ValidCapture(root.state, 0)) {
     return Unsupported();
   }
-  auto state = root.state.Clone();
-  Composition composition{
-      raw_ref(children), raw_ref(*state.FindDict("assets")), {root_surface}};
-  if (!composition.Fill(state, root_surface, slots, 0)) {
-    return Unsupported();
+  std::set<viz::SurfaceId> omit;
+  for (;;) {
+    auto state = root.state.Clone();
+    Composition composition{
+        raw_ref(children), raw_ref(*state.FindDict("assets")), {root_surface}};
+    composition.unavailable = omit;
+    if (!composition.Fill(state, root_surface, slots, 0)) {
+      return Unsupported();
+    }
+    auto json = base::WriteJson(state);
+    if (!json || !ValidatePaint(state, json->size(), /*composed=*/true)) {
+      VLOG(1) << "gallium unsupported frame composition or aggregate budget";
+      return Unsupported();
+    }
+    if (omit.empty() && !composition.unavailable.empty()) {
+      // Rebuild once without the unavailable children or any of their assets.
+      omit = std::move(composition.unavailable);
+      continue;
+    }
+    if (approved) {
+      *approved = std::move(composition.approved);
+    }
+    return std::make_shared<Frame>(root.source, std::move(state));
   }
-  auto json = base::WriteJson(state);
-  if (!json || !WithinBudget(state, true, json->size())) {
-    VLOG(1) << "gallium unsupported frame composition or aggregate budget";
-    return Unsupported();
-  }
-  if (approved) {
-    *approved = std::move(composition.approved);
-  }
-  return std::make_shared<Frame>(root.source, std::move(state));
 }
 }  // namespace gallium

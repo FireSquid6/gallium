@@ -36,6 +36,7 @@
 #include "third_party/skia/include/core/SkPixmap.h"
 #include "third_party/skia/include/effects/SkGradient.h"
 #include "third_party/skia/include/effects/SkLumaColorFilter.h"
+#include "third_party/skia/include/utils/SkNoDrawCanvas.h"
 #include "third_party/zlib/zlib.h"
 
 namespace gallium {
@@ -63,6 +64,18 @@ bool Coordinates(const base::ListValue& op,
     values[index] = static_cast<float>(*number);
   }
   return true;
+}
+
+bool Geometry(const base::ListValue& geometry, std::array<float, 13>& values) {
+  if (geometry.size() != values.size() || !Coordinates(geometry, values, 0)) {
+    return false;
+  }
+  for (size_t index : {2, 3, 10, 11, 12}) {
+    if (geometry[index].GetDouble() < 0) {
+      return false;
+    }
+  }
+  return geometry[12].GetDouble() <= 1;
 }
 
 bool Color(const base::Value& value, SkPaint& paint) {
@@ -132,7 +145,8 @@ bool DecodePath(const base::ListValue& verbs, bool even_odd, Asset& asset) {
 bool DecodeAsset(const base::ListValue& data,
                  bool image,
                  size_t remaining,
-                 Asset& asset) {
+                 Asset& asset,
+                 bool capture = false) {
   if (!image) {
     bool even_odd = data.size() == 3 && data[2].GetIfBool().value_or(false);
     if ((data.size() != 2 && !even_odd) || data[0] != "path") {
@@ -142,9 +156,11 @@ bool DecodeAsset(const base::ListValue& data,
     return verbs && !verbs->empty() && verbs->size() <= remaining &&
            DecodePath(*verbs, even_odd, asset);
   }
-  bool pending = data.size() == 3 && data[0] == "pending";
+  const bool pending = !capture && data.size() == 3 && data[0] == "pending";
+  const bool body = capture && data.size() == 4 && data[0] == "static";
   const bool compressed = data.size() == 4 && data[0] == "video-zlib";
-  if (!pending && !compressed && (data.size() != 4 || data[0] != "image")) {
+  if (!pending && !body && !compressed &&
+      (data.size() != 4 || data[0] != "image")) {
     return false;
   }
   int width = data[1].GetIfInt().value_or(0);
@@ -162,7 +178,8 @@ bool DecodeAsset(const base::ListValue& data,
   }
   const auto* encoded = data[3].GetIfString();
   const size_t encoded_limit = (bytes + 2) / 3 * 4;
-  if (bytes > remaining || !encoded || encoded->size() > encoded_limit ||
+  if (bytes > (body ? kMaxImageBytes : remaining) || !encoded ||
+      encoded->size() > encoded_limit ||
       (!compressed && encoded->size() != encoded_limit)) {
     return false;
   }
@@ -184,6 +201,10 @@ bool DecodeAsset(const base::ListValue& data,
   if (!rgba || rgba->size() != bytes) {
     return false;
   }
+  if (capture) {
+    asset.deferred = body;
+    return true;
+  }
   auto info = SkImageInfo::Make(width, height, kRGBA_8888_SkColorType,
                                 kUnpremul_SkAlphaType);
   asset.image = SkImages::RasterFromPixmapCopy(
@@ -197,6 +218,10 @@ struct Replay {
   const raw_ref<Assets> previous;
   const raw_ref<const base::DictValue> incoming;
   Assets used;
+  bool capture = false;
+  bool composed = false;
+  size_t static_bodies = 0;
+  size_t outer_clip = 0;
   size_t introduced = 0;
   size_t ops = kMaxPaintOps;
   bool protected_images = false;
@@ -213,7 +238,8 @@ struct Replay {
 
   bool ChargeClip(SkCanvas& canvas) {
     const auto clip = canvas.getDeviceClipBounds();
-    size_t pixels = clip.width() * clip.height();
+    size_t pixels =
+        std::max(outer_clip, static_cast<size_t>(clip.width()) * clip.height());
     if (pixels > offscreen_pixels) {
       return false;
     }
@@ -251,8 +277,11 @@ struct Replay {
       } else {
         const auto* data = incoming->FindList(*id);
         size_t limit = image ? image_bytes : std::min(verbs, unique_verbs);
-        if (!data || !DecodeAsset(*data, image, limit, asset)) {
+        if (!data || !DecodeAsset(*data, image, limit, asset, capture)) {
           return nullptr;
+        }
+        if (capture && asset.deferred) {
+          static_bodies += (*data)[3].GetString().size();
         }
         if ((*data)[0] != "pending") {
           auto json = base::WriteJson(*data);
@@ -269,7 +298,8 @@ struct Replay {
     }
     size_t& remaining =
         asset.deferred ? static_bytes : (image ? image_bytes : verbs);
-    if (asset.dimensions.isEmpty() == image || asset.cost > remaining) {
+    if (used.size() > kMaxAssets || asset.dimensions.isEmpty() == image ||
+        asset.cost > remaining) {
       return nullptr;
     }
     if (first && !image) {
@@ -319,9 +349,10 @@ bool ShapePaint(const base::ListValue& op, SkPaint& paint) {
   double miter = op[7].GetIfDouble().value_or(-1);
   if (style < 0 || style > 1 || !(width >= 0 && width <= 128) || cap < 0 ||
       cap > 2 || join < 0 || join > 2 || !(miter >= 0 && miter <= 128) ||
-      !Color(op[2], paint) || !Blend(op[8], paint)) {
+      !Color(op[2], paint) || !Blend(op[8], paint) || !op[9].is_bool()) {
     return false;
   }
+  paint.setAntiAlias(op[9].GetBool());
   paint.setStyle(static_cast<SkPaint::Style>(style));
   paint.setStrokeWidth(width);
   paint.setStrokeCap(static_cast<SkPaint::Cap>(cap));
@@ -331,49 +362,89 @@ bool ShapePaint(const base::ListValue& op, SkPaint& paint) {
 }
 
 bool Gradient(const base::ListValue& op, SkPaint& paint) {
-  int tile = op[9].GetIfInt().value_or(-1);
-  const auto* stops = op[11].GetIfList();
-  if (tile < 0 || tile > 3 || !op[10].is_bool() || !stops ||
+  const bool sweep = op[0] == "sweep";
+  const bool path = op[0] == "linearPath" || op[0] == "radialPath";
+  const bool radial =
+      op[0] == "radial" || op[0] == "radialOval" || op[0] == "radialPath";
+  const size_t start = path ? 2 : 5;
+  const size_t options = start + (radial ? 3 : 4);
+  if (op.size() != options + 7) {
+    return false;
+  }
+  const auto& tile = op[options];
+  const auto& premul = op[options + 1];
+  const auto* stops = op[options + 2].GetIfList();
+  const double alpha = op[options + 3].GetIfDouble().value_or(-1);
+  const auto& aa = op[options + 4];
+  const auto& dither = op[options + 5];
+  if (!tile.is_int() || tile.GetInt() < 0 || tile.GetInt() > (sweep ? 2 : 3) ||
+      !premul.is_bool() || !aa.is_bool() || !dither.is_bool() ||
+      !(alpha >= 0 && alpha <= 1) || (sweep && alpha != 1) || !stops ||
       stops->size() < 2 || stops->size() > 32) {
     return false;
   }
   std::vector<SkColor4f> colors;
   std::vector<float> positions;
+  double previous = 0;
   for (const auto& entry : *stops) {
     const auto* stop = entry.GetIfList();
-    SkPaint color;
-    if (!stop || stop->size() != 2 || !Color((*stop)[1], color)) {
+    if (!stop || (stop->size() != 4 && stop->size() != 5)) {
       return false;
     }
-    float position = (*stop)[0].GetIfDouble().value_or(-1);
-    if (!(position >= 0 && position <= 1) ||
-        (!positions.empty() && position < positions.back())) {
+    if (stop->size() == 5) {
+      double offset = stop->front().GetIfDouble().value_or(-1);
+      if (!(offset >= previous && offset <= 1)) {
+        return false;
+      }
+      previous = offset;
+      positions.push_back(offset);
+    }
+    if (sweep && stop->back().GetIfDouble() != 1) {
       return false;
     }
-    positions.push_back(position);
-    colors.push_back(color.getColor4f());
+    std::array<float, 4> rgba;
+    for (size_t index = 0; index < rgba.size(); ++index) {
+      double component =
+          (*stop)[stop->size() - 4 + index].GetIfDouble().value_or(-1);
+      if (!(component >= 0 && component <= 1)) {
+        return false;
+      }
+      rgba[index] = component;
+    }
+    colors.push_back({rgba[0], rgba[1], rgba[2], rgba[3]});
+  }
+  if (!positions.empty() && positions.size() != colors.size()) {
+    return false;
   }
   SkGradient::Interpolation interpolation;
-  if (op[10].GetBool()) {
+  if (premul.GetBool()) {
     interpolation.fInPremul = SkGradient::Interpolation::InPremul::kYes;
   }
-  SkGradient gradient({colors, positions, static_cast<SkTileMode>(tile)},
-                      interpolation);
-  const bool radial = op[0] == "radial" || op[0] == "radialOval";
-  SkMatrix matrix = SkMatrix::I();
-  if (radial || op[0] == "linearOval" || op[0] == "linearPath") {
-    std::array<float, 6> affine;
-    const size_t linear_matrix = op[0] == "linearPath" ? 4 : 14;
-    const auto* local = op[radial ? 8 : linear_matrix].GetIfList();
-    if (!local || local->size() != affine.size() ||
-        !Coordinates(*local, affine, 0) || !ValidGradientMatrix(affine)) {
+  SkGradient gradient(
+      {colors, positions, static_cast<SkTileMode>(tile.GetInt())},
+      interpolation);
+  paint.setAlphaf(alpha);
+  paint.setAntiAlias(aa.GetBool());
+  paint.setDither(dither.GetBool());
+  std::array<float, 6> affine;
+  const auto* local = op.back().GetIfList();
+  if (!local || local->size() != affine.size() ||
+      !Coordinates(*local, affine, 0) || !ValidGradientMatrix(affine)) {
+    return false;
+  }
+  SkMatrix matrix;
+  matrix.setAffine(affine.data());
+  if (sweep) {
+    std::array<float, 4> params;
+    if (!Coordinates(op, params, 5) ||
+        !ValidSweepAngles(op[7].GetDouble(), op[8].GetDouble())) {
       return false;
     }
-    matrix.setAffine(affine.data());
-  }
-  if (radial) {
+    paint.setShader(SkShaders::SweepGradient({params[0], params[1]}, params[2],
+                                             params[3], gradient, &matrix));
+  } else if (radial) {
     std::array<float, 3> circle;
-    if (!Coordinates(op, circle, 5) ||
+    if (!Coordinates(op, circle, start) ||
         !ValidRadialGradient(circle[0], circle[1], circle[2])) {
       return false;
     }
@@ -381,7 +452,7 @@ bool Gradient(const base::ListValue& op, SkPaint& paint) {
                                               gradient, &matrix));
   } else {
     std::array<float, 4> points;
-    if (!Coordinates(op, points, 5)) {
+    if (!Coordinates(op, points, start)) {
       return false;
     }
     const SkPoint endpoints[] = {{points[0], points[1]},
@@ -467,19 +538,16 @@ bool Draw(SkCanvas& canvas,
     canvas.drawPath(asset->path, paint);
     return true;
   }
-  if (name == "linearPath" && op.size() == 12 && !replay.mask_depth) {
+  if ((name == "linearPath" || name == "radialPath") && !replay.mask_depth &&
+      Gradient(op, paint)) {
     const auto* asset = replay.Resolve(op[1], false);
-    const double alpha = op[2].GetIfDouble().value_or(-1);
-    if (!asset || !(alpha >= 0 && alpha <= 1) || !op[3].is_bool() ||
-        !Gradient(op, paint)) {
+    if (!asset) {
       return false;
     }
-    paint.setAlphaf(alpha);
-    paint.setAntiAlias(op[3].GetBool());
     canvas.drawPath(asset->path, paint);
     return true;
   }
-  if (name == "shape" && op.size() == 9 && ShapePaint(op, paint)) {
+  if (name == "shape" && op.size() == 10 && ShapePaint(op, paint)) {
     const auto* asset = replay.Resolve(op[1], false);
     if (!asset) {
       return false;
@@ -503,36 +571,27 @@ bool Draw(SkCanvas& canvas,
     return false;
   }
   auto rect = SkRect::MakeXYWH(bounds[0], bounds[1], bounds[2], bounds[3]);
-  if (name == "clip" && op.size() == 5) {
-    canvas.clipRect(rect, true);
+  if (name == "clip" && op.size() == 6 && op[5].is_bool()) {
+    canvas.clipRect(rect, op[5].GetBool());
     return true;
   }
-  if ((name == "linearOval" && op.size() == 15) ||
-      (name == "radialOval" && op.size() == 14)) {
-    const double alpha = op[12].GetIfDouble().value_or(-1);
-    if (replay.mask_depth || !(alpha >= 0 && alpha <= 1) || !op[13].is_bool() ||
+  const bool oval = name == "linearOval" || name == "radialOval";
+  if (oval || name == "linear" || name == "radial" || name == "sweep") {
+    if ((oval && replay.mask_depth) ||
+        (name == "sweep" && (rect.isEmpty() || !replay.layer_depths.empty())) ||
         !Gradient(op, paint)) {
       return false;
     }
-    paint.setAlphaf(alpha);
-    paint.setAntiAlias(op[13].GetBool());
-    canvas.drawOval(rect, paint);
+    if (oval) {
+      canvas.drawOval(rect, paint);
+    } else {
+      canvas.drawRect(rect, paint);
+    }
     return true;
   }
-  if ((name == "linear" || name == "radial") && op.size() == 12 &&
-      Gradient(op, paint)) {
-    canvas.drawRect(rect, paint);
-    return true;
-  }
-  if (name == "rect" && op.size() == 6 && Color(op[5], paint)) {
-    canvas.drawRect(rect, paint);
-    return true;
-  }
-  if (name == "missing-sweep" && op.size() == 6 && op[5].is_bool() &&
-      !rect.isEmpty() && replay.layer_depths.empty() && !replay.mask_depth) {
-    replay.missing_content = true;
-    paint.setAntiAlias(op[5].GetBool());
-    paint.setColor(SK_ColorLTGRAY);
+  if (name == "rect" && op.size() == 7 && Color(op[5], paint) &&
+      op[6].is_bool()) {
+    paint.setAntiAlias(op[6].GetBool());
     canvas.drawRect(rect, paint);
     return true;
   }
@@ -540,6 +599,7 @@ bool Draw(SkCanvas& canvas,
        name == "missing-glyph" || name == "missing-frame") &&
       op.size() == 5 && !rect.isEmpty()) {
     if (replay.mask_depth ||
+        (name == "missing-frame" && replay.capture && !replay.composed) ||
         (name != "protected-image" && name != "missing-frame" &&
          !replay.layer_depths.empty() && replay.layer_depths.back() > floor)) {
       return false;
@@ -589,6 +649,9 @@ bool Draw(SkCanvas& canvas,
   if (asset->deferred && (replay.mask_depth || op.size() != 14)) {
     return false;
   }
+  if (replay.capture) {
+    return true;
+  }
   if (!asset->image) {
     replay.pending_images = true;
     paint.setColor(SkColorSetA(SK_ColorLTGRAY, paint.getAlpha()));
@@ -604,15 +667,18 @@ struct Layer {
   std::array<float, 13> geometry;
   base::ListValue ops;
 
-  bool Paint(SkCanvas& canvas, Replay& replay) const {
+  static bool Paint(SkCanvas& canvas,
+                    Replay& replay,
+                    const std::array<float, 13>& geometry,
+                    const base::ListValue& paint_ops) {
     SkAutoCanvasRestore restore(&canvas, true);
     const auto& [x, y, w, h, a, b, c, d, e, f, width, height, opacity] =
         geometry;
     if (w < 0 || h < 0 || width < 0 || height < 0 || opacity < 0 ||
-        opacity > 1 || ops.size() > replay.ops) {
+        opacity > 1 || paint_ops.size() > replay.ops) {
       return false;
     }
-    replay.ops -= ops.size();
+    replay.ops -= paint_ops.size();
     canvas.clipRect(SkRect::MakeXYWH(x, y, w, h), true);
     if (!Transform(canvas, std::array{a, b, c, d, e, f})) {
       return false;
@@ -627,8 +693,9 @@ struct Layer {
       }
     }
     // A missing element replaces one entire root layer, never a nested draw.
-    if (ops.size() == 1 && ops[0].is_list() && ops[0].GetList().size() == 1 &&
-        ops[0].GetList()[0] == "missing-media") {
+    if (paint_ops.size() == 1 && paint_ops[0].is_list() &&
+        paint_ops[0].GetList().size() == 1 &&
+        paint_ops[0].GetList()[0] == "missing-media") {
       if (width <= 0 || height <= 0 || a * d == b * c) {
         return false;
       }
@@ -637,7 +704,7 @@ struct Layer {
       return true;
     }
     int floor = canvas.getSaveCount();
-    for (const auto& item : ops) {
+    for (const auto& item : paint_ops) {
       const auto* op = item.GetIfList();
       if (!op || op->empty() || !Draw(canvas, *op, floor, replay)) {
         return false;
@@ -648,6 +715,51 @@ struct Layer {
 };
 
 }  // namespace
+
+bool ValidatePaint(const base::DictValue& state, size_t bytes, bool composed) {
+  const auto* assets = state.FindDict("assets");
+  const auto* layers = state.FindDict("layers");
+  const auto* order = state.FindList("order");
+  const int width = state.FindInt("width").value_or(0);
+  const int height = state.FindInt("height").value_or(0);
+  if (state.size() != 5 || width <= 0 || width > kMaxViewportDimension ||
+      height <= 0 || height > kMaxViewportDimension || bytes > kCaptureLimit ||
+      !assets || assets->size() > kMaxAssets || !order || order->empty() ||
+      !layers || layers->size() > kMaxLayers ||
+      order->size() != layers->size()) {
+    return false;
+  }
+  SkNoDrawCanvas canvas(width, height);
+  Assets empty;
+  Replay replay{
+      raw_ref(empty), raw_ref(*assets), {}, /*capture=*/true, composed};
+  std::set<int> seen;
+  for (const auto& item : *order) {
+    const int id = item.GetIfInt().value_or(0);
+    const auto* layer = layers->FindDict(base::NumberToString(id));
+    if (id <= 0 || !seen.insert(id).second || !layer || layer->size() != 3 ||
+        layer->FindInt("id") != id) {
+      return false;
+    }
+    const auto* geometry = layer->FindList("geometry");
+    const auto* ops = layer->FindList("ops");
+    std::array<float, 13> values;
+    if (!geometry || !ops || !Geometry(*geometry, values)) {
+      return false;
+    }
+    if (composed) {
+      // Keep charging the enclosing clip for every group in a flattened tree.
+      replay.outer_clip =
+          std::min(width, (*geometry)[2].GetIfInt().value_or(width)) *
+          std::min(height, (*geometry)[3].GetIfInt().value_or(height));
+    }
+    if (!Layer::Paint(canvas, replay, values, *ops)) {
+      return false;
+    }
+  }
+  return replay.introduced == assets->size() &&
+         bytes <= kMaxSnapshotBytes - 64 + replay.static_bodies;
+}
 
 struct RenderStream::State {
   int video_layer = 0;
@@ -694,8 +806,7 @@ struct RenderStream::State {
           change->size() != 1u + !!geometry + !!ops + !!suffix) {
         return false;
       }
-      if (geometry && (geometry->size() != layer.geometry.size() ||
-                       !Coordinates(*geometry, layer.geometry, 0))) {
+      if (geometry && !Geometry(*geometry, layer.geometry)) {
         return false;
       }
       if (suffix) {
@@ -853,7 +964,8 @@ PageResult RenderStream::Raster(std::unique_ptr<State> state,
     SkCanvas canvas(bitmap);
     canvas.clear(SK_ColorWHITE);
     for (int id : state->order) {
-      if (!state->layers.at(id).Paint(canvas, replay)) {
+      const auto& layer = state->layers.at(id);
+      if (!Layer::Paint(canvas, replay, layer.geometry, layer.ops)) {
         return invalid;
       }
     }

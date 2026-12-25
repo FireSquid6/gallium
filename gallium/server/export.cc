@@ -44,7 +44,6 @@
 #include "cc/trees/layer_tree_export.h"
 #include "cc/trees/layer_tree_impl.h"
 #include "cc/trees/layer_tree_settings.h"
-#include "content/public/renderer/render_thread.h"
 #include "crypto/hash.h"
 #include "gallium/protocol/session.h"
 #include "gallium/server/export.mojom.h"
@@ -73,6 +72,21 @@
 #include "third_party/skia/src/core/SkTextBlobPriv.h"  // nogncheck
 
 namespace gallium {
+
+OpacityRuns::OpacityRuns() = default;
+OpacityRuns::~OpacityRuns() = default;
+
+OpacityRuns::Step OpacityRuns::Visit(int target) {
+  int previous = std::exchange(active_, target);
+  if (!target) {
+    return Step::kRoot;
+  }
+  if (target == previous) {
+    return Step::kContinue;
+  }
+  return seen_.insert(target).second ? Step::kStart : Step::kReentry;
+}
+
 namespace {
 
 struct Layer {
@@ -117,7 +131,7 @@ Commit Capture(cc::LayerTreeImpl& tree) {
                 {}};
   size_t paint_bytes = 0;
   size_t count = 0;
-  const cc::RenderSurfaceImpl* group = nullptr;
+  OpacityRuns runs;
   for (auto* layer : tree) {
     if (!layer->draws_content() ||
         !layer->contributes_to_drawn_render_surface()) {
@@ -139,20 +153,22 @@ Commit Capture(cc::LayerTreeImpl& tree) {
     if (++count > 128 || effect.blend_mode != SkBlendMode::kSrcOver || !flat ||
         (masked &&
          (!root || mask.HasGradientMask() || !mask.HasRoundedCorners() ||
-          layer->GetLayerType() != cc::mojom::LayerType::kSolidColor))) {
+          (layer->GetLayerType() != cc::mojom::LayerType::kSolidColor &&
+           layer->GetLayerType() != cc::mojom::LayerType::kPicture)))) {
       LOG(ERROR) << "gallium unsupported layer count=" << commit.layers.size()
                  << " blend=" << static_cast<int>(effect.blend_mode)
                  << " mask=" << masked << " root=" << root << " 2d=" << flat;
       commit.supported = false;
       break;
     }
-    // Only one contiguous opacity surface directly under the root.
-    if (!root && group &&
-        (target != group || commit.layers.back().children.empty())) {
+    // A surface must occupy exactly one contiguous run in paint order.
+    const auto step = runs.Visit(root ? 0 : target->EffectTreeIndex());
+    if (step == OpacityRuns::Step::kReentry ||
+        (!root && step == OpacityRuns::Step::kRoot)) {
       commit.supported = false;
       break;
     }
-    if (!root && !group) {
+    if (step == OpacityRuns::Step::kStart) {
       const auto reason = target->OwningEffectNode()->render_surface_reason;
       if (target->render_target() != tree.RootRenderSurface() ||
           (reason != cc::RenderSurfaceReason::kOpacity &&
@@ -167,7 +183,6 @@ Commit Capture(cc::LayerTreeImpl& tree) {
         commit.supported = false;
         break;
       }
-      group = target;
       commit.layers.push_back(
           {layer->id(),
            target->draw_opacity(),
@@ -341,9 +356,9 @@ class Encoder {
   }
 
  private:
-  void Rect(SkRect rect, SkColor color) {
+  void Rect(SkRect rect, SkColor color, bool antialias = true) {
     ops_.Append(Command("rect", rect.x(), rect.y(), rect.width(), rect.height(),
-                        Color(color)));
+                        Color(color), antialias));
   }
 
   bool Layers(const Commit& commit) {
@@ -361,12 +376,25 @@ class Encoder {
       } else if (!layer.mask.isEmpty()) {
         // cc supplies rounded corners in target space, not local space.
         if (!Clip(SkPath::RRect(layer.mask), SkClipOp::kIntersect, true) ||
-            !Matrix(gfx::TransformToFlattenedSkMatrix(layer.transform)) ||
-            !PaintLayer(layer)) {
+            !Matrix(gfx::TransformToFlattenedSkMatrix(layer.transform))) {
           return false;
         }
+        ClipRect(gfx::Rect(layer.bounds));
+        // The compositor clips a completed picture, not each overlapping draw.
+        if (layer.display) {
+          ops_.Append(Command("layer", layer.opacity,
+                              static_cast<int>(SkBlendMode::kSrcOver)));
+          ++layer_depth_;
+        }
+        if (!PaintLayer(layer)) {
+          return false;
+        }
+        if (layer.display) {
+          --layer_depth_;
+          ops_.Append(Command("restore"));
+        }
         AddLayer(layer.id + 1, layer.clip, gfx::Transform(), view.size(),
-                 layer.opacity);
+                 layer.display ? 1 : layer.opacity);
       } else {
         if (!commit.slots.contains(layer.id + 1) && !PaintLayer(layer)) {
           return false;
@@ -384,7 +412,7 @@ class Encoder {
 
   void ClipRect(const gfx::Rect& rect) {
     ops_.Append(
-        Command("clip", rect.x(), rect.y(), rect.width(), rect.height()));
+        Command("clip", rect.x(), rect.y(), rect.width(), rect.height(), true));
   }
 
   bool Surface(const Layer& surface) {
@@ -569,9 +597,7 @@ class Encoder {
         !dst.isFinite() || dst.isEmpty() || !(alpha >= 0 && alpha <= 1)) {
       return false;
     }
-    // Metadata requires an image generator. Never decode a record or a GPU
-    // backing, either of which could turn into page raster or readback.
-    if (!image.GetImageHeaderMetadata() || image.IsTextureBacked() ||
+    if (image.IsTextureBacked() || image.IsDeferredPaintRecord() ||
         image.animation_type() == cc::PaintImage::AnimationType::kVideo ||
         image.width() <= 0 || image.height() <= 0 || image.width() > 1024 ||
         image.height() > 1024) {
@@ -585,10 +611,6 @@ class Encoder {
     }
     const bool is_static =
         image.animation_type() == cc::PaintImage::AnimationType::kStatic;
-    if (image.is_read_back_disallowed()) {
-      return is_static && Placeholder("protected-image", dst, alpha,
-                                      /*allow_opacity=*/true);
-    }
     const auto& sampling = draw.sampling;
     if (sampling.useCubic || sampling.isAniso() ||
         (sampling.filter == SkFilterMode::kNearest &&
@@ -598,6 +620,19 @@ class Encoder {
       LOG(ERROR) << "gallium unsupported image sampling cubic="
                  << sampling.useCubic
                  << " mipmap=" << static_cast<int>(sampling.mipmap);
+      return false;
+    }
+    // Without a generator header a lazy image could be a paint record.
+    // Only a complete static backing needs no decoder metadata to redact.
+    const bool generator = image.GetImageHeaderMetadata() != nullptr;
+    if (image.is_read_back_disallowed()) {
+      return is_static && !image.is_multipart() &&
+             (generator || (!image.IsLazyGenerated() &&
+                            image.completion_state() ==
+                                cc::PaintImage::CompletionState::kDone)) &&
+             Placeholder("protected-image", dst, alpha, /*allow_opacity=*/true);
+    }
+    if (!generator) {
       return false;
     }
     size_t frame = 0;
@@ -760,7 +795,7 @@ class Encoder {
                 static_cast<int>(flags.getStyle()), flags.getStrokeWidth(),
                 static_cast<int>(flags.getStrokeCap()),
                 static_cast<int>(flags.getStrokeJoin()), flags.getStrokeMiter(),
-                static_cast<int>(flags.getBlendMode())));
+                static_cast<int>(flags.getBlendMode()), flags.isAntiAlias()));
     return true;
   }
 
@@ -771,7 +806,7 @@ class Encoder {
     }
     if (path.isEmpty()) {
       if (op == SkClipOp::kIntersect) {
-        ops_.Append(Command("clip", 0, 0, 0, 0));
+        ops_.Append(Command("clip", 0, 0, 0, 0, antialias));
       }
       return true;
     }
@@ -981,7 +1016,7 @@ class Encoder {
     // Isolate the tile's blends from the page and charge normal replay limits.
     ops_.Append(Command("save"));
     ops_.Append(
-        Command("clip", rect.x(), rect.y(), rect.width(), rect.height()));
+        Command("clip", rect.x(), rect.y(), rect.width(), rect.height(), true));
     ops_.Append(Command("layer", 1.0, static_cast<int>(SkBlendMode::kSrcOver)));
     ++layer_depth_;
     if (!Record(*record, offsets, depth + 1)) {
@@ -993,47 +1028,81 @@ class Encoder {
     return true;
   }
 
-  bool MissingSweep(const cc::DrawRectOp& draw) {
-    // Paint() requires a SrcOver fill without filters or path effects. Preserve
-    // the exact draw geometry, coverage, clip and order; never skip a record.
-    const auto& flags = draw.flags;
-    const auto& shader = *flags.getShader();
-    if (!isolated_picture_ || layer_depth_ || flags.getLooper() ||
-        !shader.IsValid() || !shader.IsOpaque()) {
-      return false;
-    }
-    auto paint = flags.ToSkPaint();
-    std::array<SkColor4f, 32> colors;
-    std::array<float, 32> positions;
-    SkShaderBase::GradientInfo info;
-    info.fColorCount = colors.size();
-    info.fColors = colors.data();
-    info.fColorOffsets = positions.data();
+  bool FinishGradient(base::ListValue command,
+                      const cc::PaintFlags& flags,
+                      SkTileMode tile,
+                      bool premul,
+                      const SkMatrix& matrix,
+                      base::span<const SkColor4f> colors,
+                      base::span<const float> positions) {
     std::array<float, 6> affine;
-    if (!paint.getShader() || !paint.getShader()->isOpaque() ||
-        as_SB(paint.getShader())->asGradient(&info) !=
-            SkShaderBase::GradientType::kSweep ||
-        info.fColorCount < 2 || info.fColorCount > 32 ||
-        !info.fPoint[0].isFinite() || !info.fPoint[1].isFinite() ||
-        !shader.GetLocalMatrix().asAffine(affine.data()) ||
-        !ValidGradientMatrix(affine)) {
+    if (colors.size() < 2 || colors.size() > 32 ||
+        (!positions.empty() && positions.size() != colors.size()) ||
+        !matrix.asAffine(affine.data()) || !ValidGradientMatrix(affine)) {
       return false;
     }
+    base::ListValue local;
+    for (float value : affine) {
+      local.Append(value);
+    }
+    base::ListValue stops;
     float previous = 0;
-    for (int index = 0; index < info.fColorCount; ++index) {
+    for (size_t index = 0; index < colors.size(); ++index) {
       const auto& color = colors[index];
-      if (!(positions[index] >= previous && positions[index] <= 1) ||
-          !std::isfinite(color.fR) || !std::isfinite(color.fG) ||
-          !std::isfinite(color.fB) || color.fA != 1) {
+      if (!(color.fR >= 0 && color.fR <= 1 && color.fG >= 0 && color.fG <= 1 &&
+            color.fB >= 0 && color.fB <= 1 && color.fA >= 0 && color.fA <= 1)) {
         return false;
       }
-      previous = positions[index];
+      base::ListValue stop;
+      if (!positions.empty()) {
+        float offset = positions[index];
+        if (!(offset >= previous && offset <= 1)) {
+          return false;
+        }
+        stop.Append(offset);
+        previous = offset;
+      }
+      stop.Append(color.fR);
+      stop.Append(color.fG);
+      stop.Append(color.fB);
+      stop.Append(color.fA);
+      stops.Append(std::move(stop));
     }
-    if (!Placeholder("missing-sweep", draw.rect, flags.getAlphaf())) {
+    command.Append(static_cast<int>(tile));
+    command.Append(premul);
+    command.Append(std::move(stops));
+    command.Append(flags.getAlphaf());
+    command.Append(flags.isAntiAlias());
+    command.Append(flags.isDither());
+    command.Append(std::move(local));
+    ops_.Append(std::move(command));
+    return true;
+  }
+
+  bool Sweep(const cc::DrawRectOp& draw) {
+    const auto& flags = draw.flags;
+    const auto& shader = *flags.getShader();
+    const auto sweep = shader.GetSweepGradient();
+    const auto& rect = draw.rect;
+    using Space = SkGradient::Interpolation::ColorSpace;
+    const auto space = sweep.interpolation.fColorSpace;
+    if (!isolated_picture_ || layer_depth_ || flags.getLooper() ||
+        flags.getAlphaf() != 1 || !rect.isFinite() || rect.isEmpty() ||
+        !shader.IsValid() || sweep.colors.size() < 2 ||
+        sweep.colors.size() > 32 || !shader.IsOpaque() ||
+        !sweep.center.isFinite() ||
+        !ValidSweepAngles(sweep.start_degrees, sweep.end_degrees) ||
+        (space != Space::kDestination && space != Space::kSRGB)) {
       return false;
     }
-    ops_.back().GetList().Append(flags.isAntiAlias());
-    return true;
+    return FinishGradient(
+        Command("sweep", rect.x(), rect.y(), rect.width(), rect.height(),
+                sweep.center.x(), sweep.center.y(), sweep.start_degrees,
+                sweep.end_degrees),
+        flags, shader.tx(),
+        sweep.interpolation.fInPremul ==
+            SkGradient::Interpolation::InPremul::kYes,
+        shader.GetLocalMatrix(), sweep.colors, sweep.positions);
   }
 
   bool Gradient(const SkRect& rect,
@@ -1049,8 +1118,7 @@ class Encoder {
     const float alpha = flags.getAlphaf();
     const bool shaped = oval || path;
     if ((!radial && type != Type::kLinearGradient) || flags.getLooper() ||
-        (path && radial) ||
-        (shaped ? mask_depth_ || !(alpha >= 0 && alpha <= 1) : alpha != 1)) {
+        (shaped && mask_depth_) || !(alpha >= 0 && alpha <= 1)) {
       LOG(ERROR) << "gallium unsupported gradient type="
                  << static_cast<int>(type) << " alpha=" << alpha
                  << " looper=" << !!flags.getLooper()
@@ -1070,83 +1138,56 @@ class Encoder {
         as_SB(paint.getShader())->asGradient(&info, &matrix) !=
             (radial ? SkShaderBase::GradientType::kRadial
                     : SkShaderBase::GradientType::kLinear) ||
-        (!radial && !shaped && !matrix.isTranslate()) || info.fColorCount < 2 ||
-        info.fColorCount > 32) {
+        info.fColorCount < 2 || info.fColorCount > 32) {
       LOG(ERROR) << "gallium unsupported gradient shader="
                  << !!paint.getShader()
                  << " matrix_type=" << static_cast<int>(matrix.getType())
                  << " stops=" << info.fColorCount;
       return false;
     }
-    base::ListValue stops;
-    for (int index = 0; index < info.fColorCount; ++index) {
-      stops.Append(base::ListValue()
-                       .Append(positions[index])
-                       .Append(Color(colors[index].toSkColor())));
+    const auto* shader = as_SB(paint.getShader());
+    auto inner = shader->makeAsALocalMatrixShader(nullptr);
+    if (inner) {
+      shader = as_SB(inner);
     }
-    base::ListValue local;
-    if (radial || shaped) {
-      const auto* shader = as_SB(paint.getShader());
-      auto inner = shader->makeAsALocalMatrixShader(nullptr);
-      if (inner) {
-        shader = as_SB(inner);
-      }
-      if (shader->type() != SkShaderBase::ShaderType::kGradientBase) {
-        return false;
-      }
-      const auto* gradient = static_cast<const SkGradientBaseShader*>(shader);
-      using Space = SkGradient::Interpolation::ColorSpace;
-      const auto space = gradient->interpolation().fColorSpace;
-      std::array<float, 6> affine;
-      if ((space != Space::kDestination && space != Space::kSRGB) ||
-          !gradient->colorSpace()->isSRGB() ||
-          !matrix.asAffine(affine.data()) || !ValidGradientMatrix(affine)) {
-        return false;
-      }
-      for (float value : affine) {
-        local.Append(value);
-      }
+    if (shader->type() != SkShaderBase::ShaderType::kGradientBase) {
+      return false;
+    }
+    const auto* gradient = static_cast<const SkGradientBaseShader*>(shader);
+    using Space = SkGradient::Interpolation::ColorSpace;
+    const auto space = gradient->interpolation().fColorSpace;
+    if ((space != Space::kDestination && space != Space::kSRGB) ||
+        !gradient->colorSpace()->isSRGB()) {
+      return false;
     }
     base::ListValue command;
-    if (radial) {
-      const auto center = info.fPoint[0];
-      const float radius = info.fRadius[0];
-      if (!ValidRadialGradient(center.x(), center.y(), radius)) {
-        return false;
-      }
-      command = Command(oval ? "radialOval" : "radial", rect.x(), rect.y(),
-                        rect.width(), rect.height(), center.x(), center.y(),
-                        radius, std::move(local));
-    } else if (path) {
+    const auto start = info.fPoint[0];
+    if (radial && !ValidRadialGradient(start.x(), start.y(), info.fRadius[0])) {
+      return false;
+    }
+    if (path) {
       auto id = Path(*path);
       if (id.empty()) {
         return false;
       }
-      command =
-          Command("linearPath", id, alpha, flags.isAntiAlias(),
-                  std::move(local), info.fPoint[0].x(), info.fPoint[0].y(),
-                  info.fPoint[1].x(), info.fPoint[1].y());
+      command = Command(radial ? "radialPath" : "linearPath", id);
     } else {
-      // A nonuniform local transform cannot be folded into the two endpoints.
-      const auto start =
-          oval ? info.fPoint[0] : matrix.mapPoint(info.fPoint[0]);
-      const auto end = oval ? info.fPoint[1] : matrix.mapPoint(info.fPoint[1]);
-      command = Command(oval ? "linearOval" : "linear", rect.x(), rect.y(),
-                        rect.width(), rect.height(), start.x(), start.y(),
-                        end.x(), end.y());
+      const char* name = radial ? (oval ? "radialOval" : "radial")
+                                : (oval ? "linearOval" : "linear");
+      command = Command(name, rect.x(), rect.y(), rect.width(), rect.height());
     }
-    command.Append(static_cast<int>(info.fTileMode));
-    command.Append(info.fPremulInterp);
-    command.Append(std::move(stops));
-    if (oval) {
-      command.Append(alpha);
-      command.Append(flags.isAntiAlias());
-      if (!radial) {
-        command.Append(std::move(local));
-      }
+    command.Append(start.x());
+    command.Append(start.y());
+    if (radial) {
+      command.Append(info.fRadius[0]);
+    } else {
+      command.Append(info.fPoint[1].x());
+      command.Append(info.fPoint[1].y());
     }
-    ops_.Append(std::move(command));
-    return true;
+    const size_t count = info.fColorCount;
+    return FinishGradient(
+        std::move(command), flags, info.fTileMode, info.fPremulInterp, matrix,
+        base::span(colors).first(count), base::span(positions).first(count));
   }
 
   bool Shadow(const SkPath& path, const cc::PaintFlags& flags) {
@@ -1332,8 +1373,8 @@ class Encoder {
           return Clip(SkPath::Rect(clip.rect), clip.op, clip.antialias);
         }
         const auto& rect = clip.rect;
-        ops_.Append(
-            Command("clip", rect.x(), rect.y(), rect.width(), rect.height()));
+        ops_.Append(Command("clip", rect.x(), rect.y(), rect.width(),
+                            rect.height(), clip.antialias));
         break;
       }
       case kDrawScrollingContents: {
@@ -1373,7 +1414,7 @@ class Encoder {
             return RecordTile(draw, offsets, depth);
           }
           if (shader->shader_type() == cc::PaintShader::Type::kSweepGradient) {
-            return MissingSweep(draw);
+            return Sweep(draw);
           }
           return Gradient(draw.rect, draw.flags, /*oval=*/false);
         }
@@ -1382,7 +1423,7 @@ class Encoder {
             draw.flags.getBlendMode() == SkBlendMode::kDstIn) {
           return Shape(SkPath::Rect(draw.rect), draw.flags);
         }
-        Rect(draw.rect, draw.flags.getColor());
+        Rect(draw.rect, draw.flags.getColor(), draw.flags.isAntiAlias());
         break;
       }
       case kDrawPath: {
@@ -1428,7 +1469,8 @@ class Encoder {
       }
       case kDrawIRect: {
         const auto& draw = static_cast<const cc::DrawIRectOp&>(op);
-        Rect(SkRect::Make(draw.rect), draw.flags.getColor());
+        Rect(SkRect::Make(draw.rect), draw.flags.getColor(),
+             draw.flags.isAntiAlias());
         break;
       }
       case kDrawImageRect: {
@@ -1587,10 +1629,28 @@ void Enqueue(cc::LayerTreeImpl& tree) {
 
 }  // namespace
 
-void StartExport() {
-  mojo::PendingRemote<mojom::PageExport> remote;
-  content::RenderThread::Get()->BindHostReceiver(
-      remote.InitWithNewPipeAndPassReceiver());
+std::string EncodePictureForTesting(const cc::DisplayItemList& display,
+                                    const SkRRect* mask) {
+  const gfx::Rect bounds(96, 96);
+  Commit commit{{}, 1, bounds, SK_ColorWHITE, {}};
+  Layer picture{1,
+                1,
+                gfx::Transform(),
+                bounds,
+                bounds.size(),
+                SK_ColorTRANSPARENT,
+                &display,
+                bounds,
+                {}};
+  picture.isolated_picture = !mask;
+  if (mask) {
+    picture.mask = *mask;
+  }
+  commit.layers.push_back(std::move(picture));
+  return Encoder().Encode(commit);
+}
+
+void StartExport(mojo::PendingRemote<mojom::PageExport> remote) {
   Queue().sink.Bind(std::move(remote),
                     base::SequencedTaskRunner::GetCurrentDefault());
   cc::InstallLayerTreeExport(&Enqueue, &EnqueueAudio);

@@ -3,22 +3,30 @@
 <title>Mask probe</title>
 <style>
   body { margin: 0 }
-  #round, #group, #invert { position: absolute; top: 40px; left: 40px }
+  #round, .group, #invert { position: absolute; top: 40px; left: 40px }
   #round { width: 120px; height: 100px; overflow: hidden; border-radius: 40px 0 0 40px }
   #round div { width: 200px; height: 200px; background: red; will-change: transform; transform: translate(-10px, -20px) }
-  #group { left: 200px; opacity: .5; transform: scale(1.5); transform-origin: 0 0 }
-  #group div { width: 60px; height: 60px; background: red; will-change: transform }
-  #group div + div { background: blue; transform: translate(30px, -30px) }
+  .group { left: 200px; opacity: .5; transform: scale(1.5); transform-origin: 0 0 }
+  .group + .group { left: 380px }
+  .group div { width: 60px; height: 60px; background: red; will-change: transform }
+  .group div + div { background: blue; transform: translate(30px, -30px) }
   #invert { top: 180px; width: 100px; height: 60px; filter: invert(1); background: red }
 </style>
 <!-- Red with only left corners rounded; pink and lavender with no darker overlap; cyan. -->
 <div id="round"><div></div></div>
-<div id="group"><div></div><div></div></div>
+<div class="group"><div></div><div></div></div>
+<div class="group"><div></div><div></div></div>
 <div id="invert"></div>
 <script>
-  // A masked picture, unlike a solid, must still fail visibly.
   if (location.search === '?picture') {
-    document.title = 'Reject mask';
-    document.querySelector('#round div').textContent = 'Picture content';
+    document.title = 'Rounded picture';
+    const picture = document.querySelector('#round div');
+    picture.style.boxSizing = 'border-box';
+    picture.style.paddingTop = '26px';
+    picture.textContent = 'Picture content, clipped';
+  }
+  if (location.search === '?nested') {
+    document.title = 'Reject nested effect';
+    document.querySelector('.group div + div').style.backdropFilter = 'blur(4px)';
   }
 </script>

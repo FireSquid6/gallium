@@ -18,7 +18,7 @@ namespace {
 constexpr std::string_view kImage = R"(["image",1,1,"AAD//w=="])";
 constexpr std::string_view kPath =
     R"(["path",[["M",0,0],["L",20,0],["Q",20,10,20,40],["C",10,40,5,40,0,40],["Z"]]])";
-constexpr std::string_view kRed = R"(["rect",0,0,80,80,"ffff0000"])";
+constexpr std::string_view kRed = R"(["rect",0,0,80,80,"ffff0000",true])";
 
 std::string Id(std::string_view asset) {
   return "\"" + base::HexEncodeLower(crypto::hash::Sha256(asset)) + "\"";
@@ -58,7 +58,7 @@ TEST(SnapshotTest, UsesCapturedDimensionsAndRejectsInvalidSizes) {
 
 TEST(SnapshotTest, RasterizesClippedTransformedPathsAndImageLocally) {
   RenderStream stream;
-  auto ops = base::StrCat({kRed, R"(,["save"],["clip",10,10,20,20],
+  auto ops = base::StrCat({kRed, R"(,["save"],["clip",10,10,20,20,true],
     ["matrix",0,1,-1,0,40,0],["path",10,0,"FF00FF00",)",
                            Id(kPath), R"(],["restore"],)", ImageOp(kImage)});
   auto assets =
@@ -104,7 +104,7 @@ TEST(SnapshotTest, PendingImageSurvivesPaintAndReplaysLatestOrder) {
   auto delta = stream.Apply(base::StrCat({
       R"({"commit":2,"base":1,"width":960,"height":540,"assets":{},
           "layers":[{"id":1,"ops":[)",
-      image, R"(,["rect",10,0,10,20,"ffff0000"]]}]})"}));
+      image, R"(,["rect",10,0,10,20,"ffff0000",true]]}]})"}));
   ASSERT_TRUE(delta.has_value());
   EXPECT_EQ(delta->bitmap.getColor(5, 5), SK_ColorLTGRAY);
   EXPECT_EQ(delta->bitmap.getColor(15, 5), SK_ColorRED);
@@ -201,7 +201,7 @@ TEST(SnapshotTest, CropsAndSamplesEachDrawOfOneImageInOrder) {
 TEST(SnapshotTest, DrawsLinearStopsAndBlurredPathLocally) {
   auto assets = base::StrCat({Id(kPath), ":", kPath});
   auto ops = base::StrCat(
-      {R"(["linear",40,0,60,40,50,0,90,0,0,false,[[0,"ffff0000"],[1,"ff0000ff"]]],)",
+      {R"(["linear",40,0,60,40,50,0,90,0,0,false,[[0,1,0,0,1],[1,0,0,1,1]],1,false,false,[1,0,0,1,0,0]],)",
        R"(["shadow",)", Id(kPath), R"(,"ff000000",2])"});
   auto page = RenderStream().Apply(Full(ops, assets));
   ASSERT_TRUE(page.has_value());
@@ -221,17 +221,17 @@ TEST(SnapshotTest, DrawsLinearStopsAndBlurredPathLocally) {
   EXPECT_EQ(
       RenderStream()
           .Apply(Full(
-              R"(["linear",0,0,10,10,0,0,10,0,0,true,[[1,"ffffffff"],[0,"ff000000"]]])"))
+              R"(["linear",0,0,10,10,0,0,10,0,0,true,[[1,1,1,1,1],[0,0,0,0,1]],1,false,false,[1,0,0,1,0,0]])"))
           .error(),
       PageError::kInvalid);
 }
 
 TEST(SnapshotTest, RadialUsesLocalEllipseAndPremultipliedAlpha) {
   auto page = RenderStream().Apply(Full(R"(
-    ["radial",0,0,50,50,5,10,10,[0,2,-1,0,30.5,10.5],0,true,
-      [[0,"ffff0000"],[1,"000000ff"]]],
-    ["radial",50,0,50,50,60.5,10.5,10,[1,0,0,1,0,0],1,false,
-      [[0,"ff00ff00"],[0.5,"ff00ff00"],[0.5,"ff0000ff"],[1,"ff0000ff"]]])"));
+    ["radial",0,0,50,50,5,10,10,0,true,
+      [[0,1,0,0,1],[1,0,0,1,0]],1,false,false,[0,2,-1,0,30.5,10.5]],
+    ["radial",50,0,50,50,60.5,10.5,10,1,false,
+      [[0,0,1,0,1],[0.5,0,1,0,1],[0.5,0,0,1,1],[1,0,0,1,1]],1,false,false,[1,0,0,1,0,0]])"));
   ASSERT_TRUE(page.has_value());
   const auto& bitmap = page->bitmap;
   EXPECT_EQ(bitmap.getColor(20, 20), SK_ColorRED);
@@ -244,12 +244,19 @@ TEST(SnapshotTest, RadialUsesLocalEllipseAndPremultipliedAlpha) {
   EXPECT_EQ(SkColorGetG(half), SkColorGetB(half));
   EXPECT_EQ(bitmap.getColor(66, 10), SK_ColorBLUE);
   EXPECT_EQ(bitmap.getColor(72, 10), SK_ColorGREEN);
-  for (auto geometry :
-       {"0,[1,0,0,1,0,0]", "-1,[1,0,0,1,0,0]", "262145,[1,0,0,1,0,0]",
-        "1,[1,0,0,0,0,0]", "1,[1,0,0,0.001,0,0]", "1,[129,0,0,1,0,0]",
-        "1,[1,0,0,1,0]", "1,[1,0,0,1,0,0,0]"}) {
-    auto op = base::StrCat({R"(["radial",0,0,50,50,1,1,)", geometry,
-                            R"(,0,true,[[0,"ffff0000"],[1,"ff0000ff"]]])"});
+  struct InvalidCircle {
+    const char* radius;
+    const char* matrix;
+  };
+  const InvalidCircle invalid[] = {
+      {"0", "[1,0,0,1,0,0]"},      {"-1", "[1,0,0,1,0,0]"},
+      {"262145", "[1,0,0,1,0,0]"}, {"1", "[1,0,0,0,0,0]"},
+      {"1", "[1,0,0,0.001,0,0]"},  {"1", "[129,0,0,1,0,0]"},
+      {"1", "[1,0,0,1,0]"},        {"1", "[1,0,0,1,0,0,0]"}};
+  for (const auto& [radius, matrix] : invalid) {
+    auto op = base::StrCat(
+        {R"(["radial",0,0,50,50,1,1,)", radius,
+         R"(,0,true,[[0,1,0,0,1],[1,0,0,1,1]],1,false,false,)", matrix, "]"});
     EXPECT_EQ(RenderStream().Apply(Full(op)).error(), PageError::kInvalid);
   }
 }
@@ -257,11 +264,12 @@ TEST(SnapshotTest, RadialUsesLocalEllipseAndPremultipliedAlpha) {
 TEST(SnapshotTest, LinearPathKeepsCoverageMatrixAndPaintAlpha) {
   const auto assets = base::StrCat({Id(kPath), ":", kPath});
   auto draw = [](std::string_view options) {
-    return base::StrCat({R"(["linearPath",)", Id(kPath), ",", options,
-                         R"(,0,0,1,0,0,true,[[0,"ffff0000"],[0.5,"ffff0000"],
-                          [0.5,"ff0000ff"],[1,"ff0000ff"]]])"});
+    return base::StrCat({R"(["linearPath",)", Id(kPath),
+                         R"(,0,0,1,0,0,true,[[0,1,0,0,1],[0.5,1,0,0,1],
+                          [0.5,0,0,1,1],[1,0,0,1,1]],)",
+                         options, "]"});
   };
-  auto op = draw("0.5,true,[0,40,-20,0,20,0]");
+  auto op = draw("0.5,true,false,[0,40,-20,0,20,0]");
   auto page = RenderStream().Apply(Full(op, assets));
   ASSERT_TRUE(page.has_value());
   EXPECT_EQ(page->bitmap.getColor(10, 10), 0xffff7f7fu);
@@ -269,22 +277,72 @@ TEST(SnapshotTest, LinearPathKeepsCoverageMatrixAndPaintAlpha) {
   EXPECT_EQ(page->bitmap.getColor(25, 10), SK_ColorWHITE);
   EXPECT_EQ(RenderStream().Apply(Full(op)).error(), PageError::kInvalid);
   for (auto invalid :
-       {draw("1,true,[0,0,0,1,0,0]"), draw("2,true,[1,0,0,1,0,0]"),
-        draw("1,1,[1,0,0,1,0,0]"),
+       {draw("1,true,false,[0,0,0,1,0,0]"), draw("2,true,false,[1,0,0,1,0,0]"),
+        draw("1,1,false,[1,0,0,1,0,0]"), draw("1,true,0,[1,0,0,1,0,0]"),
         base::StrCat({R"(["layer",1,6],)", op, R"(,["restore"])"})}) {
     EXPECT_EQ(RenderStream().Apply(Full(invalid, assets)).error(),
               PageError::kInvalid);
   }
 }
 
+TEST(SnapshotTest, RadialPathKeepsClipCenterAndAlpha) {
+  constexpr std::string_view triangle =
+      R"(["path",[["M",0,0],["L",40,0],["L",0,40],["Z"]]])";
+  const auto assets = base::StrCat({Id(triangle), ":", triangle});
+  auto draw = [&](std::string_view radius, std::string_view matrix) {
+    return base::StrCat({R"(["radialPath",)", Id(triangle), ",5,10,", radius,
+                         R"(,0,true,[[0,1,0,0,1],[1,0,0,1,1]],0.5,true,false,)",
+                         matrix, "]"});
+  };
+  auto op = draw("5", "[2,0,0,1,0.5,0.5]");
+  auto page = RenderStream().Apply(Full(op, assets));
+  ASSERT_TRUE(page.has_value());
+  EXPECT_EQ(page->bitmap.getColor(10, 10), 0xffff7f7fu);
+  EXPECT_EQ(page->bitmap.getColor(20, 10), 0xff7f7fffu);
+  EXPECT_EQ(page->bitmap.getColor(10, 15), 0xff7f7fffu);
+  EXPECT_EQ(page->bitmap.getColor(30, 30), SK_ColorWHITE);
+  EXPECT_FALSE(RenderStream().Apply(Full(op)).has_value());
+  for (const auto& invalid :
+       {draw("0", "[1,0,0,1,0,0]"), draw("1", "[1,0,0,0,0,0]"),
+        base::StrCat({R"(["layer",1,6],)", op, R"(,["restore"])"})}) {
+    EXPECT_FALSE(RenderStream().Apply(Full(invalid, assets)).has_value());
+  }
+}
+
+TEST(SnapshotTest, PreservesFractionalRectClipAndShapeCoverage) {
+  auto assets = base::StrCat({Id(kPath), ":", kPath});
+  auto ops = base::StrCat({R"(["rect",10.5,0,20,10,"ffff0000",false],
+    ["rect",10.5,10,20,10,"ffff0000",true],
+    ["save"],["clip",10.5,20,20,10,false],)",
+                           kRed, R"(,["restore"],
+    ["save"],["clip",10.5,30,20,10,true],)",
+                           kRed, R"(,["restore"],
+    ["matrix",1,0,0,1,10.5,40],["shape",)",
+                           Id(kPath), R"(,"ffff0000",0,0,0,0,4,3,false],
+    ["matrix",1,0,0,1,0,40],["shape",)",
+                           Id(kPath), R"(,"ffff0000",0,0,0,0,4,3,true])"});
+  auto page = RenderStream().Apply(Full(ops, assets));
+  ASSERT_TRUE(page.has_value());
+  for (int y : {5, 25, 45}) {
+    auto edge = page->bitmap.getColor(10, y);
+    EXPECT_TRUE(edge == SK_ColorRED || edge == SK_ColorWHITE);
+    EXPECT_EQ(page->bitmap.getColor(11, y), SK_ColorRED);
+  }
+  for (int y : {15, 35, 85}) {
+    auto edge = page->bitmap.getColor(10, y);
+    EXPECT_NEAR(SkColorGetG(edge), 128, 2);
+    EXPECT_EQ(page->bitmap.getColor(11, y), SK_ColorRED);
+  }
+}
+
 TEST(SnapshotTest, GradientOvalsKeepLocalMatrixCoverageAndPaintAlpha) {
   auto page = RenderStream().Apply(Full(R"(
     ["linearOval",10.5,10.5,40,20,0,0,1,0,0,true,
-     [[0,"ffff0000"],[0.5,"ffff0000"],[0.5,"ff0000ff"],[1,"ff0000ff"]],
-     1,true,[0,20,-40,0,50.5,10.5]],
-    ["radialOval",60,10,40,20,0,0,1,[20,0,0,10,80.5,20.5],0,true,
-     [[0,"ff00ff00"],[1,"ff0000ff"]],0.5,false],
-    ["rect",110,10,10,10,"ffff0000"])"));
+     [[0,1,0,0,1],[0.5,1,0,0,1],[0.5,0,0,1,1],[1,0,0,1,1]],
+     1,true,false,[0,20,-40,0,50.5,10.5]],
+    ["radialOval",60,10,40,20,0,0,1,0,true,
+     [[0,0,1,0,1],[1,0,0,1,1]],0.5,false,false,[20,0,0,10,80.5,20.5]],
+    ["rect",110,10,10,10,"ffff0000",true])"));
   ASSERT_TRUE(page.has_value());
   const auto& bitmap = page->bitmap;
   EXPECT_EQ(bitmap.getColor(10, 10), SK_ColorWHITE);
@@ -301,11 +359,11 @@ TEST(SnapshotTest, GradientOvalsKeepLocalMatrixCoverageAndPaintAlpha) {
   EXPECT_NEAR(SkColorGetB(center), 128, 1);
   EXPECT_EQ(bitmap.getColor(90, 20), bitmap.getColor(80, 25));
   EXPECT_EQ(bitmap.getColor(115, 15), SK_ColorRED);
-  for (auto options : {"1,true", "1,true,[0,0,0,1,0,0]", "1,1,[1,0,0,1,0,0]",
-                       "1.1,true,[1,0,0,1,0,0]", "1,true,[1,0,0,1,0,0,0]"}) {
-    auto op =
-        base::StrCat({R"(["linearOval",0,0,20,20,0,0,1,0,0,true,)",
-                      R"([[0,"ffff0000"],[1,"ff0000ff"]],)", options, "]"});
+  for (auto options :
+       {"1,true,false", "1,true,false,[0,0,0,1,0,0]", "1,1,false,[1,0,0,1,0,0]",
+        "1.1,true,false,[1,0,0,1,0,0]", "1,true,false,[1,0,0,1,0,0,0]"}) {
+    auto op = base::StrCat({R"(["linearOval",0,0,20,20,0,0,1,0,0,true,)",
+                            R"([[0,1,0,0,1],[1,0,0,1,1]],)", options, "]"});
     EXPECT_EQ(RenderStream().Apply(Full(op)).error(), PageError::kInvalid);
   }
 }
@@ -319,8 +377,8 @@ TEST(SnapshotTest, ClipsAndStrokesEvenOddConics) {
   auto ops = base::StrCat(
       {R"(["save"],["clipPath",)", id, ",false,true],", kRed,
        R"(,["restore"],["save"],["clipPath",)", id,
-       R"(,true,false],["rect",0,0,40,40,"ff0000ff"],["restore"],["shape",)",
-       id, R"(,"ff00ff00",1,4,1,2,4,3])"});
+       R"(,true,false],["rect",0,0,40,40,"ff0000ff",true],["restore"],["shape",)",
+       id, R"(,"ff00ff00",1,4,1,2,4,3,true])"});
   auto page = RenderStream().Apply(Full(ops, assets));
   ASSERT_TRUE(page.has_value());
   EXPECT_EQ(page->bitmap.getColor(20, 4), SK_ColorBLUE);
@@ -338,11 +396,11 @@ TEST(SnapshotTest, ClipsInTargetSpaceAndIsolatesTransformedChildren) {
       base::StrCat({R"(["save"],["clipPath",)", Id(corner), R"(,false,true],
         ["matrix",1,0,0,1,10,10],)",
                     kRed, R"(,["restore"],
-        ["matrix",2,0,0,2,60,10],["clip",0,0,20,20],["layer",0.5,3],
-        ["save"],["clip",0,0,12,20],["matrix",1,0,0,1,3,0],)",
+        ["matrix",2,0,0,2,60,10],["clip",0,0,20,20,true],["layer",0.5,3],
+        ["save"],["clip",0,0,12,20,true],["matrix",1,0,0,1,3,0],)",
                     kRed,
                     R"(,["restore"],["save"],["matrix",1,0,0,1,8,8],
-        ["rect",0,0,20,20,"ff0000ff"],["restore"],["restore"])"});
+        ["rect",0,0,20,20,"ff0000ff",true],["restore"],["restore"])"});
   auto page =
       RenderStream().Apply(Full(ops, base::StrCat({Id(corner), ":", corner})));
   ASSERT_TRUE(page.has_value());
@@ -360,8 +418,8 @@ TEST(SnapshotTest, ClipsInTargetSpaceAndIsolatesTransformedChildren) {
 
 TEST(SnapshotTest, InvertsOnlyTheIsolatedSourceWithoutChangingAlpha) {
   auto page = RenderStream().Apply(Full(
-      R"(["rect",0,0,80,80,"ff000000"],["invert"],
-      ["rect",0,0,20,20,"80ff0000"],["restore"])"));
+      R"(["rect",0,0,80,80,"ff000000",true],["invert"],
+      ["rect",0,0,20,20,"80ff0000",true],["restore"])"));
   ASSERT_TRUE(page.has_value());
   EXPECT_EQ(page->bitmap.getColor(10, 10), 0xff008080u);
   EXPECT_EQ(page->bitmap.getColor(30, 10), SK_ColorBLACK);
@@ -373,12 +431,12 @@ TEST(SnapshotTest, InvertsOnlyTheIsolatedSourceWithoutChangingAlpha) {
 
 TEST(SnapshotTest, LumaMasksUsePremultipliedColorAndRestoreInOrder) {
   auto page = RenderStream().Apply(Full(R"(
-    ["layer",1,3],["rect",0,0,80,40,"ffff0000"],
+    ["layer",1,3],["rect",0,0,80,40,"ffff0000",true],
     ["layer",1,6],["save"],["luma"],
-    ["rect",0,0,20,40,"ff000000"],["rect",20,0,20,40,"ffffffff"],
-    ["rect",40,0,20,40,"80ffffff"],["rect",60,0,20,40,"ffff0000"],
+    ["rect",0,0,20,40,"ff000000",true],["rect",20,0,20,40,"ffffffff",true],
+    ["rect",40,0,20,40,"80ffffff",true],["rect",60,0,20,40,"ffff0000",true],
     ["restore"],["restore"],["restore"],["restore"],
-    ["rect",0,0,10,10,"ff0000ff"])"));
+    ["rect",0,0,10,10,"ff0000ff",true])"));
   ASSERT_TRUE(page.has_value());
   EXPECT_EQ(page->bitmap.getColor(5, 5), SK_ColorBLUE);
   EXPECT_EQ(page->bitmap.getColor(10, 20), SK_ColorWHITE);
@@ -403,8 +461,8 @@ TEST(SnapshotTest, LumaRequiresAnActiveDstInAndRejectsPlaceholders) {
 TEST(SnapshotTest, CompositesMaskedLayersWithGroupAlpha) {
   auto ops = base::StrCat(
       {R"(["layer",0.5,3],)", kRed, ",", kRed,
-       R"(,["layer",1,6],["rect",0,0,40,40,"ff0000ff"],["restore"],["shape",)",
-       Id(kPath), R"(,"00000000",0,0,0,0,0,6],["restore"])"});
+       R"(,["layer",1,6],["rect",0,0,40,40,"ff0000ff",true],["restore"],["shape",)",
+       Id(kPath), R"(,"00000000",0,0,0,0,0,6,true],["restore"])"});
   auto page =
       RenderStream().Apply(Full(ops, base::StrCat({Id(kPath), ":", kPath})));
   ASSERT_TRUE(page.has_value());
@@ -421,7 +479,7 @@ TEST(SnapshotTest, AppliesOnlyChangedFieldsInBackToFrontOrder) {
   auto page = stream.Apply(
       R"({"commit":4,"base":1,"width":960,"height":540,"order":[1,2],"assets":{},
     "layers":[{"id":2,"geometry":[0,0,80,80,1,0,0,1,0,0,80,80,1],
-    "ops":[["rect",0,0,80,80,"ff0000ff"],["rect",0,0,80,80,"ff0000ff"]]}]})");
+    "ops":[["rect",0,0,80,80,"ff0000ff",true],["rect",0,0,80,80,"ff0000ff",true]]}]})");
   ASSERT_TRUE(page.has_value());
   EXPECT_EQ(page->commit, 4);
   EXPECT_EQ(page->bitmap.getColor(10, 10), SK_ColorBLUE);
@@ -441,7 +499,7 @@ TEST(SnapshotTest, AppliesOnlyChangedFieldsInBackToFrontOrder) {
   EXPECT_EQ(page->bitmap.getColor(25, 10), SK_ColorRED);
   page = stream.Apply(
       R"({"commit":7,"base":6,"width":960,"height":540,"assets":{},"layers":[{"id":1,
-    "ops":[["rect",0,0,80,80,"ff00ff00"]]}]})");
+    "ops":[["rect",0,0,80,80,"ff00ff00",true]]}]})");
   ASSERT_TRUE(page.has_value());
   EXPECT_EQ(page->bitmap.getColor(25, 10), SK_ColorGREEN);
   page = stream.Apply(
@@ -526,7 +584,7 @@ TEST(SnapshotTest, RetainedSuffixReplaysUnderNewClipAndTransform) {
       stream.Apply(Full(base::StrCat({kRed, R"(,["save"],)", tail}), assets))
           .has_value());
   constexpr std::string_view prefix =
-      R"(["save"],["clip",8,8,10,12],["matrix",1,0,0,1,4,5])";
+      R"(["save"],["clip",8,8,10,12,true],["matrix",1,0,0,1,4,5])";
   auto actual = stream.Apply(
       PaintDelta(base::StrCat({R"("suffix":2,"ops":[)", prefix, "]"})));
   auto full =
@@ -602,12 +660,14 @@ TEST(SnapshotTest, RejectsInvalidOpsAndUnbalancedState) {
   for (auto ops :
        {R"(["save"])", R"(["restore"])", R"(["unknown"])",
         R"(["matrix",100,0,0,1,0,0],["matrix",100,0,0,1,0,0])",
-        R"(["rect",0,0,1,1,"0xffffff"])", R"(["clip",0,0,-1,10])",
-        R"(["clip",0,0,1,262145])", R"(["clip",0,null,1,2])",
+        R"(["rect",0,0,1,1,"0xffffff",true])", R"(["clip",0,0,-1,10,true])",
+        R"(["clip",0,0,1,262145,true])", R"(["clip",0,null,1,2,true])",
+        R"(["clip",0,0,1,2,1])", R"(["rect",0,0,1,1,"ff000000",0])",
         R"(["matrix",1,0,0,1,262144,0],["matrix",1,0,0,1,1,0])",
         R"(["layer",1,3])", R"(["layer",1,5],["restore"])",
         R"(["layer",-0.1,3],["restore"])", R"(["layer",1.1,3],["restore"])",
-        R"(["clip",1e999,0,1,2])", R"(["image",1,1,1,1,1,1,"AAD//w=="])"}) {
+        R"(["clip",1e999,0,1,2,true])",
+        R"(["image",1,1,1,1,1,1,"AAD//w=="])"}) {
     EXPECT_EQ(RenderStream().Apply(Full(ops)).error(), PageError::kInvalid)
         << ops;
   }
@@ -619,7 +679,7 @@ TEST(SnapshotTest, RejectsMalformedShapeAndClipParameters) {
                       "1,1,3,0,4,3", "1,1,0,-1,4,3", "1,1,0,0,129,3",
                       "1,1,0,0,-1,3", "0,1,0,0,4,5", "0,1,0,0,4"}) {
     auto op = base::StrCat(
-        {R"(["shape",)", Id(kPath), R"(,"ff000000",)", params, "]"});
+        {R"(["shape",)", Id(kPath), R"(,"ff000000",)", params, ",true]"});
     EXPECT_EQ(RenderStream().Apply(Full(op, assets)).error(),
               PageError::kInvalid)
         << params;
@@ -639,8 +699,8 @@ TEST(SnapshotTest, BoundsUniqueAndExpandedVerbsSeparately) {
   }
   auto path = base::StrCat({R"(["path",[)", segments, "]]"});
   auto assets = base::StrCat({Id(path), ":", path});
-  auto op =
-      base::StrCat({R"(["shape",)", Id(path), R"(,"ff000000",0,0,0,0,4,3])"});
+  auto op = base::StrCat(
+      {R"(["shape",)", Id(path), R"(,"ff000000",0,0,0,0,4,3,true])"});
   auto ops = base::StrCat({op, ",", op, ",", op, ",", op});
   RenderStream stream;
   ASSERT_TRUE(stream.Apply(Full(ops, assets)).has_value());
@@ -657,7 +717,7 @@ TEST(SnapshotTest, BoundsUniqueAndExpandedVerbsSeparately) {
 }
 
 TEST(SnapshotTest, BoundsLayerDepthAndCumulativeOffscreenPixels) {
-  std::string nested = R"(["clip",0,0,1,262144])";
+  std::string nested = R"(["clip",0,0,1,262144,true])";
   for (int index = 0; index < 8; ++index) {
     nested = R"(["layer",1,3],)" + nested + R"(,["restore"])";
   }
@@ -689,7 +749,8 @@ TEST(SnapshotTest, MissingContentIsVisibleAndCannotSupplyAMask) {
 
 TEST(SnapshotTest, MultipliesPreviewLayerWithoutAllowingPlaceholdersInIt) {
   auto page = RenderStream().Apply(Full(base::StrCat(
-      {kRed, R"(,["layer",1,24],["rect",0,0,20,20,"ff0000ff"],["restore"])"})));
+      {kRed,
+       R"(,["layer",1,24],["rect",0,0,20,20,"ff0000ff",true],["restore"])"})));
   ASSERT_TRUE(page.has_value());
   EXPECT_EQ(page->bitmap.getColor(5, 5), SK_ColorBLACK);
   EXPECT_EQ(page->bitmap.getColor(25, 5), SK_ColorRED);
@@ -733,44 +794,75 @@ TEST(SnapshotTest, MissingMediaReplacesOnlyCurrentLayerBounds) {
   }
 }
 
-TEST(SnapshotTest, MissingSweepPreservesClipOrderAndClearsOnReplacement) {
+TEST(SnapshotTest, SweepPreservesSectorsClipAndOrderAcrossReplacement) {
   RenderStream stream;
-  auto page = stream.Apply(Full(base::StrCat({kRed, R"(,["save"],
-    ["matrix",1,0,0,1,10,0],["clip",0,0,20,20],
-    ["missing-sweep",0,0,40,40,true],["restore"],
-    ["rect",20,0,5,5,"ff0000ff"])"})));
-  ASSERT_TRUE(page.has_value());
-  EXPECT_TRUE(page->missing_content);
-  EXPECT_FALSE(page->protected_images);
-  EXPECT_EQ(page->bitmap.getColor(5, 5), SK_ColorRED);
-  EXPECT_EQ(page->bitmap.getColor(15, 5), SK_ColorLTGRAY);
-  EXPECT_EQ(page->bitmap.getColor(22, 2), SK_ColorBLUE);
-  EXPECT_EQ(page->bitmap.getColor(35, 5), SK_ColorRED);
-  page = stream.Apply(R"({"commit":2,"base":1,"width":960,"height":540,
-    "assets":{},"layers":[{"id":1,"ops":[["rect",0,0,80,80,"ffff0000"]]}]})");
+  auto page = stream.Apply(Full(R"(
+    ["rect",0,0,80,80,"ffffb435",false],["save"],
+    ["matrix",1,0,0,1,10,0],["clip",0,0,36,40,true],
+    ["sweep",0,0,40,40,20,20,0,360,0,true,
+      [[0,1,0,0,1],[0.4,1,0,0,1],[0.4,0,0,1,1],[1,0,0,1,1]],1,true,false,[0,-1,1,0,0,40]],
+    ["restore"],["rect",20,0,5,5,"ff00ff00",false])"));
   ASSERT_TRUE(page.has_value());
   EXPECT_FALSE(page->missing_content);
-  EXPECT_EQ(page->bitmap.getColor(15, 5), SK_ColorRED);
-  const char* opacity = R"({"commit":3,"base":2,"width":960,"height":540,
-    "assets":{},"layers":[{"id":1,"geometry":[0,0,40,40,1,0,0,1,0,0,40,40,0.5],
-    "ops":[["missing-sweep",0,0,10,10,false]]}]})";
-  EXPECT_EQ(stream.Apply(opacity).error(), PageError::kInvalid);
-  for (auto op :
-       {R"(["missing-sweep",0,0,0,10,true])", R"(["missing-sweep",0,0,10,10])",
-        R"(["missing-sweep",0,0,10,10,1])",
-        R"(["layer",1,3],["missing-sweep",0,0,10,10,true],["restore"])",
-        R"(["layer",1,24],["missing-sweep",0,0,10,10,true],["restore"])",
-        R"(["invert"],["missing-sweep",0,0,10,10,true],["restore"])",
-        R"(["layer",1,6],["missing-sweep",0,0,10,10,true],["restore"])"}) {
-    EXPECT_EQ(RenderStream().Apply(Full(op)).error(), PageError::kInvalid);
+  EXPECT_EQ(page->bitmap.getColor(5, 5), 0xffffb435u);
+  EXPECT_EQ(page->bitmap.getColor(47, 5), 0xffffb435u);
+  EXPECT_EQ(page->bitmap.getColor(22, 2), SK_ColorGREEN);
+  EXPECT_EQ(page->bitmap.getColor(20, 10), SK_ColorBLUE);
+  EXPECT_EQ(page->bitmap.getColor(40, 30), SK_ColorRED);
+  EXPECT_EQ(page->bitmap.getColor(35, 30), SK_ColorBLUE);
+  page =
+      stream.Apply(PaintDelta(R"("ops":[["rect",0,0,80,80,"ffff0000",true]])"));
+  ASSERT_TRUE(page.has_value());
+  EXPECT_FALSE(page->missing_content);
+  EXPECT_EQ(page->bitmap.getColor(20, 10), SK_ColorRED);
+  page = stream.Apply(R"({"commit":3,"base":2,"width":960,"height":540,
+    "assets":{},"layers":[{"id":1,"ops":[]}]})");
+  ASSERT_TRUE(page.has_value());
+  EXPECT_EQ(page->bitmap.getColor(20, 10), SK_ColorWHITE);
+}
+
+TEST(SnapshotTest, RejectsInvalidSweepDomainsStopsAndContexts) {
+  auto draw = [](std::string_view args) {
+    return base::StrCat({R"(["sweep",0,0,40,40,20,20,)", args, "]"});
+  };
+  for (auto args :
+       {"0,180,0,true,[[1,0,0,1],[0,0,1,1]],1,true,false,[1,0,0,1,0,0]",
+        "360,0,0,true,[[1,0,0,1],[0,0,1,1]],1,true,false,[1,0,0,1,0,0]",
+        "0,360,0,true,[[1,0,0,1],[0,0,1,1]],1,1,false,[1,0,0,1,0,0]",
+        "0,360,0,true,[[1,0,0,1],[0,0,1,1]],1,true,0,[1,0,0,1,0,0]",
+        "0,360,0,true,[[1,0,0,1],[0,0,1,1]],1,true,false,[1,0,0,0,0,0]",
+        "0,360,0,true,[[1,0,0,1],[0,0,1,1]],1,true,false,[1,0,0,0.001,0,0]",
+        "0,360,0,true,[[1.00000001,0,0,1],[0,0,0,1]],1,true,false,[1,0,0,1,0,"
+        "0]",
+        "0,360,0,true,[[0,1,0,0,1],[1,0,0,1,0.5]],1,true,false,[1,0,0,1,0,0]",
+        "0,360,0,true,[[1,0,0,1],[1,0,0,1,1]],1,true,false,[1,0,0,1,0,0]"}) {
+    EXPECT_FALSE(RenderStream().Apply(Full(draw(args))).has_value()) << args;
   }
+  std::string stops = "[1,0,0,1]";
+  for (int count = 1; count < 32; ++count) {
+    stops += ",[0,0,1,1]";
+  }
+  auto sweep = [&] {
+    return draw("0,360,0,false,[" + stops + "],1,true,false,[1,0,0,1,0,0]");
+  };
+  ASSERT_TRUE(RenderStream().Apply(Full(sweep())).has_value());
+  for (auto start : {R"(["layer",1,3],)", R"(["layer",1,24],)",
+                     R"(["invert"],)", R"(["layer",1,6],)"}) {
+    auto op = base::StrCat({start, sweep(), R"(,["restore"])"});
+    EXPECT_FALSE(RenderStream().Apply(Full(op)).has_value());
+  }
+  stops += ",[0,0,1,1]";
+  EXPECT_FALSE(RenderStream().Apply(Full(sweep())).has_value());
+  EXPECT_FALSE(RenderStream()
+                   .Apply(Full(R"(["missing-sweep",0,0,20,20,true])"))
+                   .has_value());
 }
 
 TEST(SnapshotTest, IsolatedMissingFrameTracksRetainedPaint) {
   RenderStream stream;
   auto page = stream.Apply(Full(base::StrCat(
       {kRed,
-       R"(,["layer",1,3],["clip",10,10,15,15],["missing-frame",0,0,30,30],["restore"])"})));
+       R"(,["layer",1,3],["clip",10,10,15,15,true],["missing-frame",0,0,30,30],["restore"])"})));
   ASSERT_TRUE(page.has_value());
   EXPECT_TRUE(page->missing_content);
   EXPECT_FALSE(page->protected_images);
@@ -781,7 +873,7 @@ TEST(SnapshotTest, IsolatedMissingFrameTracksRetainedPaint) {
   ASSERT_TRUE(page.has_value());
   EXPECT_TRUE(page->missing_content);
   page = stream.Apply(R"({"commit":3,"base":2,"width":960,"height":540,
-    "assets":{},"layers":[{"id":1,"ops":[["rect",0,0,80,80,"ffff0000"]]}]})");
+    "assets":{},"layers":[{"id":1,"ops":[["rect",0,0,80,80,"ffff0000",true]]}]})");
   ASSERT_TRUE(page.has_value());
   EXPECT_FALSE(page->missing_content);
   EXPECT_EQ(page->bitmap.getColor(15, 15), SK_ColorRED);
@@ -805,7 +897,7 @@ TEST(SnapshotTest, ProtectedImageWarningFollowsRetainedPaint) {
   ASSERT_TRUE(page.has_value());
   EXPECT_TRUE(page->protected_images);
   page = stream.Apply(R"({"commit":3,"base":2,"width":960,"height":540,
-    "assets":{},"layers":[{"id":1,"ops":[["rect",0,0,80,80,"ffff0000"]]}]})");
+    "assets":{},"layers":[{"id":1,"ops":[["rect",0,0,80,80,"ffff0000",true]]}]})");
   ASSERT_TRUE(page.has_value());
   EXPECT_FALSE(page->protected_images);
   EXPECT_EQ(page->bitmap.getColor(15, 15), SK_ColorRED);
@@ -842,7 +934,7 @@ TEST(SnapshotTest, BoundsSizeDepthAndRetainedOperationCount) {
           .Apply(
               R"({"commit":2,"base":1,"width":960,"height":540,"order":[1,2],"assets":{},
     "layers":[{"id":2,"geometry":[0,0,80,80,1,0,0,1,0,0,80,80,1],
-    "ops":[["rect",0,0,80,80,"ff0000ff"]]}]})")
+    "ops":[["rect",0,0,80,80,"ff0000ff",true]]}]})")
           .error(),
       PageError::kInvalid);
 }

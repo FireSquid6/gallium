@@ -4,8 +4,13 @@
 
 #include "gallium/server/compose.h"
 
+#include "base/base64.h"
 #include "base/json/json_reader.h"
+#include "base/json/json_writer.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/unguessable_token.h"
+#include "crypto/hash.h"
+#include "gallium/client/snapshot.h"
 #include "gallium/protocol/session.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
@@ -20,6 +25,24 @@ Frame Example() {
   return {1, std::move(*state)};
 }
 
+std::string AddAsset(Frame& frame, base::ListValue asset) {
+  auto id = base::HexEncodeLower(crypto::hash::Sha256(*base::WriteJson(asset)));
+  frame.state.FindDict("assets")->Set(id, std::move(asset));
+  return id;
+}
+
+PageResult Replay(const Frame& frame) {
+  auto wire = frame.state.Clone();
+  base::ListValue layers;
+  for (auto [key, layer] : *wire.FindDict("layers")) {
+    layers.Append(layer.Clone());
+  }
+  wire.Set("layers", std::move(layers));
+  wire.Set("commit", 1);
+  wire.Set("base", 0);
+  return RenderStream().Apply(*base::WriteJson(wire));
+}
+
 class ComposeTest : public testing::Test {
  protected:
   const base::UnguessableToken token = base::UnguessableToken::Create();
@@ -30,7 +53,8 @@ class ComposeTest : public testing::Test {
   Frame child = Example();
 
   bool Rejected() {
-    return Compose(main, root, {{1, surface}}, {{surface, {main, &child, {}}}})
+    return Compose(main, root, {{1, surface}},
+                   {{surface, {main, &child, {}, 40, 30}}})
         ->state.contains("error");
   }
 };
@@ -41,14 +65,14 @@ TEST_F(ComposeTest, RequiresExactLiveSinkAndBothSequences) {
         viz::SurfaceId({1, 2}, {2, 4, token}),
         viz::SurfaceId({1, 2}, {3, 5, token}),
         viz::SurfaceId({1, 2}, {3, 4, base::UnguessableToken::Create()})}) {
-    EXPECT_TRUE(
-        Compose(main, root, {{1, other}}, {{surface, {main, &child, {}}}})
-            ->state.contains("error"));
+    EXPECT_TRUE(Compose(main, root, {{1, other}},
+                        {{surface, {main, &child, {}, 40, 30}}})
+                    ->state.contains("error"));
   }
   EXPECT_TRUE(Compose(main, root, {{1, surface}}, {})->state.contains("error"));
-  EXPECT_TRUE(
-      Compose(main, root, {{2, surface}}, {{surface, {main, &child, {}}}})
-          ->state.contains("error"));
+  EXPECT_TRUE(Compose(main, root, {{2, surface}},
+                      {{surface, {main, &child, {}, 40, 30}}})
+                  ->state.contains("error"));
   child.state.Set("width", 41);
   EXPECT_TRUE(Rejected());
 }
@@ -58,7 +82,8 @@ TEST_F(ComposeTest, HitRequiresCurrentComposedEdgeAndClippedTransform) {
   (*geometry)[4] = base::Value(2);
   (*geometry)[8] = base::Value(10);
   InputSlots slots;
-  Compose(main, root, {{1, surface}}, {{surface, {main, &child, {}}}}, &slots);
+  Compose(main, root, {{1, surface}}, {{surface, {main, &child, {}, 40, 30}}},
+          &slots);
   EXPECT_TRUE(AllowsHit(slots, main, surface, {30, 5}, {10, 5}));
   EXPECT_FALSE(AllowsHit(slots, main, surface, {30, 5}, {20, 5}));
   EXPECT_FALSE(AllowsHit(slots, main, surface, {40, 5}, {15, 5}));
@@ -87,9 +112,10 @@ TEST_F(ComposeTest, ReplacesOnlySlotPaintAndKeepsIndependentBackdrop) {
                   .Append(0)
                   .Append(40)
                   .Append(30)
-                  .Append("FF00FF00"));
-  auto result =
-      Compose(main, root, {{1, surface}}, {{surface, {main, &child, {}}}});
+                  .Append("FF00FF00")
+                  .Append(false));
+  auto result = Compose(main, root, {{1, surface}},
+                        {{surface, {main, &child, {}, 40, 30}}});
   ASSERT_FALSE(result->state.contains("error"));
   EXPECT_EQ(*geometry,
             *result->state.FindListByDottedPath("layers.1.geometry"));
@@ -106,7 +132,7 @@ TEST_F(ComposeTest, MissingMediaRequiresOneWholeRootLayer) {
     return Compose(main, child, {}, {})->state.contains("error");
   };
   EXPECT_FALSE(rejected());
-  EXPECT_TRUE(Rejected());  // The same layer inside a child frame.
+  EXPECT_FALSE(Rejected());  // An authenticated child can instead be omitted.
   auto* geometry = child.state.FindListByDottedPath("layers.1.geometry");
   for (int index : {4, 10, 11}) {
     auto original = (*geometry)[index].Clone();
@@ -118,6 +144,98 @@ TEST_F(ComposeTest, MissingMediaRequiresOneWholeRootLayer) {
   EXPECT_TRUE(rejected());
 }
 
+TEST_F(ComposeTest, UnrepresentableLeafIsNotInteractiveAndRetiresItsAssets) {
+  auto* geometry = root.state.FindListByDottedPath("layers.1.geometry");
+  (*geometry)[2] = base::Value(20);
+  (*geometry)[8] = base::Value(5);
+  auto* layers = root.state.FindDict("layers");
+  auto* order = root.state.FindList("order");
+  for (int id : {2, 3}) {
+    auto sibling = layers->FindDict("1")->Clone();
+    sibling.Set("id", id);
+    auto* bounds = sibling.FindList("geometry");
+    (*bounds)[0] = base::Value(id == 2 ? 22 : 0);
+    (*bounds)[8] = base::Value(id == 2 ? 22 : 0);
+    layers->Set(base::NumberToString(id), std::move(sibling));
+    order->Append(id);
+  }
+  layers->FindListByDottedPath("3.ops")->Append(base::ListValue()
+                                                    .Append("rect")
+                                                    .Append(10)
+                                                    .Append(0)
+                                                    .Append(3)
+                                                    .Append(30)
+                                                    .Append("FF0000FF")
+                                                    .Append(false));
+  Frame sibling = Example();
+  auto green = base::ListValue()
+                   .Append("rect")
+                   .Append(0)
+                   .Append(0)
+                   .Append(40)
+                   .Append(30)
+                   .Append("FF00FF00")
+                   .Append(false);
+  sibling.state.FindListByDottedPath("layers.1.ops")->Append(green.Clone());
+  InputSlots slots;
+  auto compose = [&] {
+    return Compose(main, root, {{1, surface}, {2, leaf}},
+                   {{surface, {main, &child, {}, 40, 30}},
+                    {leaf, {main, &sibling, {}, 40, 30}}},
+                   &slots);
+  };
+  auto* paint = child.state.FindListByDottedPath("layers.1.ops");
+  for (auto kind : {"missing-media", "budget-image", "missing-glyph"}) {
+    paint->clear();
+    base::ListValue op;
+    op.Append(kind);
+    if (op[0] != "missing-media") {
+      op.Append(0);
+      op.Append(0);
+      op.Append(4);
+      op.Append(4);
+      auto id = AddAsset(
+          child, base::ListValue().Append("image").Append(1).Append(1).Append(
+                     "AAD//w=="));
+      paint->Append(base::ListValue()
+                        .Append("image")
+                        .Append(0)
+                        .Append(0)
+                        .Append(10)
+                        .Append(10)
+                        .Append(id));
+    }
+    paint->Append(std::move(op));
+    auto unavailable = compose();
+    ASSERT_FALSE(unavailable->state.contains("error")) << kind;
+    ASSERT_TRUE(unavailable->state.FindDict("assets")->empty());
+    EXPECT_FALSE(slots.at(surface).ready);
+    EXPECT_FALSE(AllowsHit(slots, main, surface, {7, 5}, {2, 5}));
+    EXPECT_TRUE(AllowsHit(slots, main, leaf, {25, 5}, {3, 5}));
+    auto page = Replay(*unavailable);
+    ASSERT_TRUE(page.has_value());
+    EXPECT_TRUE(page->missing_content);
+    EXPECT_EQ(page->bitmap.getColor(3, 5), SK_ColorWHITE);
+    EXPECT_EQ(page->bitmap.getColor(7, 5), SK_ColorLTGRAY);
+    EXPECT_EQ(page->bitmap.getColor(10, 5), SK_ColorBLUE);
+    EXPECT_EQ(page->bitmap.getColor(21, 5), SK_ColorWHITE);
+    EXPECT_EQ(page->bitmap.getColor(25, 5), SK_ColorGREEN);
+    paint->Append(base::ListValue().Append("unknown"));
+    EXPECT_TRUE(compose()->state.contains("error"));
+    EXPECT_TRUE(slots.empty());
+    child.state.FindDict("assets")->clear();
+    paint->clear();
+    paint->Append(green.Clone());
+    auto recovered = compose();
+    ASSERT_FALSE(recovered->state.contains("error"));
+    EXPECT_TRUE(AllowsHit(slots, main, surface, {7, 5}, {2, 5}));
+    page = Replay(*recovered);
+    ASSERT_TRUE(page.has_value());
+    EXPECT_FALSE(page->missing_content);
+    EXPECT_EQ(page->bitmap.getColor(7, 5), SK_ColorGREEN);
+  }
+}
+
 TEST_F(ComposeTest, RequiresExactBrowserEdgeAtEveryHop) {
   Frame grandchild = Example();
   auto* paint = grandchild.state.FindListByDottedPath("layers.1.ops");
@@ -127,10 +245,11 @@ TEST_F(ComposeTest, RequiresExactBrowserEdgeAtEveryHop) {
                     .Append(0)
                     .Append(10)
                     .Append(10)
-                    .Append("FFFF0000"));
+                    .Append("FFFF0000")
+                    .Append(false));
   std::map<viz::SurfaceId, ChildFrame> children{
-      {surface, {main, &child, {{1, leaf}}}},
-      {leaf, {surface, &grandchild, {}}}};
+      {surface, {main, &child, {{1, leaf}}, 40, 30}},
+      {leaf, {surface, &grandchild, {}, 40, 30}}};
   auto compose = [&] { return Compose(main, root, {{1, surface}}, children); };
   auto result = compose();
   const auto* ops = result->state.FindListByDottedPath("layers.1.ops");
@@ -148,11 +267,44 @@ TEST_F(ComposeTest, RequiresExactBrowserEdgeAtEveryHop) {
 
   const viz::SurfaceId extra{{1, 4}, {1, 1, token}};
   children.at(leaf).slots = {{1, extra}};
-  children.emplace(extra, ChildFrame{leaf, &root, {}});
+  children.emplace(extra, ChildFrame{leaf, &root, {}, 40, 30});
   paint->clear();
   EXPECT_TRUE(compose()->state.contains("error"));
   children.erase(leaf);
   EXPECT_TRUE(compose()->state.contains("error"));
+}
+
+TEST_F(ComposeTest,
+       UnsupportedLeafDiscardsPlayerAndRequiresLiveSizeOnRecovery) {
+  int video = 17;
+  constexpr auto* error = R"({"error":"unsupported"})";
+  EXPECT_FALSE(ParseCapture(1, error, 1, video));
+  EXPECT_FALSE(ParseCapture(1, *base::WriteJson(child.state), 0, video));
+  auto unavailable = ParseCapture(1, error, 0, video);
+  ASSERT_TRUE(unavailable && unavailable->explicitly_unsupported);
+  EXPECT_EQ(video, 0);
+  ChildFrame edge{main, unavailable.get(), {}, 40, 30};
+  InputSlots slots;
+  auto compose = [&] {
+    return Compose(main, root, {{1, surface}}, {{surface, edge}}, &slots);
+  };
+  auto frame = compose();
+  ASSERT_FALSE(frame->state.contains("error"));
+  EXPECT_FALSE(slots.at(surface).ready);
+  auto page = Replay(*frame);
+  ASSERT_TRUE(page.has_value());
+  EXPECT_EQ(page->bitmap.getColor(5, 5), SK_ColorLTGRAY);
+  edge.frame = &child;
+  edge.width = 41;
+  EXPECT_TRUE(compose()->state.contains("error"));
+  EXPECT_TRUE(slots.empty());
+  edge.width = 40;
+  EXPECT_FALSE(compose()->state.contains("error"));
+  EXPECT_TRUE(slots.at(surface).ready);
+  (*root.state.FindListByDottedPath("layers.1.geometry"))[12] =
+      base::Value(1.00000001);
+  EXPECT_TRUE(compose()->state.contains("error"));
+  EXPECT_TRUE(slots.empty());
 }
 
 TEST_F(ComposeTest, OnlyKnownCurrentEmptySlotsCanBeOmitted) {
@@ -201,11 +353,11 @@ TEST_F(ComposeTest, OnlyKnownCurrentEmptySlotsCanBeOmitted) {
   occupied->Append(base::ListValue().Append("save"));
   occupied->Append(base::ListValue().Append("restore"));
   EXPECT_TRUE(compose()->state.contains("error"));
-  EXPECT_FALSE(ValidFrame(pending->state));
+  EXPECT_FALSE(ValidCapture(pending->state, 0));
 }
 
 TEST_F(ComposeTest, NestedOmissionStillRequiresExactGeneration) {
-  ChildFrame middle{main, &child, {{1, leaf}}};
+  ChildFrame middle{main, &child, {{1, leaf}}, 40, 30};
   ChildFrame pending{surface, nullptr, {}, 40, 30};
   auto compose = [&] {
     return Compose(main, root, {{1, surface}},
@@ -220,6 +372,78 @@ TEST_F(ComposeTest, NestedOmissionStillRequiresExactGeneration) {
   EXPECT_TRUE(compose()->state.contains("error"));
 }
 
+TEST_F(ComposeTest, DirectAndNestedCapturesRequireExactSchemaAndTransform) {
+  auto* paint = child.state.FindListByDottedPath("layers.1.ops");
+  for (auto bad : {R"([["unknown"]])", R"([["save",0],["restore"]])",
+                   R"([["luma"],["restore"]])", R"([["restore"]])",
+                   R"([["rect",0,0,40,30,"FF000000",0]])",
+                   R"([["missing-frame",0,0,40,30]])",
+                   R"([["clip",0,0,262145,10,true]])"}) {
+    *paint =
+        base::JSONReader::Read(bad, base::JSON_PARSE_RFC).value().TakeList();
+    EXPECT_FALSE(ValidCapture(child.state, 0)) << bad;
+    EXPECT_TRUE(Rejected()) << bad;
+  }
+  paint->clear();
+  child.state.Set("unknown", 1);
+  EXPECT_FALSE(ValidCapture(child.state, 0));
+  child.state.Remove("unknown");
+  child.state.FindDictByDottedPath("layers.1")->Set("suffix", 1);
+  EXPECT_TRUE(Rejected());
+  child.state.FindDictByDottedPath("layers.1")->Remove("suffix");
+  (*child.state.FindListByDottedPath("layers.1.geometry"))[4] =
+      base::Value(100);
+  EXPECT_TRUE(ValidCapture(child.state, 0));
+  (*root.state.FindListByDottedPath("layers.1.geometry"))[4] = base::Value(2);
+  EXPECT_TRUE(Rejected());
+}
+
+TEST_F(ComposeTest, RejectsInvalidDoublesBeforeFloatConversion) {
+  auto* paint = child.state.FindListByDottedPath("layers.1.ops");
+  for (
+      auto bad :
+      {R"(["sweep",0,0,10,10,5,5,0,360,0,true,[[1.00000001,0,0,1],[0,0,1,1]],1,false,true,[1,0,0,1,0,0]])",
+       R"(["radial",0,0,10,10,5,5,5,0,true,[[0.50000001,1,0,0,1],[0.5,0,0,1,1]],1,false,true,[1,0,0,1,0,0]])"}) {
+    paint->clear();
+    paint->Append(*base::JSONReader::Read(bad, base::JSON_PARSE_RFC));
+    EXPECT_FALSE(ValidCapture(child.state, 0));
+    EXPECT_EQ(Replay(child).error(), PageError::kInvalid);
+  }
+  paint->clear();
+  (*child.state.FindListByDottedPath("layers.1.geometry"))[12] =
+      base::Value(1.00000001);
+  EXPECT_FALSE(ValidCapture(child.state, 0));
+  EXPECT_EQ(Replay(child).error(), PageError::kInvalid);
+}
+
+TEST_F(ComposeTest, ChargesDirectStackDepthAndOffscreenWork) {
+  child.state.Set("width", 2048);
+  child.state.Set("height", 2048);
+  auto* geometry = child.state.FindListByDottedPath("layers.1.geometry");
+  for (int index : {2, 3, 10, 11}) {
+    (*geometry)[index] = base::Value(2048);
+  }
+  auto* paint = child.state.FindListByDottedPath("layers.1.ops");
+  for (int limit : {8, 64}) {
+    for (int count : {limit, limit + 1}) {
+      paint->clear();
+      for (int index = 0; index < count; ++index) {
+        paint->Append(base::ListValue().Append(limit == 8 ? "invert" : "save"));
+      }
+      for (int index = 0; index < count; ++index) {
+        paint->Append(base::ListValue().Append("restore"));
+      }
+      EXPECT_EQ(ValidCapture(child.state, 0), count == limit);
+    }
+  }
+  paint->clear();
+  for (int index = 0; index < 9; ++index) {
+    paint->Append(base::ListValue().Append("invert"));
+    paint->Append(base::ListValue().Append("restore"));
+    EXPECT_EQ(ValidCapture(child.state, 0), index < 8);
+  }
+}
+
 TEST_F(ComposeTest, ChargesNestedGroupsAndOffscreenWork) {
   Frame grandchild = Example();
   auto* paint = grandchild.state.FindListByDottedPath("layers.1.ops");
@@ -230,9 +454,11 @@ TEST_F(ComposeTest, ChargesNestedGroupsAndOffscreenWork) {
     paint->Append(base::ListValue().Append("restore"));
   }
   auto compose = [&] {
+    int width = *root.state.FindInt("width");
+    int height = *root.state.FindInt("height");
     return Compose(main, root, {{1, surface}},
-                   {{surface, {main, &child, {{1, leaf}}}},
-                    {leaf, {surface, &grandchild, {}}}});
+                   {{surface, {main, &child, {{1, leaf}}, width, height}},
+                    {leaf, {surface, &grandchild, {}, width, height}}});
   };
   EXPECT_TRUE(compose()->state.contains("error"));
   paint->clear();
@@ -266,6 +492,42 @@ TEST_F(ComposeTest, BalancesLumaAndRequiresLinearPathAssets) {
   EXPECT_TRUE(Rejected());
 }
 
+TEST_F(ComposeTest, RadialPathChargesEachReferenceBeforeAndAfterNesting) {
+  base::ListValue verbs;
+  for (int index = 0; index < 32767; ++index) {
+    verbs.Append(base::ListValue().Append("M").Append(0).Append(0));
+  }
+  auto one = base::ListValue().Append(verbs.front().Clone());
+  auto large = AddAsset(
+      child, base::ListValue().Append("path").Append(std::move(verbs)));
+  auto small =
+      AddAsset(child, base::ListValue().Append("path").Append(std::move(one)));
+  auto draw = [](const std::string& id) {
+    auto value = base::JSONReader::Read(
+        R"(["radialPath","",5,5,5,0,true,[[0,1,0,0,1],[1,0,0,1,1]],1,true,false,[1,0,0,1,0,0]])",
+        base::JSON_PARSE_RFC);
+    value->GetList()[1] = base::Value(id);
+    return std::move(*value).TakeList();
+  };
+  auto* paint = child.state.FindListByDottedPath("layers.1.ops");
+  for (int index = 0; index < 4; ++index) {
+    paint->Append(draw(large));
+    paint->Append(draw(small));
+  }
+  ASSERT_TRUE(ValidCapture(child.state, 0));
+  EXPECT_FALSE(Rejected());
+  paint->Append(draw(small));
+  EXPECT_FALSE(ValidCapture(child.state, 0));
+  EXPECT_TRUE(Rejected());
+  paint->clear();
+  child.state.FindDict("assets")->clear();
+  auto image = AddAsset(
+      child,
+      base::ListValue().Append("image").Append(1).Append(1).Append("AAD//w=="));
+  paint->Append(draw(image));
+  EXPECT_TRUE(Rejected());
+}
+
 TEST_F(ComposeTest, RejectsClipEscapeAndChargesBrowserCommands) {
   auto* paint = child.state.FindListByDottedPath("layers.1.ops");
   paint->Append(base::ListValue().Append("restore"));
@@ -273,29 +535,50 @@ TEST_F(ComposeTest, RejectsClipEscapeAndChargesBrowserCommands) {
   EXPECT_TRUE(Rejected());
   paint->clear();
   for (size_t index = 0; index < kMaxPaintOps; ++index) {
-    paint->Append(
-        base::ListValue().Append("clip").Append(0).Append(0).Append(1).Append(
-            1));
+    paint->Append(base::ListValue()
+                      .Append("clip")
+                      .Append(0)
+                      .Append(0)
+                      .Append(1)
+                      .Append(1)
+                      .Append(false));
   }
   EXPECT_TRUE(Rejected());
+  paint->front() = base::Value(base::ListValue()
+                                   .Append("budget-image")
+                                   .Append(0)
+                                   .Append(0)
+                                   .Append(1)
+                                   .Append(1));
+  ASSERT_TRUE(ValidCapture(child.state, 0));
+  EXPECT_TRUE(Compose(main, root, {{1, surface}},
+                      {{surface, {main, &child, {}, 40, 30}}})
+                  ->state.contains("error"));
 }
 
 TEST_F(ComposeTest, OnlyStaticBodiesExtendCaptureAndEachDrawCosts) {
-  const std::string id(64, 'a');
   auto* assets = child.state.FindDict("assets");
   auto* paint = child.state.FindListByDottedPath("layers.1.ops");
   EXPECT_FALSE(ValidCapture(child.state, kMaxSnapshotBytes + 1));
   const size_t encoded = (kMaxImageBytes + 2) / 3 * 4;
-  assets->Set(id,
-              base::ListValue().Append("static").Append(512).Append(512).Append(
-                  std::string(encoded, 'A')));
+  const auto id = AddAsset(
+      child, base::ListValue().Append("static").Append(512).Append(512).Append(
+                 base::Base64Encode(std::string(kMaxImageBytes, 'a'))));
   auto draw = base::ListValue()
                   .Append("image")
                   .Append(0)
                   .Append(0)
                   .Append(1)
                   .Append(1)
-                  .Append(id);
+                  .Append(id)
+                  .Append(0)
+                  .Append(0)
+                  .Append(512)
+                  .Append(512)
+                  .Append(1)
+                  .Append(0)
+                  .Append(true)
+                  .Append(false);
   paint->Append(draw.Clone());
   paint->Append(draw.Clone());
   EXPECT_TRUE(ValidCapture(child.state, kMaxSnapshotBytes + 1));
@@ -309,10 +592,9 @@ TEST_F(ComposeTest, OnlyStaticBodiesExtendCaptureAndEachDrawCosts) {
 }
 
 TEST_F(ComposeTest, ChargesRepeatedImageDrawsAndRejectsAssetCollision) {
-  auto* assets = child.state.FindDict("assets");
-  assets->Set(
-      "id",
-      base::ListValue().Append("image").Append(512).Append(512).Append("data"));
+  const auto id = AddAsset(
+      child, base::ListValue().Append("image").Append(512).Append(512).Append(
+                 base::Base64Encode(std::string(kMaxImageBytes, 'a'))));
   auto* paint = child.state.FindListByDottedPath("layers.1.ops");
   auto draw = base::ListValue()
                   .Append("image")
@@ -320,10 +602,10 @@ TEST_F(ComposeTest, ChargesRepeatedImageDrawsAndRejectsAssetCollision) {
                   .Append(0)
                   .Append(1)
                   .Append(1)
-                  .Append("id");
+                  .Append(id);
   paint->Append(draw.Clone());
   EXPECT_FALSE(Rejected());
-  root.state.FindDict("assets")->Set("id", base::ListValue());
+  root.state.FindDict("assets")->Set(id, base::ListValue());
   EXPECT_TRUE(Rejected());
   root.state.FindDict("assets")->clear();
   paint->Append(std::move(draw));

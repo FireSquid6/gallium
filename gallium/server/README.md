@@ -196,12 +196,18 @@ sequence, with systemd cleanup on service exit. See the [fixture](../fixtures/fi
 This is a fixture subset. Picture, solid-color and themed painted scrollbar
 contributions support rectangular clips, affine transforms (including realized
 scroll offsets) and per-layer opacity. A rounded-corner mask on a root-target
-solid is a target-space path clip. One contiguous, unfiltered SrcOver opacity
-surface under the root can group unmasked children. Its content clip and child
-transforms stay in surface space. Paint groups support exact RGB inversion
+solid or picture is a target-space path clip, before the local transform and
+bounds. Multiple sibling, unfiltered SrcOver opacity surfaces directly under
+the root can each group one contiguous run of unmasked children. Their content
+clips and child transforms stay in surface space. Paint groups support exact RGB inversion
 and [SVG luminance masks](../fixtures/m8/luma.html) (a unit-opacity SrcOver
 luma layer inside DstIn), not arbitrary filters. Plain SrcOver paths outside
-masks can use the same bounded linear gradients as ovals. Other compositor
+masks can use the same bounded linear and single-center radial gradients as
+ovals. Rectangular fills preserve local affine, draw alpha and antialiasing;
+[opaque full-turn sweeps](../fixtures/sweep/README.md) are limited to plain,
+isolated root pictures. A readback-denied static image with no generator
+header can be marked without decoding only with a complete non-lazy,
+non-texture backing, never a record or multipart source. Other compositor
 masks or surfaces, unsupported paint/shaders, GPU-backed images and generic
 video paint fail visibly, not via a readback. An
 [out-of-process frame](../fixtures/embedded-frame/README.md) can occupy an
@@ -211,13 +217,20 @@ LocalSurfaceId to one widget. Each slot must name a current direct widget
 child in that tab by full SurfaceId, with matching dimensions at DSF 1.
 Only paint and assets enter the wire state. If an authenticated widget's
 capture is pending or explicitly unsupported, the browser can mark just
-its empty slot gray after checking the live compositor viewport. Missing
+its empty slot gray after checking the live compositor viewport. The same
+applies to validated leaf captures containing `missing-media`, `budget-image`
+or `missing-glyph`, which cannot be nested in the child isolation group. Charge
+the full tree first; an unavailable slot contributes neither assets nor input.
+Missing
 edges, invalid captures or geometry, deeper nesting and aggregate budget
 overflow still fail the entire composition. Per tab, at most 129 captures and 4 MiB of
 capture JSON are retained; the final 129-layer, internal capture and 2 MiB
 wire snapshot limits apply to the whole tree. Deferred static draws have a
 separate 2 MiB RGBA allowance, at most 1 MiB per draw before cropping. The browser bounds group and shadow work by the enclosing root
-layer clips; the client independently charges actual device clips.
+layer clips. All captures and the flattened result pass the client's command
+and asset decoder on a pixel-free SkNoDrawCanvas. The client independently
+charges actual device clips. An oversized delta retries a full baseline before
+sending explicit unsupported output.
 Accelerated canvas/WebGL can contribute
 `kTexture` or texture-backed paint; `kVideo`, UI resources, other scrollbars,
 mirrors and view transitions also need separate representations. No Viz
@@ -262,7 +275,7 @@ gallium/provision.sh --out "$out" --server me@browser --client workstation \
   `--restart` **loses all live sessions**. Only runtime files are replaced;
   profile, cache, existing unit and drop-ins stay in place. A missing unit
   is installed, not enabled. The server is started even on first install.
-  The script verifies service state, socket ownership/modes and a `gallium/9`
+  The script verifies service state, socket ownership/modes and a `gallium/10`
   hello from the client host. No session is selected or created.
 - `--launch` requests the native picker through the client's existing
   Wayland systemd user environment. It neither injects display credentials

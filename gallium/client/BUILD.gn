@@ -13,12 +13,8 @@ source_set("ssh_command") {
   ]
 }
 
-source_set("snapshot") {
+source_set("paint") {
   sources = [
-    "browser.cc",
-    "browser.h",
-    "local_file.cc",
-    "local_file.h",
     "snapshot.cc",
     "snapshot.h",
   ]
@@ -26,18 +22,35 @@ source_set("snapshot") {
     "//base",
     "//skia",
     "//skia:skia_core_public_headers",
-    "//ui/gfx/geometry",
   ]
   deps = [
     "//crypto",
     "//gallium/protocol",
     "//third_party/zlib",
+  ]
+}
+
+source_set("snapshot") {
+  sources = [
+    "browser.cc",
+    "browser.h",
+    "local_file.cc",
+    "local_file.h",
+  ]
+  public_deps = [
+    ":paint",
+    "//base",
+    "//ui/gfx/geometry",
+  ]
+  deps = [
+    "//gallium/protocol",
     "//url",
   ]
 }
 
 executable("gallium_client") {
   public = []
+
   # Chromium marks the Content Shell embedder libraries test-only.
   testonly = true
   sources = [
@@ -52,6 +65,7 @@ executable("gallium_client") {
     "ssh_stream.h",
   ]
   deps = [
+    ":paint",
     ":snapshot",
     ":ssh_command",
     "//base",
@@ -96,6 +110,7 @@ test("gallium_client_unittests") {
     "ssh_command_unittest.cc",
   ]
   deps = [
+    ":paint",
     ":snapshot",
     ":ssh_command",
     "//base",

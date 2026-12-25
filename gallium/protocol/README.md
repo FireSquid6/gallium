@@ -47,7 +47,7 @@ whitespace. At most 128 names; the complete list fits in one frame.
 
 | Request (tab-separated fields) | Reply |
 | --- | --- |
-| `hello`, `gallium/9`, build ID | `ready`, `gallium/9`, same ID; or `incompatible` then close |
+| `hello`, `gallium/10`, build ID | `ready`, `gallium/10`, same ID; or `incompatible` then close |
 | `list` | `names` followed by zero or more name fields |
 | `create`, name | `created`, `exists` or `full` |
 | `select`, name | `selected`, reconnect ID; or `missing` or `full` |
@@ -211,7 +211,9 @@ renderable update must reset. Invalid updates close the connection.
 * At most one image message per attachment is outstanding. `imageAck` with
   that message's view returns its credit only; it cannot request assets or
   change control. Service input and queued paint before another chunk.
-* `["shape",ID,ARGBhex,style,width,cap,join,miter,blend]` draws a path with
+* `["rect",x,y,w,h,ARGBhex,aa]` and `["clip",x,y,w,h,aa]` fill and intersect
+  respectively, with a mandatory boolean antialias flag.
+  `["shape",ID,ARGBhex,style,width,cap,join,miter,blend,aa]` draws a path with
   SkPaint fill/stroke (0/1), cap/join (0–2), width and miter in [0,128].
   `["clipPath",ID,difference,antialias]` uses booleans. `["layer",alpha,blend]`
   saves an isolated group until restore. Blend is SrcOver (3) or DstIn (6);
@@ -222,22 +224,22 @@ renderable update must reset. Invalid updates close the connection.
   premultiplied RGB to black with luminance as alpha on restore, using
   SkLumaColorFilter. Neither filter accepts parameters or placeholders.
   `["shadow",ID,ARGBhex,sigma]` draws a filled path with normal blur (0–48).
-  `["linear",x,y,w,h,x0,y0,x1,y1,tile,premul,stops]` fills a rectangle with
-  a linear gradient, SkTileMode 0–3, boolean premultiplication and 2–32
-  `[offset,ARGBhex]` stops ordered within [0,1].
-  `["radial",x,y,w,h,cx,cy,radius,[a,b,c,d,tx,ty],tile,premul,stops]`
+* `["linear",x,y,w,h,x0,y0,x1,y1,tile,premul,stops,alpha,aa,dither,matrix]`
+  fills a rectangle with a linear gradient, SkTileMode 0–3, boolean
+  premultiplication and 2–32 sRGB `[offset,r,g,b,a]` stops ordered within
+  [0,1] or all `[r,g,b,a]` for implicit spacing. Each component is a float
+  in [0,1]. `aa` and `dither` are mandatory booleans.
+  `["radial",x,y,w,h,cx,cy,radius,tile,premul,stops,alpha,aa,dither,matrix]`
   uses the same stops for an sRGB circle in shader-local space. Radius is
   1/256–262144; center and translation magnitudes are at most 262144.
   The local affine matrix uses the `matrix` order, with linear coefficients
-  and their inverse bounded by 128. Ellipses retain this transform. Sweep
-  and unreduced two-circle gradients are unsupported.
-  `linearOval` and `radialOval` fill the ellipse inscribed in the same bounds.
-  Both append paint alpha (0–1) and boolean antialiasing after `stops`.
-  `linearOval` also appends the six-number local affine matrix after those
-  fields; its endpoints are in shader space. `radialOval` retains the matrix
-  in the radial command's usual position.
-  `["linearPath",ID,alpha,antialias,matrix,x0,y0,x1,y1,tile,premul,stops]`
-  fills a path asset with the same shader-space gradient as `linearOval`.
+  and their inverse bounded by 128. `linearOval` and `radialOval` use identical
+  fields to fill an inscribed ellipse. Paint alpha (0–1), boolean antialiasing
+  and the six-number local affine are mandatory. Endpoints and circles are
+  in shader space. Unreduced two-circle gradients remain unsupported.
+  `["linearPath",ID,x0,y0,x1,y1,tile,premul,stops,alpha,aa,dither,matrix]` and
+  `["radialPath",ID,cx,cy,radius,tile,premul,stops,alpha,aa,dither,matrix]`
+  fill a path asset with the corresponding shader-space gradient.
   The same matrix, stop, path verb and asset limits apply. Only plain
   SrcOver oval and path fills outside mask or filtered groups qualify.
 * `["protected-image",x,y,w,h]` and `["budget-image",x,y,w,h]` mark static
@@ -248,12 +250,13 @@ renderable update must reset. Invalid updates close the connection.
   have a contained source crop or enclosing SrcOver opacity groups, never
   a mask. Other placeholders require no enclosing paint group. The client
   draws gray boxes and reports partial rendering while retained.
-* `["missing-sweep",x,y,w,h,antialias]` replaces one opaque SrcOver
-  rectangle filled with a verified sweep gradient (2–32 stops). Only
-  unfiltered, unmasked root pictures outside embedded frames, opacity
-  groups and paint layers qualify. Replay draws light gray with the same
-  edge coverage, transform, clip and order and reports partial rendering
-  while retained. No gradient pixels or fallback assets are transferred.
+* `["sweep",x,y,w,h,cx,cy,start,end,tile,premul,stops,1,aa,dither,matrix]` fills an
+  opaque SrcOver rectangle with a Skia sweep. Angles are clockwise degrees
+  from +X, within ±262144 and exactly one positive turn apart. Preserve the
+  shader-local affine (including CSS rotation), SkTileMode 0–2 and boolean
+  premultiplication. Use the same float stops as above, all with alpha 1.
+  Only unfiltered, unmasked root pictures outside embedded frames,
+  opacity groups and paint layers qualify. No gray sweep fallback.
 * `["missing-media"]` must be the only op of a root layer. It fills that
   layer's current clipped bounds with light gray and reports partial rendering.
   Only a producer-identified Canvas2D, WebGL or player video layer lacking
@@ -261,8 +264,9 @@ renderable update must reset. Invalid updates close the connection.
   filters, nested draws or child-frame use. Aggregate budget overflow still
   rejects the snapshot.
 * `["missing-frame",0,0,w,h]` is a browser-generated gray rectangle covering
-  one authenticated child slot while its capture is pending or explicitly
-  unsupported. It inherits clips, transforms and SrcOver opacity, never a
+  one authenticated child slot while its capture is pending, explicitly
+  unsupported or valid only outside a nested group (`missing-media`,
+  `budget-image` or `missing-glyph` in an otherwise valid leaf). It inherits clips, transforms and SrcOver opacity, never a
   mask or filter. It carries no frame identity or previous paint. The client
   reports partial rendering while the command is retained; a normal ops
   replacement or layer removal clears it.

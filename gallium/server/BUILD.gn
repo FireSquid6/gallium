@@ -12,19 +12,51 @@ mojom("page_export") {
   public_deps = [ "//services/viz/public/mojom:surfaces" ]
 }
 
+source_set("export") {
+  sources = [
+    "export.cc",
+    "export.h",
+  ]
+  public_deps = [
+    ":page_export",
+    "//mojo/public/cpp/bindings",
+  ]
+  deps = [
+    "//base",
+    "//cc",
+    "//cc/paint",
+    "//components/viz/common",
+    "//crypto",
+    "//gallium/protocol",
+    "//skia",
+    "//skia:bridge_rust_side",
+    "//skia:skia_core_public_headers",
+    "//third_party/zlib",
+    "//ui/gfx/geometry",
+    "//ui/gfx/geometry:geometry_skia",
+  ]
+}
+
 test("gallium_server_unittests") {
   public = []
   sources = [
     "compose.cc",
     "compose.h",
     "compose_unittest.cc",
+    "export_unittest.cc",
   ]
   deps = [
+    ":export",
     "//base",
     "//base/test:run_all_unittests",
     "//base/test:test_support",
+    "//cc/paint",
     "//components/viz/common",
+    "//crypto",
+    "//gallium/client:paint",
     "//gallium/protocol",
+    "//gpu/command_buffer/common:mailbox",
+    "//skia:skia_core_public_headers",
     "//testing/gtest",
     "//ui/gfx/geometry",
     "//ui/gfx/geometry:geometry_skia",
@@ -36,8 +68,6 @@ executable("gallium_server") {
   sources = [
     "compose.cc",
     "compose.h",
-    "export.cc",
-    "export.h",
     "files.cc",
     "files.h",
     "input.cc",
@@ -48,6 +78,7 @@ executable("gallium_server") {
   ]
   configs += [ "//headless:headless_defines_config" ]
   deps = [
+    ":export",
     ":page_export",
     "//base",
     "//cc",
@@ -55,11 +86,11 @@ executable("gallium_server") {
     "//components/download/public/common:public",
     "//components/input",
     "//components/viz/common",
-    "//content/public/browser",
-    "//content/public/renderer",
     "//content/public/app",
+    "//content/public/browser",
     "//content/public/common",
-    "//crypto",
+    "//content/public/renderer",
+    "//gallium/client:paint",
     "//gallium/protocol",
     "//headless:headless_browser",
     "//headless:headless_renderer",
@@ -68,12 +99,10 @@ executable("gallium_server") {
     "//net",
     "//services/network/public/cpp:is_potentially_trustworthy",
     "//services/network/public/mojom:mojom_permissions_policy_shared_cpp_sources",
-    "//skia",
-    "//skia:bridge_rust_side",
-    "//skia:skia_core_public_headers",
-    "//third_party/zlib",
-    "//third_party/blink/public/common",
     "//services/viz/public/mojom:surfaces",
+    "//skia",
+    "//skia:skia_core_public_headers",
+    "//third_party/blink/public/common",
     "//ui/base/clipboard",
     "//ui/events:dom_keycode_converter",
     "//ui/gfx/geometry",

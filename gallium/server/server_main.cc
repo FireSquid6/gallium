@@ -37,6 +37,7 @@
 #include "content/public/app/content_main.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/render_process_host.h"
+#include "content/public/renderer/render_thread.h"
 #include "gallium/server/tabs.h"
 // Linked by content/public/common; :switches itself is content-private.
 #include "content/public/common/content_switches.h"  // nogncheck
@@ -356,6 +357,12 @@ void Stream(int socket, SessionServer& server) {
     }
     auto json = Update(*next.frame, next.commit, previous.get(), base_id,
                        next.view, transfers, next.video_layer);
+    if (previous && json.size() > kMaxSnapshotBytes) {
+      transfers.clear();
+      base_id = 0;
+      json = Update(*next.frame, next.commit, nullptr, 0, next.view, transfers,
+                    next.video_layer);
+    }
     if (json.empty() || json.size() > kMaxSnapshotBytes) {
       next.frame = Unsupported();
       json = Update(*next.frame, next.commit, nullptr, 0, next.view, transfers);
@@ -418,22 +425,13 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
                 int32_t video_layer,
                 SnapshotCallback receipt) override {
     base::ScopedClosureRunner received(std::move(receipt));
-    if (commit < 0 || json.empty() || json.size() > kCaptureLimit ||
-        slots.size() > 128) {
+    auto frame = ParseCapture(commit, json, slots.size(), video_layer);
+    if (!frame) {
       Publish(receivers_.current_context(), surface, Unsupported(), {}, 0);
       return;
     }
-    auto state = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC, 12);
-    const bool unsupported =
-        slots.empty() && json == R"({"error":"unsupported"})";
-    if (!state || (!unsupported && !ValidCapture(*state, json.size()))) {
-      Publish(receivers_.current_context(), surface, Unsupported(), {}, 0);
-      return;
-    }
-    Publish(
-        receivers_.current_context(), surface,
-        std::make_shared<const Frame>(commit, std::move(*state), unsupported),
-        slots, json.size(), video_layer);
+    Publish(receivers_.current_context(), surface, std::move(frame), slots,
+            json.size(), video_layer);
   }
 
  private:
@@ -442,7 +440,12 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
 
 class RendererClient final : public headless::HeadlessContentRendererClient {
  public:
-  void RenderThreadStarted() override { StartExport(); }
+  void RenderThreadStarted() override {
+    mojo::PendingRemote<mojom::PageExport> remote;
+    content::RenderThread::Get()->BindHostReceiver(
+        remote.InitWithNewPipeAndPassReceiver());
+    StartExport(std::move(remote));
+  }
 };
 
 class MainDelegate final : public headless::HeadlessContentMainDelegate {

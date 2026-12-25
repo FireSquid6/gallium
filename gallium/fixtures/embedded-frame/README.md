@@ -62,7 +62,7 @@ titles or logs. Coordinates are CSS pixels from the content viewport origin.
    dependencies in `OnlyKnownCurrentEmptySlotsCanBeOmitted`.
 9. **Update left** to Revision 1, then **Block left**. The child uses an
    opaque conic gradient, ineligible for the root-only
-   [sweep placeholder](../sweep/README.md). Require `partial frame: unsupported`, a
+   [sweep replay](../sweep/README.md). Require `partial frame: unsupported`, a
    **Partial rendering** status, and gray replacing only the left green
    rectangle. No child text, old green, or red strip may remain there. The
    parent label must still cross the gray edge. **Update right** twice; the
