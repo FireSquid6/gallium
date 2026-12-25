@@ -2,6 +2,8 @@
 
 ## Build, stage and check ordering
 
+**Historical M6 setup.** For current work use the [full fork build and isolated staging](GALLIUM_BUILD.md), not the partial mirror or server account below.
+
 Follow [M5](GALLIUM_M5_SMOKE.md) after exclusive workspace handoff, using a fresh `m6.XXXXXXXX` directory, unique build ID, original GN args and current `gallium/` and cc sources. Stage the [M6 fixture](gallium/fixtures/m6/README.md) instead of M5, flat in `fixture/` on `firesquid@minibox-one`. Use the same verified bridge, sandbox helper, private runtime sibling, fresh profile, strict SSH and transient units. Never start the installed service. Wait for HTTP bind, remote comparison and service readiness. Require desktop loopback refusal before and during the test.
 
 Only against that disposable server, from the checkout:

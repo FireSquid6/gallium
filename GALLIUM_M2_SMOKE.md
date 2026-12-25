@@ -1,6 +1,6 @@
 # M2: one remote commit, drawn locally
 
-Directed two-machine check, **not a pass report**. Use matching sandboxed M2 binaries staged as in [M1](GALLIUM_M1_SMOKE.md), a disposable stopped unit/profile on `firesquid@minibox-one` and Bash on `desktop`. Do not stop a live user's service. Keep the M1 `host`, `remote`, `out`, `picker`, `snap` and `finish_picker` definitions; don't run the M1 gate. Require no SSH port forwards (including configured forwards). Record build ID, revision, args, commands and results.
+Historical `gallium/2` recipe, **not a pass report**. For current builds and isolated staging on `deisslaptop` use [GALLIUM_BUILD.md](GALLIUM_BUILD.md). This check assumes matching sandboxed M2 binaries staged as in [M1](GALLIUM_M1_SMOKE.md), a disposable stopped unit/profile on an unused test server and Bash on the client. Do not stop a live user's service. Keep the M1 `host`, `remote`, `out`, `picker`, `snap` and `finish_picker` definitions; don't run the M1 gate. Require no SSH port forwards (including configured forwards). Record build ID, revision, args, commands and results.
 
 ## Serve before starting Gallium
 
@@ -8,7 +8,7 @@ From the checkout root, stage only these four files. The font is the unmodified 
 
 ```bash
 umask 077
-evidence=$(mktemp -d /data/gallium/m2.XXXXXXXX) || exit 1
+evidence=$(mktemp -d "$HOME/m2.XXXXXXXX") || exit 1
 pair=${evidence##*/}
 font=third_party/blink/web_tests/third_party/Tinos
 files=(gallium/fixtures/m2/{index.html,signal.png} "$font"/{tinos-bold.ttf,LICENSE.txt})
@@ -24,7 +24,7 @@ diff <(cut -d' ' -f1 "$evidence/assets") <(cut -d' ' -f1 "$evidence/staged") || 
 echo "$pair"
 ```
 
-Expect `Tinos Bold outline=True variable=False`. In a separate interactive SSH terminal on the server, `cd ~/gallium/<printed-pair>` and run `python3 -u -m http.server 38762 --bind 127.0.0.1 2>&1 | tee ../<printed-pair>.http.log` (substitute the printed basename). Wait for the bind announcement. Leave it running. On desktop:
+Expect `Tinos Bold outline=True variable=False`. In a separate interactive SSH terminal on the server, `cd ~/gallium/<printed-pair>` and run `python3 -u -m http.server 38762 --bind 127.0.0.1 2>&1 | tee ../<printed-pair>.http.log` (substitute the printed basename). Wait for the bind announcement. Leave it running. On the client:
 
 ```bash
 url=http://127.0.0.1:38762/
@@ -43,7 +43,7 @@ Require a desktop connection refusal, not an HTTP error, timeout or proxy respon
 ## Inspect the real work window
 
 1. Enable `--enable-logging=stderr` on the disposable server invocation, preserving the other unit arguments. Start `gallium.service` explicitly as in M1 (the M2 tab opens at startup). Record its `InvocationID`. Check the HTTP log for successful `/`, `/signal.png` and `/tinos-bold.ttf` requests from loopback. A successful GET isn't proof of decode or presentation.
-2. Run `picker work` on desktop. Inspect `initial.png`; use the M1 `adm` interactions to connect to `$host`, create `$pair` and select it. Check Tinos is absent in the private workspace too: `adm exec "$id" sh -c 'fc-list : family > "$1" && echo complete >> "$1"' sh "$shots/fonts"`; require the completion marker and no Tinos. While connected, `probe attached || exit 1` and inspect both local error logs.
+2. Run `picker work` on the client. Inspect `initial.png`; use the M1 `adm` interactions to connect to `$host`, create `$pair` and select it. Check Tinos is absent in the private workspace too: `adm exec "$id" sh -c 'fc-list : family > "$1" && echo complete >> "$1"' sh "$shots/fonts"`; require the completion marker and no Tinos. While connected, `probe attached || exit 1` and inspect both local error logs.
 3. Wait for `gallium present commit=N` in `apps.log` for a commit containing both glyphs and image, not just a window, blank initial commit or fixed delay. Run `snap work`. **Open and inspect** `$shots/work.png` at native scale. Verify the actual work window, minimal tab strip and unchanged `http://127.0.0.1:38762/` (cross-check the navigation record). `Gallium M2 ready` is set only after the font loads and the image decodes; `Gallium M2 failed` or a blank page is a failure.
 
 Expected 960×540 page, coordinates relative to the page, excluding browser UI:

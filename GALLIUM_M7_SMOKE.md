@@ -2,6 +2,8 @@
 
 ## Build and isolate
 
+**Historical M7 setup.** For current work use the [full fork build and isolated staging](GALLIUM_BUILD.md), not the original server account below.
+
 Follow [M6](GALLIUM_M6_SMOKE.md) with a fresh private `m7.XXXXXXXX` directory, a unique build ID, and the same [two-page fixture](gallium/fixtures/m6/README.md). Mirror the current sources only after exclusive workspace handoff. Require GN check, protocol, client and bridge tests, including fake-time expiry and backoff. Stage a disposable sibling of the M1 runtime with the verified sandbox helper, fresh profile, loopback HTTP and transient units. Never start the installed service. Verify the bridge hash, deployed runtime, socket, HTTP bind and desktop loopback refusal.
 
 Run against **only** that server:

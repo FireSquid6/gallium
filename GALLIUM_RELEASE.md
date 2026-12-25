@@ -54,8 +54,13 @@ From the matching trusted checkout, as your normal login user, point `--out`
 at a [completed non-component build](gallium/server/README.md#deploy-a-matching-linux-pair)
 with a fresh `gallium_build_id`. Keep the output unchanged until deployment ends.
 
+This is an installation, **not** the [isolated test workflow](GALLIUM_BUILD.md).
+Only use an explicitly approved, unused account and free runtime on both hosts.
+Never target the occupied minibox-one UID 1000 installation, even for staging.
+
 ```sh
-gallium/deploy.sh --out DIR --server local --client deisslaptop --connect firesquid@desktop
+out=${GALLIUM_ROOT:-$HOME/gallium-build}/workspace/src/out/Gallium
+gallium/deploy.sh --out "$out" --server local --client deisslaptop --connect user@free-server
 ```
 
 Append `--check` to stage and check both hosts without switching links or

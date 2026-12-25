@@ -1,59 +1,30 @@
 # Milestone 1: Linux session picker over real SSH
 
-Run **after** [gate 0](GALLIUM_BUILD.md) and after the build owner releases the workspace. Use Bash on `desktop`, starting in the original checkout. This is a recipe, not a passing test report. No page or tab is expected.
+This is a milestone recipe, not a passing test report. No page or tab is expected. The service lifecycle steps below require a dedicated, unused test account and an explicitly authorized disposable installation. **Do not run them on the occupied minibox-one UID 1000 runtime.**
 
 ## Mirror and build
 
-The existing root `gn_all` consumes `root_extra_deps`; no stock Chromium edit is needed. `//gallium` is Linux-only and test-only because of Content Shell. Reuse `out/Gallium` and its compiled objects **only after exclusive handoff**. First retain the gate 0 revision, commands, logs, DOM result, inspected Wayland screenshot and exact versioned remote `~/gallium/baseline.XXXXXXXX` path outside the build output. Leave that stage intact. Confirm the baseline args have no existing `root_extra_deps` or `gallium_build_id` overrides. Check the synced revision, inspect the dry run and stop on conflicting workspace edits or stale files. Copy only this overlay, not `.git`, dependencies or outputs. Don't move the original checkout.
+Follow the [full fork build](GALLIUM_BUILD.md) under exclusive workspace ownership on `minibox-one`. Do not mirror only `gallium/`: the build needs changes elsewhere in Chromium too. The root `gn_all` consumes `root_extra_deps`; `//gallium` is Linux-only and test-only because of Content Shell. Check both binaries and all three native suites, including `SessionProtocolTest.RequiresMatchingHandshakeBeforeTraffic`; the Python bridge tests run separately. None proves a desktop connection. From the matching source checkout, outside the build environment:
 
 ```bash
-src=/data/gallium/workspace/src
+root=${GALLIUM_ROOT:-$HOME/gallium-build}
+src=$root/workspace/src
 out=$src/out/Gallium
-test "$(git -C "$src" rev-parse HEAD)" = 403c7a6d1e95965897f43af8fd83f51db11316a7 || exit 1
+test "$(git -C "$src" rev-parse HEAD)" = "$(git rev-parse HEAD)" || exit 1
 umask 077
-evidence=$(mktemp -d /data/gallium/m1.XXXXXXXX) || exit 1
-cp "$out/args.gn" "$evidence/baseline.args.gn" || exit 1
-rsync -anic --exclude=__pycache__ gallium/ "$src/gallium/"
-# After review:
-rsync -ac --exclude=__pycache__ gallium/ "$src/gallium/" || exit 1
-```
-
-Keep this shell for later commands. Use a new matching ID for each source snapshot (upstream LAST_CHANGE alone misses overlay edits). Record the ID, source hashes, GN args, commands, test summaries and exit statuses. Stop on any failure.
-
-```bash
+evidence=$(mktemp -d "$root/m1.XXXXXXXX") || exit 1
 pair=${evidence##*/}
-echo "$evidence"
-( cd "$src" && find gallium -type f ! -path '*/__pycache__/*' -exec sha256sum {} + ) >"$evidence/sources"
-build_m1() (
-  set -eu
-  source gallium/build-env.sh
-  cd "$src"
-  cp "$evidence/baseline.args.gn" "$out/args.gn"
-  printf '\nroot_extra_deps = [ "//gallium" ]\ngallium_build_id = "%s"\n' "$1" >>"$out/args.gn"
-  gn gen out/Gallium --fail-on-unused-args
-  cp "$out/args.gn" "$evidence/$1.args.gn"
-  gn desc out/Gallium //gallium deps
-  autoninja -C out/Gallium -j 8 "$2"
-)
-build_m1 "$pair" gallium || exit 1
-(
-  set -eu
-  source gallium/build-env.sh
-  cd "$src"
-  "$out/gallium_protocol_unittests"
-  "$out/gallium_client_unittests"
-  python3 -B gallium/server/bridge_test.py -v
-) || exit 1
+cp "$out/args.gn" "$evidence/" || exit 1
 ```
 
-Expect both binaries and both gtest executables in the graph. Check the actual passing test counts, including `SessionProtocolTest.RequiresMatchingHandshakeBeforeTraffic`; the Python bridge tests run separately. None proves a desktop connection.
+Keep previous gate 0 records and staging intact. The following historical staging method assumes a verified gate 0 runtime list and dedicated server alias (substitute it everywhere below). For current two-machine checks, transfer the matched client runtime to `deisslaptop` as described in the build guide. In the client shell set `out` to that absolute staging directory, `host` to the isolated SSH destination, `pair` to the session name above and `evidence` to a fresh private local directory.
 
 ## Stage only the server
 
 Use the normal login shell, outside the build environment. Require permission and an unused test installation: **stop loses live sessions**. Check for existing runtime files, profiles, unit and drop-ins before copying; don't replace anyone's work. Use the configured alias with verified keys and noninteractive authentication. Don't forward an agent or reuse a master connection for the lifecycle check.
 
 ```bash
-host=firesquid@minibox-one
+host=user@free-test-server
 remote() { ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ControlPath=none -o ForwardAgent=no -- "$host" "$@"; }
 remote 'loginctl show-user "$(id -un)" -p Linger; ls -la ~/gallium; systemctl --user status gallium.service'
 ```
@@ -87,7 +58,7 @@ Follow [service installation](gallium/server/README.md#stage-manually-not-part-o
 
 ## Live gate
 
-1. In a separate terminal, `ssh -o StrictHostKeyChecking=yes -o ControlPath=none firesquid@minibox-one`. Run `systemctl --user start gallium.service`, then `systemctl --user show gallium.service -p ActiveState -p MainPID -p InvocationID` and `stat -c '%u:%a %n' /run/user/$(id -u)/gallium{,/server.sock}`. Require active, your UID and 700/600. Record the invocation and leave this terminal open.
+1. In a separate terminal, `ssh -o StrictHostKeyChecking=yes -o ControlPath=none "$host"`. Run `systemctl --user start gallium.service`, then `systemctl --user show gallium.service -p ActiveState -p MainPID -p InvocationID` and `stat -c '%u:%a %n' /run/user/$(id -u)/gallium{,/server.sock}`. Require active, your UID and 700/600. Record the invocation and leave this terminal open.
 2. In the desktop shell, launch a fresh workspace for each picker run:
 
 ```bash
@@ -112,7 +83,7 @@ picker first
 Inspect each PNG. Use `adm click "$id" X Y` at the observed control center, `adm key "$id" ctrl+a` to replace text and `adm type "$id" "$host"` in **SSH destination**. Click **Connect**. Wait for each visible outcome using `snap connected` etc.; a launch PID, window, click or elapsed time is not success. Check `apps.log` for SSH diagnostics. `adm` has private HOME/XDG state: require access to the configured alias, trusted host keys and existing agent as needed; don't copy private keys, bypass verification or switch to the human desktop. Keep evidence private and redact sensitive logs.
 
 3. Expect **Connected**. Click **New session name**, `adm type "$id" "$pair"`, click **Create session**, verify `Created: <pair>` and `snap created`. Click **Select session**, verify `Selected: <pair>` and `snap selected`. Disconnect and `finish_picker`. Exit the starting SSH shell and close its terminal. Run `remote 'systemctl --user show gallium.service -p ActiveState -p MainPID -p InvocationID'`; require the same active invocation. `picker second`, connect again, **Refresh list**, choose that exact name in **Remote sessions**, select without recreating and `snap reattached`. Verify the selected name, then `finish_picker`.
-4. With no client running and the staged server unchanged, `build_m1 "$pair-other" gallium_client` then `picker mismatch`. Connect to the same host. Require **Incompatible Gallium builds** with no list or enabled session actions; `snap incompatible`, `finish_picker`. Correlate with the handshake test above. Restore `build_m1 "$pair" gallium_client` before proceeding.
+4. With no client running and the staged server unchanged, use a separately staged client built with a different ID and run `picker mismatch`. Connect to the same host. Require **Incompatible Gallium builds** with no list or enabled session actions; `snap incompatible`, `finish_picker`. Correlate with the handshake test above. Restore `out` to the original matched client directory before proceeding.
 5. `picker attention`. Try `gallium-m1.invalid` (unresolvable; check that no local wildcard alias redirects it). Also exercise approved disposable SSH aliases for the same server configured with an unknown `HostKeyAlias` and one with a deliberately nonmatching test key, respectively. Preflight each with `ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ControlPath=none -- ALIAS true`: require 255 and the intended diagnostic. Never edit real trust entries or accept a key. In the picker require **SSH failed**, not a service-start suggestion, and matching stderr for each (`snap dns`, `snap unknown`, `snap changed`). If fixtures aren't available mark those cases unverified. Reconnect to the good alias and confirm the original session is still listed. `finish_picker`.
 6. Stop explicitly and prove a new connection cannot start the unit:
 

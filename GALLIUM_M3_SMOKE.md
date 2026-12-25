@@ -1,6 +1,6 @@
 # M3: incremental rendering over OpenSSH
 
-Use Bash on `desktop`, the matching build at Chromium `403c7a6d1e95965897f43af8fd83f51db11316a7`, and `firesquid@minibox-one`. Use an **unused** service socket; do not interrupt an existing server or replace its installation. These checks still use one fixed 960×540 tab shared by all selections. No browser input protocol, remote debugging port, application forwarding or page-pixel capture on the server.
+**Historical M3 recipe** at Chromium `403c7a6d1e95965897f43af8fd83f51db11316a7`. The overlay and build settings below apply only to that milestone. For the current full fork build and isolated client staging on `deisslaptop`, use [GALLIUM_BUILD.md](GALLIUM_BUILD.md). Use an **unused** service socket; do not interrupt an existing server or replace its installation. These checks still use one fixed 960×540 tab shared by all selections. No browser input protocol, remote debugging port, application forwarding or page-pixel capture on the server.
 
 ## Build and stage
 

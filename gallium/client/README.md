@@ -88,16 +88,18 @@ Once the targets are reachable from GN, use the [baseline](../../GALLIUM_BUILD.m
 build environment and the same build ID as the [server](../server/README.md):
 
 ```sh
-autoninja -C out/Gallium gallium_client gallium_client_unittests
+autoninja -C out/Gallium -j 2 gallium_client gallium_client_unittests
 out/Gallium/gallium_client_unittests
 ```
 
-Outside the build environment, after staging and explicitly starting the server,
-use a fresh disposable `adm` workspace. Keep this shell open for interaction:
+Outside the build environment, after [isolated staging](../../GALLIUM_BUILD.md)
+and explicitly starting your disposable server, use a fresh `adm` workspace.
+On `deisslaptop` set `out` to the absolute directory of the verified staged client;
+only on the builder use the default below. Keep this shell open for interaction:
 
 ```bash
-out=/data/gallium/workspace/src/out/Gallium
-evidence=$(mktemp -d /data/gallium/picker.XXXXXXXX)
+out=${out:-${GALLIUM_ROOT:-$HOME/gallium-build}/workspace/src/out/Gallium}
+evidence=$(mktemp -d "$HOME/picker.XXXXXXXX")
 session=$(adm create)
 id=$(jq -er .id <<<"$session")
 trap 'adm destroy "$id"' EXIT
@@ -114,7 +116,7 @@ disable host-key checks. Use `adm screenshot` after each action and wait for the
 visible result, not a fixed delay. Keep `apps.log` and `compositor.log` from
 `$dir` with the evidence before exiting the shell to destroy the workspace.
 
-1. Enter `firesquid@minibox-one`, connect, create a unique session, then select
+1. Enter the isolated test SSH destination, connect, create a unique session, then select
    it. Expect `Created:` and then `Selected:` with its name. Close the original
    service-start terminal and the picker. Launch again and select the same name.
 2. Stop the service explicitly on the remote machine. Connect again and verify

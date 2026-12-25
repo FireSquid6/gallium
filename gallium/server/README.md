@@ -2,7 +2,7 @@
 
 After the [baseline](../../GALLIUM_BUILD.md) passes, include
 `//gallium/server:gallium_server` in the reachable GN graph and run
-`autoninja -C out/Gallium gallium_server` in the build environment. Build the
+`autoninja -C out/Gallium -j 2 gallium_server` in the build environment. Build the
 picker with the same `gallium_build_id`. This executable uses Chromium's
 `headless_shell_lib` directly: Content runs its normal sandboxed subprocesses,
 and the first selection in a named session opens a 960×540 `about:blank`
@@ -229,21 +229,16 @@ Changes solely inside such external resources have no supported paint update.
 For a local GN build with a CLI and transient server, use [deploy.sh](../../GALLIUM_RELEASE.md#deploy-a-local-gn-build).
 For persistent service provisioning, run [provision.sh](../provision.sh) from your **normal login**, not the isolated
 build HOME. It accepts a trusted, completed, non-component `--out`, not a
-source checkout. To produce one, start with a clean committed tree and the
-[baseline](../../GALLIUM_BUILD.md) workspace under exclusive ownership.
-Follow the [M1 build workflow](../../GALLIUM_M1_SMOKE.md#mirror-and-build),
-mirroring **all** changes relative to the pinned Chromium commit (review
-`git diff --name-status 403c7a6d1e95965897f43af8fd83f51db11316a7 HEAD`,
-including edits outside `gallium/`). Keep the baseline GN args and
-`root_extra_deps = [ "//gallium" ]`. Use a fresh ID, e.g. in the M1 shell
-`build_m1 "$(git rev-parse --short=12 HEAD)-${evidence##*/}" gallium`.
-Run the M1 tests. Don't change the output until deployment finishes.
+source checkout. Follow the [full fork build and tests](../../GALLIUM_BUILD.md)
+with an exclusively owned workspace and fresh ID. Don't change the output
+until deployment finishes. This installation procedure is **not** for isolated
+fixture testing; never deploy over the occupied minibox-one UID 1000 runtime.
 The script checks the explicit ID (10–128 ASCII letters, digits, `._-`,
 starting alphanumeric) in `args.gn`, generated buildflags and both binaries.
 This catches stale builds, not falsified provenance or reused IDs.
 
 ```sh
-out=/data/gallium/workspace/src/out/Gallium
+out=${GALLIUM_ROOT:-$HOME/gallium-build}/workspace/src/out/Gallium
 gallium/provision.sh --out "$out" --server me@browser --client local --restart
 # From a third machine, using the workstation's own SSH alias for the server:
 gallium/provision.sh --out "$out" --server me@browser --client workstation \
@@ -335,7 +330,7 @@ For the picker, use individual argv entries, with the final remote command a
 literal string (do not expand `~` on the client). Example from the desktop:
 
 ```sh
-ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -- firesquid@minibox-one '~/gallium/gallium_bridge' </dev/null
+ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -- user@free-test-server '~/gallium/gallium_bridge' </dev/null
 echo "$?"
 ```
 

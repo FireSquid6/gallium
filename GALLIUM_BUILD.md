@@ -1,98 +1,89 @@
-# Linux baseline (milestone 0)
+# Gallium Linux build
 
-Build upstream `//headless:headless_shell` and `//content/shell:content_shell` together on x86-64 `desktop`. These are independent Chromium smoke tests, not a Gallium connection. See [upstream Linux setup](docs/linux/build_instructions.md). Use Bash, Git, Python 3, curl, rsync, jq, OpenSSH and `adm`. Use the Chromium-provided compiler, sysroot, GN and build tools; no global installation or changes to sandbox policy.
+Build both x86-64 binaries and the three native suites on `minibox-one`. Use a dedicated executable SSD directory outside the source tree, **not** `/archive` or the installed service directory. The default is `$HOME/gallium-build`; to override, export `GALLIUM_ROOT` as an absolute path without whitespace or colons **before** sourcing the script. `workspace/` holds the checkout and tools, `cache/` the isolated build HOME and caches, and `tmp/` temporary files. Source only in build subshells, not login/SSH shells.
 
-## Build
+See [Chromium prerequisites](docs/linux/build_instructions.md). Use Bash, Git, Python 3, curl and Linux build tools. Supply missing project tools via the locked local Nix development shell; use pinned Chromium GN, compiler, sysroot and builders, not system replacements. No global installs, policy changes or mounts. Check `df -h`, `df -i`, `free -h` and `du -sh "$GALLIUM_ROOT"` throughout sync and build. Start with 1–2 jobs, reduce to one under pressure and stop before exhausting disk or memory. [Release runner estimates](GALLIUM_RELEASE.md#publishing-prerequisites) aren't local minimums.
 
-Run from the existing Gallium checkout containing Chromium `403c7a6d1e95965897f43af8fd83f51db11316a7` (main position 1781841). The second checkout is independent; no hardlinks, alternates or sync in the original. Use a fresh workspace for initial setup. The depot_tools revision is the gitlink in this Chromium revision.
+## Bootstrap once
+
+From the trusted fork root, use a fresh workspace with exclusive ownership. This builds **committed HEAD**, not uncommitted work or a `gallium/` overlay on upstream. `git fetch` copies the snapshot without shared objects. The unmanaged solution's origin is for resolving Chromium DEPS, not selecting the source revision. Stop on failure; don't reinitialize a partial checkout blindly.
 
 ```bash
 (
-set -eu
+set -euo pipefail
 repo=$PWD
+rev=$(git rev-parse HEAD)
+tools=$(git rev-parse "$rev:third_party/depot_tools")
 source gallium/build-env.sh
+export GIT_TERMINAL_PROMPT=0 GOMAXPROCS=2
 cd "$GALLIUM_ROOT/workspace"
-git clone --no-local --depth 1 "$repo" src
-rev=403c7a6d1e95965897f43af8fd83f51db11316a7
-git -C src remote set-url origin https://chromium.googlesource.com/chromium/src.git
-git -C src cat-file -e "$rev" || git -C src fetch --depth 1 origin "$rev"
-git -C src checkout --detach "$rev"
-git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git
-git -C depot_tools fetch --depth 1 origin f16280dcfa3b87960a46ddd57f019f0f6a66c683
-git -C depot_tools checkout --detach f16280dcfa3b87960a46ddd57f019f0f6a66c683
-gclient config --name src --unmanaged --cache-dir none https://chromium.googlesource.com/chromium/src.git
-)
-```
-
-Repeatable sync and build (disable full-history mirrors for shallow sync; keep the build HOME separate from the login HOME):
-
-```bash
-(
-set -eu
-source gallium/build-env.sh
-cd "$GALLIUM_ROOT/workspace"
-gclient sync --no-history --nohooks -j8
-gclient runhooks
-cd src
+test ! -e src && test ! -e depot_tools && test ! -e .gclient || exit 1
+upstream=https://chromium.googlesource.com/chromium/src.git
+git init -q src
+git -c pack.threads=2 -C src fetch --no-tags --depth=1 "$repo" "$rev"
+git -C src checkout -q --detach "$rev"
+git -C src remote add origin "$upstream"
+git init -q depot_tools
+git -C depot_tools fetch --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$tools"
+git -C depot_tools checkout --detach "$tools"
 ensure_bootstrap
-gn gen out/Gallium --fail-on-unused-args --args='is_debug=false is_component_build=false symbol_level=0 target_cpu="x64" ozone_platform_wayland=true ozone_platform_headless=true use_remoteexec=false'
-autoninja -C out/Gallium -j 8 headless_shell content_shell
-for dir in . third_party/llvm-build out/Gallium "$XDG_CACHE_HOME" "$TMPDIR"; do
-  findmnt -T "$dir"
-  du -sh "$dir"
-done
+gclient config --name src --unmanaged --cache-dir none --custom-var 'checkout_configuration="small"' "$upstream"
+printf '%s\n' 'target_os = ["linux"]' 'target_os_only = True' 'target_cpu = ["x64"]' 'target_cpu_only = True' >> .gclient
 )
 ```
 
-## Server smoke
+## Sync and build
 
-Run from the normal desktop login shell, **outside** the build environment. Use the configured SSH account and its existing host-key checks. Stage only the executable and its runtime data/libraries in a fresh directory. `minibox-one` restricts unprivileged user namespace mappings; use its already installed root-owned Chrome sandbox helper (API 1). Stop on sandbox errors; do not change host policy.
+From the same fork root, with the workspace still at the matching revision. Keep build logs outside `out/`. On subsequent builds review any differences first; never overwrite another user's edits. If changing revision, update the independent snapshot and its gitlink pin together, resync and rerun hooks. Preserve prior evidence and choose a new build ID for every pair.
 
 ```bash
 (
-set -eu
-cd /data/gallium/workspace/src/out/Gallium
-host=firesquid@minibox-one
-remote=$(ssh -T -o BatchMode=yes "$host" 'umask 077; mkdir -p ~/gallium && mktemp -d ~/gallium/baseline.XXXXXXXX')
-rsync -rtp -e 'ssh -T -o BatchMode=yes' headless_shell chrome_crashpad_handler \
-  headless_{lib_data,lib_strings,command_resources}.pak icudtl.dat \
-  snapshot_blob.bin v8_context_snapshot.bin libEGL.so libGLESv2.so \
-  libvk_swiftshader.so vk_swiftshader_icd.json libvulkan.so.1 "$host:$remote/"
-ssh -T -o BatchMode=yes "$host" bash -se -- "$remote" <<'REMOTE'
-cd "$1"
-unset DISPLAY WAYLAND_DISPLAY
-export HOME=$PWD XDG_CACHE_HOME=$PWD/cache TMPDIR=$PWD/tmp
-mkdir -p "$XDG_CACHE_HOME" "$TMPDIR"
-export CHROME_DEVEL_SANDBOX=/opt/google/chrome/chrome-sandbox
-test "$(stat -c '%u:%a' "$CHROME_DEVEL_SANDBOX")" = 0:4755
-ldd ./headless_shell ./chrome_crashpad_handler ./*.so* >ldd.log
-if grep 'not found' ldd.log; then exit 1; fi
-./headless_shell --user-data-dir="$PWD/profile" --dump-dom \
-  'data:text/html,<body><script>document.body.textContent=6*7</script>' >dom.html 2>server.log
-grep -F '<body>42</body>' dom.html
-pwd
-REMOTE
+set -euo pipefail
+rev=$(git rev-parse HEAD)
+source gallium/build-env.sh
+export GIT_TERMINAL_PROMPT=0 GOMAXPROCS=2
+cd "$GALLIUM_ROOT/workspace"
+test "$(git -C src rev-parse HEAD)" = "$rev"
+test "$(git -C depot_tools rev-parse HEAD)" = "$(git -C src rev-parse HEAD:third_party/depot_tools)"
+gclient sync --no-history --nohooks -j2
+gclient runhooks -j2
+cd src
+test "$(git rev-parse HEAD)" = "$rev"
+# Default hooks filter for upstream Change-Id and can leave a zero commit
+# time in a shallow fork. That produces a negative DevTools timestamp.
+python3 build/util/lastchange.py --filter=. -o build/util/LASTCHANGE
+python3 build/util/lastchange.py --filter=. -m GPU_LISTS_VERSION --revision-id-only --header gpu/config/gpu_lists_version.h
+grep -Fx "LASTCHANGE=$rev" build/util/LASTCHANGE
+test "$(<build/util/LASTCHANGE.committime)" = "$(git log -1 --format=%ct)"
+out=out/Gallium
+mkdir -p "$out"
+evidence=$(mktemp -d "$GALLIUM_ROOT/build.XXXXXXXX")
+build=${rev:0:12}-${evidence##*/}
+cat > "$out/args.gn" <<EOF
+is_debug = false
+is_component_build = false
+symbol_level = 0
+target_cpu = "x64"
+ozone_platform_wayland = true
+ozone_platform_headless = true
+use_remoteexec = false
+root_extra_deps = [ "//gallium" ]
+gallium_build_id = "$build"
+EOF
+cp "$out/args.gn" "$evidence/"
+gn gen "$out" --threads=2 --fail-on-unused-args
+gn check "$out" '//gallium/*' --threads=2
+autoninja -C "$out" -j 2 gallium
+for suite in client server protocol; do "$out/gallium_${suite}_unittests"; done
+python3 -B gallium/server/bridge_test.py -v
+sha256sum "$out"/gallium_{server,client,*_unittests} > "$evidence/SHA256SUMS"
 )
 ```
 
-## Client smoke
+## Isolated two-machine checks
 
-Run in place beside the generated client resources on `desktop`. Wait for the test page title, inspect the saved screenshot for **Gallium Wayland** and check both logs. This verifies a disposable Wayland session, not physical GPU behavior.
+Native builds do not need a running server. **Never reuse, connect to, replace or stop the occupied UID 1000 socket or installed bridge on minibox-one.** Before any runtime transfer require an approved private namespace for **both** owned server and SSH bridge, or a dedicated free test host/account. Verify the socket path, disposable profile and bridge destination; changing HOME, XDG or using `adm` alone does not isolate `/run/user/<uid>/gallium/server.sock`. Preserve Chromium's sandbox and site isolation. Don't use deployment or provisioning scripts for this staging.
 
-```bash
-(
-set -eu
-out=/data/gallium/workspace/src/out/Gallium
-evidence=$(mktemp -d /data/gallium/wayland.XXXXXXXX)
-echo "$evidence"
-session=$(adm create)
-id=$(jq -er .id <<<"$session")
-trap 'adm destroy "$id"' EXIT
-dir=$(jq -er .directory <<<"$session")
-adm exec "$id" "$out/content_shell" --ozone-platform=wayland \
-  'data:text/html,<title>Gallium Wayland</title><h1>Gallium Wayland</h1>'
-adm wait-window "$id" --title 'Gallium Wayland' >"$evidence/window.json"
-adm screenshot "$id" "$evidence/client.png"
-cp "$dir/apps.log" "$dir/compositor.log" "$evidence/"
-)
-```
+From a normal login, verify the ID in `args.gn`, generated buildflags and both binaries as in [deploy.sh](gallium/deploy.sh). Keep the output unchanged. With trusted strict noninteractive SSH and no agent forwarding, send only the matching client and required runtime files (see [provision.sh](gallium/provision.sh)) to a new private directory on `deisslaptop`. Verify SHA-256 and `ldd` at destination; don't switch installed links or copy credentials. Run the matching server headlessly with fresh private state; require explicit readiness and matching bridge hello. Use a fresh [client adm session](gallium/client/README.md#checks), inspect screenshots and logs, and clean up only owned sessions and processes.
+
+Historical milestone 0 used upstream `headless_shell` and `content_shell` at Chromium `403c7a6d1e95965897f43af8fd83f51db11316a7`. Those [smoke results and paths](GALLIUM_PLAN.md#0-get-a-reproducible-linux-build-on-both-machines) do not validate a current fork build. Neither upstream shell nor a full Chrome/release build is required above.

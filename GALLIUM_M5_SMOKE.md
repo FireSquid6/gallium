@@ -2,6 +2,8 @@
 
 ## Build and stage
 
+**Historical M5 setup.** For current builds and probes follow [GALLIUM_BUILD.md](GALLIUM_BUILD.md) and substitute the isolated test SSH destination for the original server below.
+
 After exclusive workspace handoff follow [M4](GALLIUM_M4_SMOKE.md) with a new `m5.XXXXXXXX` evidence directory and matching build ID. Use the [M3 transient server](GALLIUM_M3_SMOKE.md#build-and-stage) with its own fresh `--user-data-dir`, verified sandbox helper and **no** `serve.py ready`. Stage only the [M5 fixture files](gallium/fixtures/m5/README.md) in `fixture/` instead of M4's. Use the same loopback HTTP command, readiness, desktop refusal, strict SSH, runtime, renderer isolation and journal checks. Check `gallium shared profile=.../profile/Default` once for the browser process. The server rejects off-the-record contexts. Do not reuse a real profile or interrupt an existing server.
 
 Run the focused probe from the checkout, **only on the disposable server**, with `pair` set to its exact build ID:

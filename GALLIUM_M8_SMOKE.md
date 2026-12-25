@@ -4,6 +4,8 @@
 
 ## Build and isolation
 
+**Historical M8 setup.** For current work use the [full fork build and isolated staging](GALLIUM_BUILD.md), not the partial mirror or server account below.
+
 After exclusive handoff follow [M4 staging](GALLIUM_M4_SMOKE.md) with a new private `m8.XXXXXXXX` evidence directory, unique matching build ID and fresh profile. Also mirror `cc/layers/painted_scrollbar_layer.cc` into the pinned source tree. Keep the original GN args plus Gallium root dependency and ID. Build `gallium`, run GN check, both Gallium unit binaries and `python3 -B gallium/server/bridge_test.py -v`. Verify the installed bridge hash, inactive service, free socket, approved sandbox helper, runtime hashes and `ldd`. Use strict BatchMode SSH without forwarding and the M3 transient server, not the installed service. Preserve the anti-raster guards. Stage the M4 files and Tinos as before, plus `gallium/fixtures/m8/` as `fixture/m8/`.
 
 Use a dedicated `adm` workspace, the real Wayland client and `firesquid@minibox-one`. Create and select session M8. Await actual title, remote logs, client `present` and visible results; inspect screenshots at each checkpoint. Capture journals by browser and renderer PID while live (the unit log alone may omit renderer messages). Check nested NSpid, NoNewPrivs 1, Seccomp 2, no display in the browser environment and no guard failure. Observed page origin (8,111), 1264×601 at 1280×720; adjust coordinates to the displayed controls.
