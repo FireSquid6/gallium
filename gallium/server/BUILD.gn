@@ -9,7 +9,10 @@ assert(is_linux)
 
 mojom("page_export") {
   sources = [ "export.mojom" ]
-  public_deps = [ "//services/viz/public/mojom:surfaces" ]
+  public_deps = [
+    "//mojo/public/mojom/base",
+    "//services/viz/public/mojom:surfaces",
+  ]
 }
 
 source_set("export") {
@@ -19,7 +22,9 @@ source_set("export") {
   ]
   public_deps = [
     ":page_export",
+    "//gallium/protocol",
     "//mojo/public/cpp/bindings",
+    "//ui/gfx/geometry",
   ]
   deps = [
     "//base",
@@ -27,12 +32,11 @@ source_set("export") {
     "//cc/paint",
     "//components/viz/common",
     "//crypto",
-    "//gallium/protocol",
+    "//gallium/client:paint",
     "//skia",
     "//skia:bridge_rust_side",
     "//skia:skia_core_public_headers",
     "//third_party/zlib",
-    "//ui/gfx/geometry",
     "//ui/gfx/geometry:geometry_skia",
   ]
 }
@@ -50,6 +54,7 @@ test("gallium_server_unittests") {
     "//base",
     "//base/test:run_all_unittests",
     "//base/test:test_support",
+    "//cc",
     "//cc/paint",
     "//components/viz/common",
     "//crypto",
@@ -103,6 +108,7 @@ executable("gallium_server") {
     "//skia",
     "//skia:skia_core_public_headers",
     "//third_party/blink/public/common",
+    "//third_party/blink/public/mojom:mojom_platform",
     "//ui/base/clipboard",
     "//ui/events:dom_keycode_converter",
     "//ui/gfx/geometry",

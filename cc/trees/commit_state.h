@@ -30,6 +30,7 @@
 #include "cc/resources/ui_resource_request.h"
 #include "cc/trees/begin_main_frame_trace_id.h"
 #include "cc/trees/browser_controls_params.h"
+#include "cc/trees/layer_tree_export.h"
 #include "cc/trees/layer_tree_host_delegate.h"
 #include "cc/trees/presentation_time_callback_buffer.h"
 #include "cc/trees/render_frame_metadata.h"
@@ -106,6 +107,7 @@ struct CC_EXPORT CommitState {
   // The scaled max safe area insets in physical pixels.
   gfx::InsetsF max_safe_area_insets;
   int hud_layer_id = Layer::INVALID_ID;
+  ExportPaint export_paint;
   int source_frame_number = 0;
   LayerSelection selection;
   LayerTreeDebugState debug_state;
@@ -116,6 +118,7 @@ struct CC_EXPORT CommitState {
 
   // -------------------------------------------------------------------------
   // Take/reset: these values are reset on the LayerTreeHost between commits.
+  uint64_t export_fence = 0;
 
   // The number of SurfaceLayers that have (fallback,primary) set to
   // viz::SurfaceRange.

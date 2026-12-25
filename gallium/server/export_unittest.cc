@@ -14,6 +14,8 @@
 #include "cc/paint/paint_op.h"
 #include "cc/paint/paint_shader.h"
 #include "cc/paint/texture_backing.h"
+#include "cc/trees/layer_tree_export.h"
+#include "cc/trees/property_tree.h"
 #include "gallium/client/snapshot.h"
 #include "gallium/server/compose.h"
 #include "gpu/command_buffer/common/mailbox.h"
@@ -48,6 +50,138 @@ PageResult Replay(std::string_view json) {
   frame->Set("commit", 1);
   frame->Set("base", 0);
   return RenderStream().Apply(*base::WriteJson(*frame));
+}
+
+TEST(ExportTest, RootMotionRequiresScrollAncestryAndNoOtherScroller) {
+  cc::PropertyTrees trees;
+  auto& transforms = trees.transform_tree_mutable();
+  const int viewport = transforms.Insert(cc::TransformNode(), 0);
+  const int root = transforms.Insert(cc::TransformNode(), viewport);
+  const int picture = transforms.Insert(cc::TransformNode(), root);
+  EXPECT_EQ(MovesWithRoot(transforms, picture, root), true);
+  EXPECT_EQ(MovesWithRoot(transforms, viewport, root), false);
+  auto& node = transforms.MutableNode(picture);
+  node.sticky_position_constraint_id = 0;
+  EXPECT_FALSE(MovesWithRoot(transforms, picture, root));
+  node.sticky_position_constraint_id = -1;
+  node.has_potential_animation = true;
+  EXPECT_FALSE(MovesWithRoot(transforms, picture, root));
+  cc::ScrollNode outer;
+  outer.user_scrollable_vertical = true;
+  outer.is_composited = true;
+  EXPECT_TRUE(FlatRoot(outer, 4, false, false));
+  EXPECT_FALSE(FlatRoot(outer, 5, false, false));
+  EXPECT_FALSE(FlatRoot(outer, 4, true, false));
+  EXPECT_FALSE(FlatRoot(outer, 4, false, true));
+  outer.snap_container_data.emplace();
+  EXPECT_FALSE(FlatRoot(outer, 4, false, false));
+}
+
+TEST(ExportTest, OnlyDefaultDocumentLayerMayShareRootPaint) {
+  cc::ExportCoverage proof{gfx::Rect(640, 4096)};
+  EXPECT_TRUE(proof.Include(true, false, true, true, true));
+  EXPECT_TRUE(proof.Include(false, true, true, false, false));
+  EXPECT_TRUE(proof.found_document);
+  EXPECT_TRUE(proof.Include(false, false, false, false, false));
+  EXPECT_FALSE(proof.Include(false, false, false, true, false));
+  EXPECT_FALSE(proof.Include(false, false, true, false, false));
+  EXPECT_FALSE(proof.Include(false, false, true, false, true));
+  EXPECT_FALSE(proof.Include(false, true, true, false, false));
+  proof.IntersectDocument(gfx::Rect(640, 3000), gfx::Rect(0, 200, 640, 3800));
+  EXPECT_TRUE(proof.contents == gfx::Rect(0, 200, 640, 2800));
+  EXPECT_TRUE(SelectBand({640, 480}, proof.contents, 960, 3616, 7, {}));
+  EXPECT_FALSE(SelectBand({640, 480}, proof.contents, 0, 3616, 7, {}));
+  EXPECT_FALSE(SelectBand({640, 480}, proof.contents, 2600, 3616, 7, {}));
+}
+
+TEST(ExportTest, CertifiedWindowThresholdReversalMissAndEdges) {
+  const gfx::Rect painted(640, 4096);
+  std::optional<ScrollBand> band;
+  auto move = [&](float y) {
+    band = SelectBand({640, 480}, painted, y, 3616, 7, band);
+    return band;
+  };
+  EXPECT_EQ(move(0), (ScrollBand{0, 3616, 0, 960, 7}));
+  EXPECT_EQ(SelectBand({640, 480}, gfx::Rect(640, 1000), 100, 3616, 7, band),
+            (ScrollBand{100, 3616, 0, 960, 7}));
+  EXPECT_EQ(SelectBand({640, 480}, gfx::Rect(640, 1000), 360, 3616, 7, band),
+            (ScrollBand{360, 3616, 0, 1000, 7}));
+  EXPECT_EQ(move(359)->hi, 960);
+  EXPECT_EQ(move(360)->hi, 1320);
+  EXPECT_EQ(move(360)->hi, 1320);
+  EXPECT_EQ(move(960), (ScrollBand{960, 3616, 480, 1920, 7}));
+  EXPECT_EQ(move(840)->lo, 480);
+  EXPECT_EQ(move(600)->lo, 120);
+  EXPECT_EQ(move(3616)->hi, 4096);
+  EXPECT_EQ(move(3616)->lo, 3136);
+  EXPECT_FALSE(move(-1));
+  EXPECT_FALSE(move(0.5f));
+  EXPECT_FALSE(move(INFINITY));
+  EXPECT_FALSE(move(NAN));
+  EXPECT_FALSE(SelectBand({640, 480}, painted, 0, INT_MAX / 2.0f, 7, {}));
+  EXPECT_FALSE(SelectBand({640, 480}, gfx::Rect(640, 480), 0, 3616, 7, {}));
+  EXPECT_EQ(
+      SelectBand({640, 480}, gfx::Rect(0, 900, 640, 600), 960, 3616, 7, {}),
+      (ScrollBand{960, 3616, 900, 1500, 7}));
+  EXPECT_FALSE(SelectBand({640, 480}, gfx::Rect(639, 4096), 0, 3616, 7, {}));
+}
+
+TEST(ExportTest, BothOffscreenEndsReplayAndOptionalFailuresKeepVisible) {
+  for (int failure : {0, 1, 2}) {
+    auto display = base::MakeRefCounted<cc::DisplayItemList>();
+    for (int row = 0; row < 64; ++row) {
+      cc::PaintFlags fill;
+      fill.setColor(SkColorSetRGB(row, 0, 0));
+      display->StartPaint();
+      if (row == 28 && failure == 1) {
+        display->push<cc::RotateOp>(30.f);
+      }
+      for (int i = 0; i < (row == 28 && failure == 2 ? 8193 : 1); ++i) {
+        display->push<cc::DrawRectOp>(SkRect::MakeXYWH(0, row * 64, 640, 64),
+                                      fill);
+      }
+      display->EndPaintOfUnpaired(gfx::Rect(0, row * 64, 640, 64));
+    }
+    display->Finalize();
+    cc::ExportCoverage proof{gfx::Rect(640, 4096)};
+    ASSERT_TRUE(proof.Include(true, false, true, true, true));
+    ASSERT_TRUE(proof.Include(false, true, true, false, false));
+    proof.IntersectDocument(gfx::Rect(640, 4096), gfx::Rect(640, 4096));
+    auto band = SelectBand({640, 480}, proof.contents, 960, 3616, 7, {});
+    ASSERT_EQ(band, (ScrollBand{960, 3616, 480, 1920, 7}));
+    auto json = EncodeBandForTesting(*display, {640, 480}, band);
+    EXPECT_EQ(band.has_value(), !failure);
+    auto page = Replay(json);
+    ASSERT_TRUE(page.has_value());
+    EXPECT_EQ(page->bitmap.getColor(10, 0), SkColorSetRGB(15, 0, 0));
+    if (failure) {
+      continue;
+    }
+    auto state = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
+    ASSERT_TRUE(state);
+    auto* picture = state->FindDict("layers")->FindDict("7");
+    EXPECT_LT(picture->FindList("ops")->size(), 64u);
+    for (int y : {840, 1080}) {
+      (*picture->FindList("geometry"))[9] = base::Value(-y);
+      auto result = Replay(*base::WriteJson(*state));
+      ASSERT_TRUE(result.has_value());
+      auto pose = band;
+      pose->y = y;
+      auto fresh =
+          Replay(EncodeBandForTesting(*display, {640, 480}, pose, true));
+      ASSERT_TRUE(fresh.has_value());
+      ASSERT_EQ(result->bitmap.computeByteSize(),
+                fresh->bitmap.computeByteSize());
+      for (int pixel = 0; pixel < 640 * 480; ++pixel) {
+        ASSERT_EQ(result->bitmap.getColor(pixel % 640, pixel / 640),
+                  fresh->bitmap.getColor(pixel % 640, pixel / 640));
+      }
+      for (int line = 0; line < 480; ++line) {
+        EXPECT_EQ(result->bitmap.getColor(10, line),
+                  SkColorSetRGB((line + y) / 64, 0, 0));
+      }
+    }
+  }
 }
 
 class UnreadableTexture final : public cc::TextureBacking {

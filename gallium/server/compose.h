@@ -5,14 +5,17 @@
 #ifndef GALLIUM_SERVER_COMPOSE_H_
 #define GALLIUM_SERVER_COMPOSE_H_
 
+#include <deque>
 #include <map>
 #include <memory>
 #include <string_view>
 
 #include "base/containers/flat_map.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/values.h"
 #include "components/viz/common/surfaces/surface_id.h"
+#include "gallium/protocol/scroll.h"
 #include "ui/gfx/geometry/point_f.h"
 
 namespace gallium {
@@ -22,6 +25,95 @@ struct Frame {
   // Only the encoder's exact unsupported response, never a validation failure.
   bool explicitly_unsupported = false;
 };
+
+// Wire baselines, not captures. A continuation can still refer to the
+// previous painted commit when the worker sends a replacement window.
+struct SentGrant {
+  int view, commit, claim, epoch, window;
+  bool Matches(const base::DictValue& command) const;
+};
+void RememberGrant(std::deque<SentGrant>& sent,
+                   int view,
+                   int commit,
+                   std::optional<ScrollGrant> grant);
+
+enum class Admission { kDrop, kCancel, kRoute };
+Admission Admit(const base::DictValue& command,
+                int epoch,
+                int generation,
+                int newest,
+                size_t queued);
+// Returns true only if the active hit/dispatch belonged to the retired lease.
+bool RetireWheels(std::deque<base::DictValue>& commands);
+
+// A wheel ACK precedes gesture generation. Only the matching handled update
+// followed by end can request the one-shot post-input compositor commit.
+struct WheelFence {
+  enum class Phase { kIdle, kWheel, kUpdate, kEnd, kFlush, kExport };
+  Phase phase = Phase::kIdle;
+  uint64_t tag = 0;
+  int accepted = 0;
+  int ack = 0;
+  bool Accept(const ScrollGrant& grant, const base::DictValue& command);
+  bool Start(uint64_t token, int seq);
+  bool Advance(Phase expected);
+  bool WheelAck(bool consumed);
+  bool Flushed(uint64_t token);
+  bool Settle(uint64_t token);
+  enum class Result { kHold, kPublish, kAck, kRevoke };
+  Result Publication(uint64_t token, bool compatible, bool consumed);
+};
+
+// Reserve the input pipe from dispatch through tagged export. Cancellation
+// leaves the weak reservation in place: even a late successful flush cannot
+// certify a cached capture from a new document on that same widget.
+template <typename Widget>
+class InputDrains {
+ public:
+  bool Allows(Widget* widget, uint64_t tag) {
+    std::erase_if(pending_, [](const auto& entry) { return !entry.second; });
+    for (const auto& [pending, owner] : pending_) {
+      if (owner.get() == widget) {
+        return pending == tag;
+      }
+    }
+    return !tag && pending_.size() < 16;
+  }
+
+  bool Begin(Widget* widget, uint64_t tag) {
+    return tag && Allows(widget, 0) &&
+           pending_.emplace(tag, widget->GetWeakPtr()).second;
+  }
+
+  WheelFence::Result Publish(WheelFence& fence,
+                             uint64_t token,
+                             bool compatible,
+                             bool consumed) {
+    const uint64_t active = fence.tag;
+    auto result = fence.Publication(token, compatible, consumed);
+    if (active && !fence.tag) {
+      pending_.erase(active);
+    }
+    return result;
+  }
+
+ private:
+  std::map<uint64_t, base::WeakPtr<Widget>> pending_;
+};
+
+bool Issue(int& counter);
+
+// Captures must match both generations; a LocalSurfaceId alone can survive
+// same-process document replacement. No raw identity reaches the client.
+bool MatchesStamp(const viz::SurfaceId& current,
+                  const base::UnguessableToken& document,
+                  const viz::SurfaceId& received,
+                  const base::UnguessableToken& captured);
+
+bool SameWindow(const Frame& previous,
+                ScrollBand old_band,
+                const Frame& next,
+                ScrollBand band);
 
 inline constexpr int kMaxFrameHops = 2;
 

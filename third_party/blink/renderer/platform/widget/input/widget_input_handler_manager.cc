@@ -19,6 +19,7 @@
 #include "base/metrics/histogram_macros.h"
 #include "base/notreached.h"
 #include "base/rand_util.h"
+#include "base/task/bind_post_task.h"
 #include "base/task/common/task_annotator.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
@@ -30,6 +31,7 @@
 #include "cc/base/features.h"
 #include "cc/input/browser_controls_offset_tag_modifications.h"
 #include "cc/metrics/event_metrics.h"
+#include "cc/trees/layer_tree_export.h"
 #include "cc/trees/layer_tree_host.h"
 #include "cc/trees/paint_holding_reason.h"
 #include "components/viz/common/features.h"
@@ -907,14 +909,17 @@ void WidgetInputHandlerManager::WaitForInputProcessed(
   // Note, this will be called from the mojo-bound thread which could be either
   // main or compositor.
   DCHECK(!input_processed_callback_);
-  input_processed_callback_ = std::move(callback);
-
-  // We mustn't touch widget_ from the impl thread so post all the setup to the
-  // main thread. Make sure the callback runs after all the queued events are
-  // dispatched.
-  base::OnceClosure closure =
-      base::BindOnce(&MainThreadEventQueue::QueueClosure, input_event_queue_,
-                     base::BindOnce(&WaitForInputProcessedFromMain, widget_));
+  // Export hosts do not submit to Viz. Carry the completion inside the
+  // queue barrier, not in the presentation slot (hide can release it early).
+  base::OnceClosure drained;
+  if (cc::GetLayerTreeExport()) {
+    drained = base::BindPostTask(InputThreadTaskRunner(), std::move(callback));
+  } else {
+    input_processed_callback_ = std::move(callback);
+    drained = base::BindOnce(&WaitForInputProcessedFromMain, widget_);
+  }
+  auto closure = base::BindOnce(&MainThreadEventQueue::QueueClosure,
+                                input_event_queue_, std::move(drained));
 
   // If there are frame-aligned input events waiting to be dispatched, wait for
   // that to happen before posting to the main thread input queue.

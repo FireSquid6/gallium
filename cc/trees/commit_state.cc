@@ -36,6 +36,7 @@ CommitState::CommitState(const CommitState& prev)
       elastic_overscroll(prev.elastic_overscroll),
       max_safe_area_insets(prev.max_safe_area_insets),
       hud_layer_id(prev.hud_layer_id),
+      export_paint(prev.export_paint),
       source_frame_number(prev.source_frame_number),
       selection(prev.selection),
       debug_state(prev.debug_state),

@@ -216,6 +216,160 @@ bool AllowsHit(const InputSlots& slots,
   return allowed;
 }
 
+bool SentGrant::Matches(const Dict& command) const {
+  return command.FindInt("view") == view &&
+         command.FindInt("presented") == commit &&
+         command.FindInt("claim") == claim &&
+         command.FindInt("epoch") == epoch &&
+         command.FindInt("window") == window;
+}
+
+void RememberGrant(std::deque<SentGrant>& sent,
+                   int view,
+                   int commit,
+                   std::optional<ScrollGrant> grant) {
+  if (!grant || (!sent.empty() && sent.back().epoch != grant->epoch)) {
+    sent.clear();
+  }
+  if (grant) {
+    if (sent.size() == 17) {
+      sent.pop_front();
+    }
+    sent.push_back({view, commit, grant->claim, grant->epoch, grant->window});
+  }
+}
+
+Admission Admit(const Dict& command,
+                int epoch,
+                int generation,
+                int newest,
+                size_t queued) {
+  // A worker can have read this command before draining a newer grant.
+  if (command.contains("epoch") &&
+      (!epoch || epoch != command.FindInt("epoch"))) {
+    return Admission::kDrop;
+  }
+  const int presented = command.FindInt("presented").value_or(0);
+  if (!generation || presented < generation || presented > newest ||
+      queued >= 64) {
+    return Admission::kCancel;
+  }
+  return Admission::kRoute;
+}
+
+bool RetireWheels(std::deque<Dict>& commands) {
+  const bool active = !commands.empty() && commands.front().contains("seq");
+  std::erase_if(commands,
+                [](const auto& command) { return command.contains("seq"); });
+  return active;
+}
+
+bool WheelFence::Accept(const ScrollGrant& grant, const Dict& command) {
+  const int dy = command.FindInt("dy").value_or(0);
+  const int ahead = command.FindInt("ahead").value_or(0);
+  if (command.size() != 12u + command.contains("ahead") ||
+      (command.contains("ahead") && !command.FindInt("ahead")) ||
+      !command.FindString("op") || *command.FindString("op") != "wheel" ||
+      command.FindInt("mods") != 0 || command.FindInt("dx") != 0 || !dy ||
+      dy < -32768 || dy > 32768 || (ahead && ahead != (dy < 0 ? 1 : -1)) ||
+      command.FindInt("claim") != grant.claim ||
+      command.FindInt("epoch") != grant.epoch || accepted == INT_MAX ||
+      command.FindInt("seq") != accepted + 1 || accepted - ack >= 16) {
+    return false;
+  }
+  ++accepted;
+  return true;
+}
+
+bool WheelFence::Start(uint64_t token, int seq) {
+  if (phase != Phase::kIdle || !token || ack >= accepted || seq != ack + 1) {
+    return false;
+  }
+  tag = token;
+  phase = Phase::kWheel;
+  return true;
+}
+
+bool WheelFence::Advance(Phase expected) {
+  if (phase != expected || expected == Phase::kIdle ||
+      expected == Phase::kExport) {
+    return false;
+  }
+  phase = static_cast<Phase>(static_cast<int>(phase) + 1);
+  return true;
+}
+
+bool WheelFence::WheelAck(bool consumed) {
+  if (!Advance(Phase::kWheel)) {
+    return false;
+  }
+  if (consumed) {
+    phase = Phase::kFlush;
+  }
+  return true;
+}
+
+bool WheelFence::Flushed(uint64_t token) {
+  return tag == token && Advance(Phase::kFlush);
+}
+
+bool WheelFence::Settle(uint64_t token) {
+  if (phase != Phase::kExport || tag != token) {
+    return false;
+  }
+  ++ack;
+  phase = Phase::kIdle;
+  tag = 0;
+  return true;
+}
+
+WheelFence::Result WheelFence::Publication(uint64_t token,
+                                           bool compatible,
+                                           bool consumed) {
+  if (!tag) {
+    return compatible ? Result::kPublish : Result::kRevoke;
+  }
+  if (!Settle(token)) {
+    return Result::kHold;
+  }
+  return compatible && !consumed ? Result::kAck : Result::kRevoke;
+}
+
+bool Issue(int& counter) {
+  if (counter < 0 || counter == INT_MAX) {
+    return false;
+  }
+  ++counter;
+  return true;
+}
+
+bool MatchesStamp(const viz::SurfaceId& current,
+                  const base::UnguessableToken& document,
+                  const viz::SurfaceId& received,
+                  const base::UnguessableToken& captured) {
+  return current.is_valid() && current == received && !document.is_empty() &&
+         document == captured;
+}
+
+bool SameWindow(const Frame& previous,
+                ScrollBand old_band,
+                const Frame& next,
+                ScrollBand band) {
+  old_band.y = band.y;
+  if (old_band != band ||
+      *previous.state.Find("order") != *next.state.Find("order") ||
+      *previous.state.Find("assets") != *next.state.Find("assets")) {
+    return false;
+  }
+  const auto& layers = *previous.state.FindDict("layers");
+  for (auto [key, value] : *next.state.FindDict("layers")) {
+    if (*value.GetDict().Find("ops") != *layers.FindDict(key)->Find("ops")) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool ValidCapture(const Dict& state, size_t bytes) {
   return ValidatePaint(state, bytes, /*composed=*/false);
 }

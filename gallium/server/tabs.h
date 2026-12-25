@@ -19,6 +19,9 @@
 #include "base/values.h"
 #include "components/viz/common/surfaces/surface_id.h"
 #include "content/public/common/child_process_id.h"
+#include "gallium/protocol/scroll.h"
+#include "gallium/server/export.mojom.h"
+#include "mojo/public/cpp/bindings/shared_remote.h"
 
 namespace headless {
 class HeadlessBrowserContext;
@@ -40,6 +43,7 @@ struct Outbox {
   bool audio_stop = false;
   std::shared_ptr<const Frame> frame;
   int commit = 0;
+  std::optional<ScrollGrant> scroll;
 };
 
 // One identity and bounded mailbox per selected connection. Only the socket
@@ -61,6 +65,7 @@ struct Attachment {
   // UI sequence only.
   int view = 0;
   int64_t audio_since = 0;
+  bool selecting = false;
   void Wake();
 };
 
@@ -76,7 +81,9 @@ void Publish(content::ChildProcessId process,
              std::shared_ptr<const Frame> frame,
              const base::flat_map<int, viz::SurfaceId>& slots,
              size_t bytes,
-             int video_layer = 0);
+             int video_layer = 0,
+             mojom::PaintStampPtr stamp = nullptr,
+             mojo::SharedRemote<mojom::ExportControl> control = {});
 int PublishAudio(content::ChildProcessId process,
                  int layer,
                  int claim,

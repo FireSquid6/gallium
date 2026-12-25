@@ -11,6 +11,7 @@
 
 #include "base/types/expected.h"
 #include "base/values.h"
+#include "gallium/protocol/scroll.h"
 #include "third_party/skia/include/core/SkBitmap.h"
 
 namespace gallium {
@@ -28,6 +29,7 @@ struct Page {
   bool missing_content;
   bool pending_images;
   int video_layer = 0;
+  std::optional<ScrollGrant> scroll = std::nullopt;
 };
 
 enum class PageError { kOffline, kInvalid, kUnsupported, kNeedReset, kWaiting };
@@ -53,6 +55,7 @@ class RenderStream {
                     int base_id);
   std::unique_ptr<State> state_;
   int last_commit_ = 0;
+  int last_epoch_ = 0;
   bool waiting_ = false;
 };
 

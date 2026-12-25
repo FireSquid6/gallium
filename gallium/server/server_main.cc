@@ -164,7 +164,8 @@ std::string Update(const Frame& frame,
                    int base_id,
                    int view,
                    Transfers& transfers,
-                   int video_layer = 0) {
+                   int video_layer = 0,
+                   std::optional<ScrollGrant> grant = std::nullopt) {
   base::DictValue message;
   message.Set("view", view);
   message.Set("commit", commit);
@@ -175,6 +176,9 @@ std::string Update(const Frame& frame,
   }
   if (video_layer > 0) {
     message.Set("video", video_layer);
+  }
+  if (grant) {
+    message.Set("scroll", grant->Wire());
   }
   message.Set("base", base_id);
   message.Set("width", *state.FindInt("width"));
@@ -262,6 +266,7 @@ void Stream(int socket, SessionServer& server) {
   Transfers transfers;
   int in_flight_view = 0;
   std::deque<int> audio_views;
+  std::deque<SentGrant> baselines;
   size_t audio_dropped = 0;
   auto send_images = [&] {
     if (in_flight_view || transfers.empty()) {
@@ -281,6 +286,23 @@ void Stream(int socket, SessionServer& server) {
         break;
       }
       auto command = base::JSONReader::ReadDict(*json, base::JSON_PARSE_RFC, 3);
+      if (command &&
+          (command->contains("epoch") || command->contains("window") ||
+           command->contains("ahead") || command->contains("seq")) &&
+          !std::ranges::any_of(baselines, [&](const SentGrant& sent) {
+            return sent.Matches(*command);
+          })) {
+        // A revocation can cross a wheel in flight. Never accept the stale
+        // baseline or disconnect the new owner. Reset only the current lease.
+        if (baselines.empty() ||
+            command->FindInt("epoch") != baselines.back().epoch) {
+          continue;
+        }
+        command = base::DictValue()
+                      .Set("op", "reset")
+                      .Set("view", baselines.back().view)
+                      .Set("epoch", baselines.back().epoch);
+      }
       if (command && command->FindString("op") &&
           *command->FindString("op") == "imageAck") {
         if (!in_flight_view || command->size() != 2 ||
@@ -356,12 +378,12 @@ void Stream(int socket, SessionServer& server) {
       continue;
     }
     auto json = Update(*next.frame, next.commit, previous.get(), base_id,
-                       next.view, transfers, next.video_layer);
+                       next.view, transfers, next.video_layer, next.scroll);
     if (previous && json.size() > kMaxSnapshotBytes) {
       transfers.clear();
       base_id = 0;
       json = Update(*next.frame, next.commit, nullptr, 0, next.view, transfers,
-                    next.video_layer);
+                    next.video_layer, next.scroll);
     }
     if (json.empty() || json.size() > kMaxSnapshotBytes) {
       next.frame = Unsupported();
@@ -370,6 +392,9 @@ void Stream(int socket, SessionServer& server) {
     if (!server.SendSnapshot(json)) {
       break;
     }
+    RememberGrant(
+        baselines, next.view, next.commit,
+        next.frame->state.contains("error") ? std::nullopt : next.scroll);
     LOG(INFO) << "gallium wire commit=" << next.commit << " base=" << base_id
               << " updates=" << updates << " bytes=" << json.size()
               << " unsupported=" << next.frame->state.contains("error")
@@ -404,7 +429,15 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
       content::RenderProcessHost* host,
       mojo::GenericPendingReceiver receiver) override {
     if (auto page = receiver.As<mojom::PageExport>()) {
-      receivers_.Add(this, std::move(page), host->GetID());
+      receivers_.Add(this, std::move(page), Endpoint{host->GetID(), {}});
+    }
+  }
+
+  void Register(mojo::PendingRemote<mojom::ExportControl> control) override {
+    auto& endpoint = receivers_.current_context();
+    if (!endpoint.control) {
+      endpoint.control.Bind(std::move(control),
+                            content::GetUIThreadTaskRunner());
     }
   }
 
@@ -414,8 +447,8 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
              const std::vector<int16_t>& samples,
              bool stop,
              AudioCallback receipt) override {
-    std::move(receipt).Run(PublishAudio(receivers_.current_context(), layer,
-                                        claim, ticks, samples, stop));
+    std::move(receipt).Run(PublishAudio(receivers_.current_context().process,
+                                        layer, claim, ticks, samples, stop));
   }
 
   void Snapshot(const viz::LocalSurfaceId& surface,
@@ -423,19 +456,26 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
                 const std::string& json,
                 const base::flat_map<int32_t, viz::SurfaceId>& slots,
                 int32_t video_layer,
+                mojom::PaintStampPtr stamp,
                 SnapshotCallback receipt) override {
     base::ScopedClosureRunner received(std::move(receipt));
     auto frame = ParseCapture(commit, json, slots.size(), video_layer);
     if (!frame) {
-      Publish(receivers_.current_context(), surface, Unsupported(), {}, 0);
+      Publish(receivers_.current_context().process, surface, Unsupported(), {},
+              0, 0, std::move(stamp));
       return;
     }
-    Publish(receivers_.current_context(), surface, std::move(frame), slots,
-            json.size(), video_layer);
+    auto& endpoint = receivers_.current_context();
+    Publish(endpoint.process, surface, std::move(frame), slots, json.size(),
+            video_layer, std::move(stamp), endpoint.control);
   }
 
  private:
-  mojo::ReceiverSet<mojom::PageExport, content::ChildProcessId> receivers_;
+  struct Endpoint {
+    content::ChildProcessId process;
+    mojo::SharedRemote<mojom::ExportControl> control;
+  };
+  mojo::ReceiverSet<mojom::PageExport, Endpoint> receivers_;
 };
 
 class RendererClient final : public headless::HeadlessContentRendererClient {

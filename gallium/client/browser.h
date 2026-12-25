@@ -95,6 +95,8 @@ class BrowserStream {
  private:
   int view_ = 0;
   int claim_ = 0;
+  int highest_epoch_ = 0;
+  int retired_epoch_ = 0;
   int last_file_id_ = 0;
   int download_size_ = 0;
   int64_t audio_ticks_ = 0;

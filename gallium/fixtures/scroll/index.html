@@ -1,0 +1,67 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Scroll rows</title>
+<style>
+html { scrollbar-width: none; background: white }
+body { margin: 0; font: 24px/64px sans-serif }
+div { height: 64px }
+</style>
+<body>
+<script>
+const variant = location.search.slice(1);
+for (let index = 0; index < 64; ++index) {
+  const row = document.createElement('div');
+  row.style.backgroundColor = `rgb(${128 + index},${250 - index * 2},180)`;
+  row.textContent = `Row ${index}`;
+  document.body.append(row);
+}
+const rows = document.querySelectorAll('div');
+const root = document.documentElement;
+if (variant === 'bar') root.style.scrollbarWidth = 'auto';
+if (variant === 'sticky' || variant === 'fixed') {
+  Object.assign(rows[2].style, {position: variant, top: '0'});
+}
+if (variant === 'nested') {
+  rows[3].style.overflow = 'auto';
+  rows[3].append(rows[4], rows[5]);
+}
+if (variant === 'cancel') {
+  let count = 0;
+  window.addEventListener('wheel', event => {
+    event.preventDefault();
+    if (event.deltaY) document.title = `Cancelled ${++count}`;
+  }, {passive: false});
+}
+if (variant === 'end') document.addEventListener('scrollend', () => document.title = 'Ended');
+if (variant === 'passive') window.addEventListener('wheel', () => {}, {passive: true});
+if (variant === 'linked') {
+  rows[0].animate({color: ['red', 'blue']}, {timeline: new ScrollTimeline({source: root})});
+}
+if (variant === 'snap') {
+  root.style.scrollSnapType = 'y mandatory';
+  rows.forEach(row => row.style.scrollSnapAlign = 'start');
+}
+if (variant === 'lazy') rows[12].style.contentVisibility = 'auto';
+if (variant === 'frame') rows[12].append(document.createElement('iframe'));
+if (variant === 'effect') rows[12].style.filter = 'blur(2px)';
+if (variant === 'layer') rows[12].style.willChange = 'transform';
+if (variant === 'image') {
+  const image = new Image(24, 24);
+  image.src = '/held.png';
+  rows[12].append(image);
+}
+if (variant === 'visual') {
+  rows[0].onclick = () => {
+    visualViewport.addEventListener('scrollend', () => {});
+    document.title = 'Visual listener added';
+  };
+}
+if (variant === 'change') {
+  rows[0].onclick = () => {
+    rows[4].style.height = '160px';
+    window.addEventListener('wheel', event => event.preventDefault(), {passive: false});
+    document.title = 'Changed';
+  };
+}
+document.title = `${innerWidth}x${innerHeight} rows ${root.scrollHeight}`;
+</script>

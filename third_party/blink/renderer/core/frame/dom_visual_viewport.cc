@@ -25,9 +25,11 @@
 
 #include "third_party/blink/renderer/core/frame/dom_visual_viewport.h"
 
+#include "cc/trees/layer_tree_export.h"
 #include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/element.h"
 #include "third_party/blink/renderer/core/event_target_names.h"
+#include "third_party/blink/renderer/core/event_type_names.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
 #include "third_party/blink/renderer/core/frame/local_frame_view.h"
@@ -46,6 +48,29 @@ DOMVisualViewport::DOMVisualViewport(LocalDOMWindow* window)
     : window_(window) {}
 
 DOMVisualViewport::~DOMVisualViewport() = default;
+
+// Unlike Node and Window this target does not use EventHandlerRegistry.
+void DOMVisualViewport::ScheduleExportCheck(const AtomicString& type) {
+  if (cc::GetLayerTreeExport() && (type == event_type_names::kScrollend ||
+                                   type == event_type_names::kScroll)) {
+    if (auto* frame = window_->GetFrame(); frame && frame->View()) {
+      frame->View()->ScheduleAnimation();
+    }
+  }
+}
+
+void DOMVisualViewport::AddedEventListener(const AtomicString& type,
+                                           RegisteredEventListener& listener) {
+  EventTarget::AddedEventListener(type, listener);
+  ScheduleExportCheck(type);
+}
+
+void DOMVisualViewport::RemovedEventListener(
+    const AtomicString& type,
+    const RegisteredEventListener& listener) {
+  EventTarget::RemovedEventListener(type, listener);
+  ScheduleExportCheck(type);
+}
 
 void DOMVisualViewport::Trace(Visitor* visitor) const {
   visitor->Trace(window_);

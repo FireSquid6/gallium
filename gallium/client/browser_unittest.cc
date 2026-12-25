@@ -31,6 +31,49 @@ std::string State(std::string_view view,
                        {"view":2,"title":"B","claimed":true}]})"});
 }
 
+TEST(BrowserTest, ScrollRequiresMatchingControllerViewAndClaim) {
+  constexpr std::string_view frame =
+      R"({"view":1,"commit":1,"base":0,"width":40,"height":30,
+    "scroll":{"epoch":7,"claim":13,"window":8,"ack":0,"movers":[2],
+              "y":0,"max":100,"lo":0,"hi":60},
+    "order":[1,2],"layers":[{"id":1,"geometry":[0,0,40,30,1,0,0,1,0,0,40,30,1],
+    "ops":[["rect",0,0,40,30,"FFFFFFFF",true]]},
+    {"id":2,"geometry":[0,0,40,30,1,0,0,1,0,0,40,130,1],
+    "ops":[["rect",0,0,40,60,"FF00FF00",true]]}],"assets":{}})";
+  BrowserStream stream;
+  for (auto state : {State("1", "0", "false"), State("2"), State("1", "14")}) {
+    stream.Apply(state);
+    EXPECT_EQ(std::get<PageResult>(stream.Apply(frame)).error(),
+              PageError::kInvalid);
+  }
+  stream.Apply(State("1"));
+  auto result = std::get<PageResult>(stream.Apply(frame));
+  ASSERT_TRUE(result.has_value());
+  ASSERT_TRUE(result->scroll);
+  EXPECT_EQ(result->scroll->claim, 13);
+  stream.Apply(State("2"));
+  stream.Apply(State("1", "14"));
+  std::string replacement(frame);
+  replacement.replace(replacement.find("13,"), 2, "14");
+  replacement.replace(replacement.find("\"commit\":1"), 10, "\"commit\":3");
+  EXPECT_EQ(std::get<PageResult>(stream.Apply(replacement)).error(),
+            PageError::kInvalid);
+  replacement.replace(replacement.find("\"epoch\":7"), 9, "\"epoch\":8");
+  ASSERT_TRUE(std::get<PageResult>(stream.Apply(replacement)).has_value());
+  constexpr std::string_view delta =
+      R"({"view":1,"commit":4,"base":3,"width":40,"height":30,
+    "scroll":{"epoch":8,"claim":14,"window":8,"ack":2,"movers":[2],
+              "y":0,"max":100,"lo":0,"hi":60},"layers":[],"assets":{}})";
+  ASSERT_TRUE(std::get<PageResult>(stream.Apply(delta)).has_value());
+  EXPECT_EQ(
+      std::get<PageResult>(
+          stream.Apply(R"({"view":1,"commit":5,"base":4,"width":40,"height":30,
+    "scroll":{"epoch":8,"claim":14,"window":8,"ack":1,"movers":[2],
+              "y":0,"max":100,"lo":0,"hi":60},"layers":[],"assets":{}})"))
+          .error(),
+      PageError::kInvalid);
+}
+
 TEST(BrowserTest, PermissionRequiresControllerAndMatchingOrigin) {
   BrowserStream stream;
   auto prompt = [](std::string state, std::string_view origin) {

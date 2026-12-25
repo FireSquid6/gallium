@@ -953,6 +953,8 @@ void LayerTreeImpl::PullLayerTreePropertiesFrom(CommitState& commit_state) {
     set_hud_layer(nullptr);
   }
 
+  export_paint_ = commit_state.export_paint;
+  export_fence_ = commit_state.export_fence;
   set_background_color(commit_state.background_color);
   set_have_scroll_event_handlers(commit_state.have_scroll_event_handlers);
   set_event_listener_properties(EventListenerClass::kTouchStartOrMove,
@@ -1140,6 +1142,8 @@ void LayerTreeImpl::PushPropertiesTo(LayerTreeImpl* target_tree) {
 
   // This should match the property synchronization in
   // LayerTreeHost::finishCommitOnImplThread().
+  target_tree->export_paint_ = export_paint_;
+  target_tree->export_fence_ = export_fence_;
   target_tree->set_source_frame_number(source_frame_number());
   target_tree->set_trace_id(trace_id());
   target_tree->set_background_color(background_color());

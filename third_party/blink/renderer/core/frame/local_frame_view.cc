@@ -48,6 +48,7 @@
 #include "cc/input/main_thread_scrolling_reason.h"
 #include "cc/layers/picture_layer.h"
 #include "cc/tiles/frame_viewer_instrumentation.h"
+#include "cc/trees/layer_tree_export.h"
 #include "cc/trees/layer_tree_host.h"
 #include "cc/view_transition/view_transition_request.h"
 #include "components/paint_preview/common/paint_preview_tracker.h"
@@ -90,6 +91,8 @@
 #include "third_party/blink/renderer/core/fragment_directive/fragment_directive_utils.h"
 #include "third_party/blink/renderer/core/fragment_directive/text_fragment_handler.h"
 #include "third_party/blink/renderer/core/frame/browser_controls.h"
+#include "third_party/blink/renderer/core/frame/dom_visual_viewport.h"
+#include "third_party/blink/renderer/core/frame/event_handler_registry.h"
 #include "third_party/blink/renderer/core/frame/find_in_page.h"
 #include "third_party/blink/renderer/core/frame/frame_overlay.h"
 #include "third_party/blink/renderer/core/frame/frame_owner.h"
@@ -3448,6 +3451,67 @@ bool LocalFrameView::AnyFrameIsPrintingOrPaintingPreview() {
   return any_frame_is_printing_or_painting_preview;
 }
 
+namespace {
+// Only the viewport and the document element's default stacking context
+// may have independent culls. Both must cover the exported interval.
+gfx::Rect ExportContentsCull(LocalFrame& frame, LayoutView& root) {
+  const auto& handlers = frame.GetEventHandlerRegistry();
+  if (!frame.IsOutermostMainFrame() || frame.Tree().FirstChild() ||
+      frame.GetDocument()->HasEventListeners(event_type_names::kScrollend) ||
+      frame.DomWindow()->HasEventListeners(event_type_names::kScrollend) ||
+      frame.DomWindow()->visualViewport()->HasEventListeners(
+          event_type_names::kScrollend) ||
+      frame.DomWindow()->visualViewport()->HasEventListeners(
+          event_type_names::kScroll) ||
+      frame.GetDocument()->GetDocumentAnimations().GetAnimationsCount() ||
+      handlers.HasEventHandlers(EventHandlerRegistry::kWheelEventBlocking) ||
+      handlers.HasEventHandlers(EventHandlerRegistry::kWheelEventPassive) ||
+      handlers.HasEventHandlers(EventHandlerRegistry::kScrollEvent) ||
+      root.Style().UsedScrollbarWidth() != EScrollbarWidth::kNone ||
+      root.Layer()->SelfOrDescendantNeedsRepaint()) {
+    return {};
+  }
+  const auto& viewport = root.FirstFragment();
+  cc::ExportCoverage coverage{viewport.GetContentsCullRect().Rect()};
+  unsigned count = 0;
+  for (const LayoutObject* object = &root; object;
+       object = object->NextInPreOrder(&root)) {
+    const auto& style = object->Style();
+    if (++count > 8192 || object->NeedsLayout() ||
+        object->ChildPaintBlockedByDisplayLock() ||
+        style.ContentVisibility() != EContentVisibility::kVisible ||
+        style.HasTransformRelatedProperty() || style.HasSVGEffect() ||
+        style.HasBackdropFilter() || style.HasBackgroundImage() ||
+        style.HasCurrentCompositableAnimation() || style.HasOpacity() ||
+        style.Animations() || style.Transitions() ||
+        !style.GetScrollSnapType().is_none ||
+        !style.IsHorizontalWritingMode()) {
+      return {};
+    }
+    if (!coverage.Include(object == &root, object->IsDocumentElement(),
+                          object->HasLayer(),
+                          style.GetPosition() != EPosition::kStatic,
+                          style.IsScrollContainer()) ||
+        (object != &root && !object->IsLayoutBlockFlow() &&
+         !object->IsText())) {
+      return {};
+    }
+    if (object->IsDocumentElement()) {
+      const auto& html = object->FirstFragment();
+      if (object->FragmentList().size() != 1 ||
+          !html.HasLocalBorderBoxProperties() ||
+          &html.ContentsProperties().Unalias().Transform() !=
+              &viewport.ContentsProperties().Unalias().Transform()) {
+        return {};
+      }
+      coverage.IntersectDocument(html.GetCullRect().Rect(),
+                                 html.GetContentsCullRect().Rect());
+    }
+  }
+  return coverage.found_document ? coverage.contents : gfx::Rect();
+}
+}  // namespace
+
 void LocalFrameView::RunPaintLifecyclePhase(PaintBenchmarkMode benchmark_mode) {
   CHECK(!IsComputingIntersections());
   DCHECK(ScriptForbiddenScope::WillBeScriptForbidden());
@@ -3476,6 +3540,13 @@ void LocalFrameView::RunPaintLifecyclePhase(PaintBenchmarkMode benchmark_mode) {
                          paint_artifact_compositor_->NeedsUpdate() ==
                              PaintArtifactCompositor::UpdateType::kFull;
     PushPaintArtifactToCompositor(paint_controller.has_value());
+    if (cc::GetLayerTreeExport() && RootCcLayer() &&
+        RootCcLayer()->layer_tree_host() && GetLayoutView()) {
+      cc::SetExportPaint(*RootCcLayer()->layer_tree_host(),
+                         frame_->GetDocument()->Token().value(),
+                         ExportContentsCull(*frame_, *GetLayoutView()),
+                         paint_controller.has_value() || needed_full_update);
+    }
   }
 
   size_t total_animations_count = 0;

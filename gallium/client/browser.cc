@@ -119,6 +119,16 @@ Update BrowserStream::Apply(std::string_view json) {
     if (view_ != view) {
       return invalid;
     }
+    if (const auto* grant = root->FindDict("scroll")) {
+      const int epoch = grant->FindInt("epoch").value_or(0);
+      if (!claim_ || grant->FindInt("claim") != claim_ ||
+          epoch <= retired_epoch_) {
+        return invalid;
+      }
+      highest_epoch_ = std::max(highest_epoch_, epoch);
+    } else {
+      retired_epoch_ = highest_epoch_;
+    }
     root->Remove("view");
     return render_->ApplyParsed(std::move(*root), json.size());
   }
@@ -198,6 +208,7 @@ Update BrowserStream::Apply(std::string_view json) {
     return invalid;
   }
   if (view != view_ || claim_ != state->claim) {
+    retired_epoch_ = highest_epoch_;
     download_size_ = 0;
   }
   claim_ = state->claim;
@@ -210,6 +221,7 @@ Update BrowserStream::Apply(std::string_view json) {
 
 void BrowserStream::Reset(int view) {
   if (view && view == view_) {
+    retired_epoch_ = highest_epoch_;
     render_->Reset();
   }
 }

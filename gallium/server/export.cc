@@ -17,6 +17,7 @@
 #include "base/base64.h"
 #include "base/containers/flat_map.h"
 #include "base/functional/bind.h"
+#include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
 #include "base/no_destructor.h"
@@ -45,8 +46,10 @@
 #include "cc/trees/layer_tree_impl.h"
 #include "cc/trees/layer_tree_settings.h"
 #include "crypto/hash.h"
+#include "gallium/client/snapshot.h"
 #include "gallium/protocol/session.h"
 #include "gallium/server/export.mojom.h"
+#include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/bindings/shared_remote.h"
 #include "third_party/skia/include/codec/SkPngRustDecoder.h"
 #include "third_party/skia/include/core/SkBlurTypes.h"
@@ -72,6 +75,74 @@
 #include "third_party/skia/src/core/SkTextBlobPriv.h"  // nogncheck
 
 namespace gallium {
+
+bool FlatRoot(const cc::ScrollNode& outer,
+              size_t scroll_nodes,
+              bool scroll_handlers,
+              bool wheel_handlers) {
+  // Sentinel, root, visual viewport and layout viewport only.
+  return outer.user_scrollable_vertical && outer.is_composited &&
+         outer.main_thread_repaint_reasons.empty() &&
+         !outer.snap_container_data && scroll_nodes == 4 && !scroll_handlers &&
+         !wheel_handlers;
+}
+
+std::optional<bool> MovesWithRoot(const cc::TransformTree& transforms,
+                                  int transform,
+                                  int root_scroll) {
+  bool moving = false;
+  for (int id = transform; id > 0;) {
+    const auto& node = transforms.Node(id);
+    if (node.sticky_position_constraint_id >= 0 ||
+        node.anchor_position_scroll_data_id >= 0 ||
+        node.has_potential_animation) {
+      return std::nullopt;
+    }
+    moving |= id == root_scroll;
+    id = node.parent_id;
+  }
+  return moving;
+}
+
+std::optional<ScrollBand> SelectBand(gfx::Size viewport,
+                                     gfx::Rect painted,
+                                     float offset,
+                                     float maximum,
+                                     int mover,
+                                     std::optional<ScrollBand> prior) {
+  const int height = viewport.height();
+  if (viewport.IsEmpty() || viewport.width() > kMaxViewportDimension ||
+      height > kMaxViewportDimension ||
+      !(maximum > 0 && maximum <= 262144 - height) ||
+      !(offset >= 0 && offset <= maximum) || std::trunc(offset) != offset ||
+      std::trunc(maximum) != maximum || mover <= 1) {
+    return std::nullopt;
+  }
+  const int y = static_cast<int>(offset);
+  const int limit = static_cast<int>(maximum);
+  const int margin = std::min(height, 512);
+  const int bottom = limit + height;
+  auto covered = [&](const ScrollBand& band) {
+    return band.Valid(height) &&
+           painted.Contains(
+               gfx::Rect(0, band.lo, viewport.width(), band.hi - band.lo));
+  };
+  if (prior && prior->max == limit && prior->mover == mover &&
+      covered(*prior)) {
+    const int previous = std::exchange(prior->y, y);
+    const bool refill =
+        (y > previous && prior->hi < bottom &&
+         prior->hi - y - height <= margin / 4) ||
+        (y < previous && prior->lo && y - prior->lo <= margin / 4);
+    if (!refill && covered(*prior)) {
+      return prior;
+    }
+  }
+  ScrollBand next{y, limit, std::max({0, y - margin, painted.y()}),
+                  std::min({bottom, y + height + margin, painted.bottom()}),
+                  mover};
+  return covered(next) ? std::optional(next) : std::nullopt;
+}
 
 OpacityRuns::OpacityRuns() = default;
 OpacityRuns::~OpacityRuns() = default;
@@ -121,7 +192,67 @@ struct Commit {
   int video_layer = 0;
   ImageFrames frames = {};
   base::flat_map<int, viz::SurfaceId> slots = {};
+  cc::ExportPaint paint = {};
+  uint64_t fence = 0;
+  std::optional<ScrollBand> band = std::nullopt;
+  int mover = 0;
+  gfx::PointF pose;
+  gfx::PointF maximum;
 };
+
+// Check even layers culled from the current render pass. Never grant a window
+// that could reveal another plane, a hit-test region or an unexported layer.
+int RootPicture(cc::LayerTreeImpl& tree) {
+  const auto* outer = tree.OuterViewportScrollNode();
+  const auto* inner = tree.InnerViewportScrollNode();
+  const auto& scrolls = tree.property_trees()->scroll_tree();
+  if (tree.export_paint().contents.IsEmpty() || !inner || !outer ||
+      tree.settings().is_for_embedded_frame ||
+      tree.device_scale_factor() != 1 ||
+      tree.page_scale_factor_for_scroll() != 1 ||
+      tree.TotalScrollOffset().x() || tree.TotalMaxScrollOffset().x() ||
+      !tree.GetDeviceViewport().origin().IsOrigin() ||
+      !scrolls.MaxScrollOffset(inner->id).IsOrigin() ||
+      !scrolls.GetElasticOverscroll(*outer).IsZero() ||
+      !scrolls.GetElasticOverscroll(*inner).IsZero() ||
+      !FlatRoot(
+          *outer, scrolls.size(), tree.have_scroll_event_handlers(),
+          tree.event_listener_properties(cc::EventListenerClass::kMouseWheel) !=
+              cc::EventListenerProperties::kNone)) {
+    return 0;
+  }
+  int mover = 0;
+  const auto& transforms = tree.property_trees()->transform_tree();
+  for (auto* layer : tree) {
+    if (!layer->wheel_event_handler_region().IsEmpty() ||
+        !layer->main_thread_scroll_hit_test_region().IsEmpty()) {
+      return 0;
+    }
+    if (!layer->draws_content()) {
+      continue;
+    }
+    if (mover || !layer->contributes_to_drawn_render_surface() ||
+        layer->render_target() != tree.RootRenderSurface() ||
+        !layer->draw_properties().mask_filter_info.IsEmpty()) {
+      return 0;
+    }
+    auto moving = MovesWithRoot(transforms, layer->transform_tree_index(),
+                                outer->transform_id);
+    if (!moving) {
+      return 0;
+    }
+    if (*moving) {
+      if (layer->GetLayerType() != cc::mojom::LayerType::kPicture ||
+          layer->id() == INT_MAX) {
+        return 0;
+      }
+      mover = layer->id() + 1;
+    } else if (layer->GetLayerType() != cc::mojom::LayerType::kSolidColor) {
+      return 0;
+    }
+  }
+  return mover;
+}
 
 Commit Capture(cc::LayerTreeImpl& tree) {
   Commit commit{tree.local_surface_id_from_parent(),
@@ -129,6 +260,9 @@ Commit Capture(cc::LayerTreeImpl& tree) {
                 tree.GetDeviceViewport(),
                 tree.background_color().toSkColor(),
                 {}};
+  // Even early producer failures must supersede the matching old grant.
+  commit.paint = tree.export_paint();
+  commit.fence = tree.export_fence();
   size_t paint_bytes = 0;
   size_t count = 0;
   OpacityRuns runs;
@@ -312,6 +446,14 @@ Commit Capture(cc::LayerTreeImpl& tree) {
     } else {
       commit.layers.back().children.push_back(std::move(item));
     }
+  }
+  if (commit.supported && !commit.layers.empty() && commit.layers.size() <= 2 &&
+      commit.layers.back().isolated_picture && commit.layers.back().display &&
+      commit.layers.back().display->raster_inducing_scrolls().empty() &&
+      commit.frames.empty()) {
+    commit.mover = RootPicture(tree);
+    commit.pose = tree.TotalScrollOffset();
+    commit.maximum = tree.TotalMaxScrollOffset();
   }
   return commit;
 }
@@ -1523,6 +1665,28 @@ class Encoder {
   ImageFrames frames_;
 };
 
+std::string EncodeWithFallback(Commit& commit) {
+  if (commit.band) {
+    auto& mover = commit.layers.back();
+    auto visible = mover.visible;
+    mover.visible = gfx::Rect(0, commit.band->lo, commit.viewport.width(),
+                              commit.band->hi - commit.band->lo);
+    // Band candidates have no animated frames. Preflight even offscreen
+    // commands and reserve the full worst-case envelope (one mover).
+    auto json = Encoder().Encode(commit);
+    mover.visible = visible;
+    if (json.size() <= kMaxSnapshotBytes - 512) {
+      auto state = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC, 12);
+      if (state && ValidatePaint(*state, json.size(), false) &&
+          ScrollPaint(*state, *commit.band)) {
+        return json;
+      }
+    }
+    commit.band.reset();
+  }
+  return Encoder().Encode(commit);
+}
+
 // Only immutable paint records leave the compositor sequence. Keep at most
 // one waiting commit per view while the worker extracts outlines and image
 // assets.
@@ -1563,8 +1727,38 @@ void EncodeLatest() {
     commit = std::move(queue.pending.front());
     queue.pending.pop_front();
   }
-  queue.sink->Snapshot(commit.surface, commit.number, Encoder().Encode(commit),
-                       commit.slots, commit.video_layer,
+  // Worker sequence only. Retain intervals, never a second paint history.
+  static base::NoDestructor<
+      std::map<viz::LocalSurfaceId, std::pair<cc::ExportPaint, ScrollBand>>>
+      windows;
+  auto found = windows->find(commit.surface);
+  std::optional<ScrollBand> prior;
+  if (found != windows->end() &&
+      found->second.first.document == commit.paint.document &&
+      found->second.first.generation == commit.paint.generation) {
+    prior = found->second.second;
+  }
+  commit.band =
+      SelectBand(commit.viewport.size(), commit.paint.contents, commit.pose.y(),
+                 commit.maximum.y(), commit.mover, prior);
+  auto json = EncodeWithFallback(commit);
+  windows->erase(commit.surface);
+  if (commit.band) {
+    if (windows->size() == 32) {
+      windows->erase(windows->begin());
+    }
+    windows->emplace(commit.surface,
+                     std::make_pair(commit.paint, *commit.band));
+  }
+  mojom::PaintStampPtr stamp;
+  if (!commit.paint.document.is_empty()) {
+    auto band = commit.band.value_or(ScrollBand{});
+    stamp = mojom::PaintStamp::New(
+        commit.paint.document, commit.paint.generation, commit.fence, band.y,
+        band.max, band.lo, band.hi, band.mover);
+  }
+  queue.sink->Snapshot(commit.surface, commit.number, json, commit.slots,
+                       commit.video_layer, std::move(stamp),
                        base::BindOnce(&EncodeLatest));
 }
 
@@ -1614,6 +1808,11 @@ void Enqueue(cc::LayerTreeImpl& tree) {
       queue.pending, commit.surface.embed_token(),
       [](const Commit& item) { return item.surface.embed_token(); });
   if (slot != queue.pending.end()) {
+    if (slot->surface == commit.surface &&
+        slot->paint.document == commit.paint.document &&
+        slot->paint.generation == commit.paint.generation) {
+      commit.fence = std::max(commit.fence, slot->fence);
+    }
     *slot = std::move(commit);
   } else {
     if (queue.pending.size() == 32) {
@@ -1650,9 +1849,46 @@ std::string EncodePictureForTesting(const cc::DisplayItemList& display,
   return Encoder().Encode(commit);
 }
 
+std::string EncodeBandForTesting(const cc::DisplayItemList& display,
+                                 gfx::Size viewport,
+                                 std::optional<ScrollBand>& band,
+                                 bool visible_only) {
+  Commit commit{{}, 1, gfx::Rect(viewport), SK_ColorWHITE, {}};
+  if (!visible_only) {
+    commit.band = band;
+  }
+  gfx::Transform transform;
+  transform.Translate(0, -band->y);
+  commit.layers.push_back(
+      {band->mover - 1,
+       1,
+       transform,
+       commit.viewport,
+       gfx::Size(viewport.width(), viewport.height() + band->max),
+       SK_ColorTRANSPARENT,
+       &display,
+       gfx::Rect(0, band->y, viewport.width(), viewport.height()),
+       {}});
+  auto json = EncodeWithFallback(commit);
+  band = commit.band;
+  return json;
+}
+
+class Control final : public mojom::ExportControl {
+ public:
+  void Fence(const viz::LocalSurfaceId& surface,
+             const base::UnguessableToken& document,
+             uint64_t fence) override {
+    cc::FenceExport(surface, document, fence);
+  }
+  mojo::Receiver<mojom::ExportControl> receiver{this};
+};
+
 void StartExport(mojo::PendingRemote<mojom::PageExport> remote) {
   Queue().sink.Bind(std::move(remote),
                     base::SequencedTaskRunner::GetCurrentDefault());
+  static base::NoDestructor<Control> control;
+  Queue().sink->Register(control->receiver.BindNewPipeAndPassRemote());
   cc::InstallLayerTreeExport(&Enqueue, &EnqueueAudio);
 }
 

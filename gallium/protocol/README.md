@@ -47,7 +47,7 @@ whitespace. At most 128 names; the complete list fits in one frame.
 
 | Request (tab-separated fields) | Reply |
 | --- | --- |
-| `hello`, `gallium/10`, build ID | `ready`, `gallium/10`, same ID; or `incompatible` then close |
+| `hello`, `gallium/11`, build ID | `ready`, `gallium/11`, same ID; or `incompatible` then close |
 | `list` | `names` followed by zero or more name fields |
 | `create`, name | `created`, `exists` or `full` |
 | `select`, name | `selected`, reconnect ID; or `missing` or `full` |
@@ -104,6 +104,30 @@ dispatch. Drop stale commands even if the same attachment regains control.
 * `mouse` (`type` down/move/up, `button` 0/1/2/3 for none/left/middle/right,
   `clicks`, `x`, `y`, `mods`), `wheel` (`x`, `y`, `dx`, `dy`, `mods`).
   Coordinates are integer viewport pixels, wheel positive left/up.
+  Protocol 11 optionally adds `epoch,window,seq` to controller wheels only.
+  All three are positive integers. `presented` names the actually painted
+  authority commit, **not** a local preview. `epoch,window` must match its
+  sent grant. `seq` starts at one per epoch, increases by one without wrap,
+  at most 16 outstanding. Only unmodified `dx=0`, `0<abs(dy)<=32768`
+  while idle qualify. Optional `ahead` is zero or the sign of `-dy`; demand
+  is implicit in the wheel, never an arbitrary range or resource request.
+  Do not retry. A dropped stale lease grants no input or new privilege.
+
+  A render for the controller only may contain
+  `scroll:{epoch,claim,window,y,max,lo,hi,movers:[ID],ack}`. Exact keys,
+  integer fields, positive browser epoch/window/claim, one live mover.
+  The mover is the final picture clipped to the unchanged viewport `W×H`,
+  unit opacity, document bounds `W×(max+H)`, translation `(0,-y)`, over
+  uniform opaque backdrops. Complete document-pixel interval `[lo,hi)`
+  covers `[y,y+H)`, within `[0,max+H)` and at most `H+2*min(H,512)` high.
+  `ack` is zero initially, then the highest contiguous sequenced wheel
+  represented by a tagged post-drain export, even without pixel changes.
+  Never infer it from commit, source frame or image credit. Geometry-only
+  motion may reuse the same window. No record means immediate withdrawal,
+  **not** delta inheritance; reset or changed identity needs a fresh epoch.
+  Assets and operations still use the existing delta rules and limits,
+  including on suffix reuse. Retained decoded operation storage is capped
+  at 32 MiB. Connection-level sent-sequence checks belong with the sender.
 * `key` (`type` down/up, `vk` Windows key code, DOM `code` and `key`,
   printable `text` or CR on press, `mods`). Modifiers are Blink WebInputEvent
   bits, including held mouse buttons.

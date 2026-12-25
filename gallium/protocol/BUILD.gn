@@ -17,6 +17,8 @@ buildflag_header("buildflags") {
 
 source_set("protocol") {
   sources = [
+    "scroll.cc",
+    "scroll.h",
     "session.cc",
     "session.h",
   ]

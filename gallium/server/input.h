@@ -25,7 +25,9 @@ class InputState {
   void Forward(content::WebContents& contents,
                content::RenderFrameHost& target,
                gfx::PointF position,
-               const base::DictValue& command);
+               const base::DictValue& command,
+               base::TimeTicks wheel_time);
+  bool idle() const { return keys_.empty() && buttons_.empty(); }
   void Cancel();
 
  private:

@@ -167,6 +167,29 @@ are private and unique under the service's checked `RuntimeDirectory`;
 failed, cancelled and read-back transfers are removed on the download
 sequence, with systemd cleanup on service exit. See the [fixture](../fixtures/file-transfer/README.md).
 
+## Root paint prefetch (protocol 11)
+
+`scroll/index.html` is the intended simple case: scrollbar hidden, root
+vertical wheel scrolling only. A normal Blink paint supplies the intersection
+of viewport contents and document-layer culls. cc also checks the scrolling
+transform ancestry, listeners, hit regions, scale, actual offset, every
+potential contributor and the one flat moving picture. No placeholders,
+images, groups, fixed/sticky content, visible scrollbars, nested scrolling
+or frame trees qualify. Failed optional work restarts visible-only encoding.
+The one window of commands slides at one quarter remaining margin, using
+the actual pose. Coverage misses withdraw permission instead of requesting
+more layout or changing the viewport. See `../protocol/README.md`.
+
+A sequenced wheel follows normal hit testing and began/ended dispatch once.
+After the generated gesture, the same widget input pipe drains the compositor
+queue and then the main-thread queue. Only then does browser control request
+a tagged cc commit (not Viz presentation). Receipt of that pose advances
+`ack`; consumption revokes. An uncertain result withdraws the lease, reports
+unsupported and quarantines prediction for that document, never re-labels
+pre-input pixels. Only the current controller can receive a grant; all
+attachments continue ordinary authoritative replay. See `prefetch_test.py`
+for the isolated matched-server probe. This step does not move the client.
+
 ## Retention and backpressure
 
 - One replacing pending capture per surface (32 pending per renderer), plus
@@ -275,7 +298,7 @@ gallium/provision.sh --out "$out" --server me@browser --client workstation \
   `--restart` **loses all live sessions**. Only runtime files are replaced;
   profile, cache, existing unit and drop-ins stay in place. A missing unit
   is installed, not enabled. The server is started even on first install.
-  The script verifies service state, socket ownership/modes and a `gallium/10`
+  The script verifies service state, socket ownership/modes and a `gallium/11`
   hello from the client host. No session is selected or created.
 - `--launch` requests the native picker through the client's existing
   Wayland systemd user environment. It neither injects display credentials

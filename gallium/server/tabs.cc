@@ -34,6 +34,7 @@
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/render_widget_host.h"
+#include "content/public/browser/render_widget_host_observer.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "gallium/protocol/session.h"
@@ -44,9 +45,12 @@
 #include "headless/lib/browser/headless_permission_manager.h"
 #include "headless/lib/browser/headless_web_contents_impl.h"
 #include "headless/public/headless_browser_context.h"
+#include "mojo/public/cpp/bindings/callback_helpers.h"
 #include "services/network/public/cpp/is_potentially_trustworthy.h"
 #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-shared.h"
+#include "third_party/blink/public/common/input/web_mouse_wheel_event.h"
 #include "third_party/blink/public/common/permissions/permission_utils.h"
+#include "third_party/blink/public/mojom/input/input_event_result.mojom.h"
 #include "ui/base/clipboard/scoped_clipboard_writer.h"
 #include "url/gurl.h"
 
@@ -63,6 +67,8 @@ constexpr gfx::Rect kBounds(960, 540);
 headless::HeadlessBrowserContext* g_context = nullptr;
 int g_next_view = 0;
 int g_sequence = 0;
+int g_epoch = 0;
+uint64_t g_fence = 0;
 struct Session;
 
 using Host = content::RenderFrameHost;
@@ -114,16 +120,27 @@ struct Capture {
   base::flat_map<int, viz::SurfaceId> slots;
   size_t bytes;
   int video_layer;
+  std::optional<ScrollBand> band;
+  uint64_t paint;
+  uint64_t fence;
+  mojo::SharedRemote<mojom::ExportControl> control;
 };
 
 using Status = blink::mojom::PermissionStatus;
 using PermissionReply =
     base::OnceCallback<void(const std::vector<content::PermissionResult>&)>;
 
-class Tab final : public content::WebContentsObserver {
+class Tab final : public content::WebContentsObserver,
+                  public content::RenderWidgetHost::InputEventObserver,
+                  public content::RenderWidgetHostObserver {
  public:
-  Tab(Session& session, content::WebContents* contents)
-      : WebContentsObserver(contents), files(contents), session_(session) {}
+  Tab(Session& session, content::WebContents* contents, int id)
+      : WebContentsObserver(contents),
+        files(contents),
+        view(id),
+        session_(session) {}
+
+  ~Tab() override { StopObserving(); }
 
   std::string Title() const {
     std::string title;
@@ -134,11 +151,16 @@ class Tab final : public content::WebContentsObserver {
   }
 
   void Select(const Client& client, bool claim_if_free = true);
+  bool CurrentLease(const Client& client, int epoch) const {
+    return grant_ && grant_->epoch == epoch && controller.lock() == client;
+  }
   void CancelInput();
   void Forward(base::DictValue command);
   void State(const Client& client);
   void Render(const Client& client, bool reset);
-  void Update(std::shared_ptr<const Frame> frame, InputSlots slots = {});
+  void Update(std::shared_ptr<const Frame> frame,
+              InputSlots slots = {},
+              const Capture* candidate = nullptr);
   void Receive(Host* host, Capture capture);
   bool OwnsAudio(content::ChildProcessId process, int layer);
   void Refresh(Host* deleted = nullptr);
@@ -155,7 +177,7 @@ class Tab final : public content::WebContentsObserver {
   }
 
   Files files;
-  const int view = ++g_next_view;
+  const int view;
   std::weak_ptr<Attachment> controller;
   int claim = 0;
 
@@ -168,10 +190,35 @@ class Tab final : public content::WebContentsObserver {
            const viz::FrameSinkId& sink,
            const gfx::PointF& local);
   void Finish(Host* target, gfx::PointF point);
+  void StopObserving();
+  void Complete();
+  void Flush(uint64_t tag);
+  void Flushed(uint64_t tag);
+  InputDrains<Widget> drains_;
+  bool consumed_ = false;
+  std::optional<blink::DocumentToken> uncertain_document_;
+  std::optional<blink::DocumentToken> painted_document_;
+  uint64_t high_water_ = 0;
+  void DropFlush(uint64_t tag);
+  void CloseAttachments();
+  void Revoke();
+  void RenderWidgetHostDestroyed(content::RenderWidgetHost*) override;
+  void OnInputEventAck(const content::RenderWidgetHost& host,
+                       blink::mojom::InputEventResultSource source,
+                       blink::mojom::InputEventResultState state,
+                       const blink::WebInputEvent& event) override;
+  raw_ptr<content::RenderWidgetHost> observed_ = nullptr;
+  std::optional<ScrollGrant> grant_;
+  WheelFence fence_;
+  uint64_t paint_ = 0;
+  base::TimeTicks wheel_time_;
   void RenderFrameDeleted(Host* host) override;
   void DidStartLoading() override;
   void DidStopLoading() override;
   void DidStartNavigation(content::NavigationHandle* navigation) override {
+    if (grant_) {
+      CancelInput();
+    }
     if (navigation->IsInPrimaryMainFrame()) {
       CancelPrompts();
     }
@@ -212,6 +259,7 @@ class Tab final : public content::WebContentsObserver {
   int intent_ = 0;
   base::TimeTicks copy_deadline_;
   base::WeakPtrFactory<Tab> queries_{this};
+  base::WeakPtrFactory<Tab> flush_callbacks_{this};
 };
 
 struct Session {
@@ -221,21 +269,22 @@ struct Session {
   std::set<Client> clients;
   int selected = 0;
 
-  Tab& Add(content::WebContents* contents) {
-    auto tab = std::make_unique<Tab>(*this, contents);
+  Tab& Add(content::WebContents* contents, int reserved) {
+    auto tab = std::make_unique<Tab>(*this, contents, reserved);
     int view = tab->view;
     return *tabs.emplace(view, std::move(tab)).first->second;
   }
 
   Tab* NewTab() {
-    if (tabs.size() >= kMaxTabs) {
+    if (tabs.size() >= kMaxTabs || !Issue(g_next_view)) {
       return nullptr;
     }
+    const int reserved = g_next_view;
     headless::HeadlessWebContents::CreateParams params(g_context,
                                                        GURL("about:blank"));
     params.window_bounds = kBounds;
     auto* page = Page::From(g_context->CreateWebContents(params));
-    return page ? &Add(page->web_contents()) : nullptr;
+    return page ? &Add(page->web_contents(), reserved) : nullptr;
   }
 
   base::ListValue TabList() const {
@@ -491,7 +540,23 @@ void Tab::State(const Client& client) {
   client->Wake();
 }
 
+void Tab::CloseAttachments() {
+  for (const auto& client : session_->clients) {
+    if (client->view == view) {
+      client->closed = true;
+      client->Wake();
+    }
+  }
+}
+
 void Tab::Render(const Client& client, bool reset) {
+  if (client->selecting) {
+    return;
+  }
+  if (reset && !Issue(g_sequence)) {
+    CloseAttachments();
+    return;
+  }
   base::AutoLock lock(client->lock);
   auto& pending = client->pending;
   pending.view = view;
@@ -510,12 +575,14 @@ void Tab::Render(const Client& client, bool reset) {
         base::TimeTicks::Now().since_origin().InMicroseconds();
   }
   pending.reset |= reset;
+  pending.scroll = controller.lock() == client ? grant_ : std::nullopt;
   pending.frame = latest_;
-  pending.commit = reset ? ++g_sequence : commit_;
+  pending.commit = reset ? g_sequence : commit_;
   client->Wake();
 }
 
 void Tab::Select(const Client& client, bool claim_if_free) {
+  client->selecting = true;
   if (claim_if_free && controller.expired()) {
     controller = client;
   }
@@ -524,22 +591,74 @@ void Tab::Select(const Client& client, bool claim_if_free) {
   if (controller.lock() == client) {
     CancelInput();
     CancelPrompts();
-    ++claim;
+    if (!Issue(claim)) {
+      client->selecting = false;
+      CloseAttachments();
+      return;
+    }
     LOG(INFO) << "gallium control view=" << view << " claim=" << claim;
     web_contents()->Focus();
     web_contents()->GetPrimaryMainFrame()->GetRenderWidgetHost()->Focus();
   }
-  Refresh();
+  // Queue the selected view and its claim before any render can wake the
+  // worker. Force the first render to be a baseline even on cached paint.
   State(client);
+  Refresh();
+  client->selecting = false;
   Render(client, true);
 }
 
+void Tab::StopObserving() {
+  if (observed_) {
+    observed_->RemoveInputEventObserver(this);
+    observed_->RemoveObserver(this);
+    observed_ = nullptr;
+  }
+}
+
+void Tab::RenderWidgetHostDestroyed(content::RenderWidgetHost*) {
+  StopObserving();
+  CancelInput();
+}
+
+void Tab::Revoke() {
+  StopObserving();
+  fence_ = {};
+  grant_.reset();
+}
+
 void Tab::CancelInput() {
+  const bool uncertain = fence_.tag != 0;
+  const bool withdraw = grant_.has_value();
+  Revoke();
   intent_ = 0;
   queries_.InvalidateWeakPtrs();
   timeout_.Stop();
   commands_.clear();
   input_.Cancel();
+  if (uncertain) {
+    // A lost tag cannot certify either the old snapshot or an intermediate
+    // capture. Fail closed for everyone until new authoritative content.
+    uncertain_document_ = painted_document_;
+    captures_.clear();
+    generation_ = 0;
+    latest_ = Unsupported();
+    if (!Issue(g_sequence)) {
+      CloseAttachments();
+      return;
+    }
+    commit_ = g_sequence;
+    for (const auto& client : session_->clients) {
+      if (client->view == view) {
+        Render(client, false);
+      }
+    }
+  } else if (withdraw) {
+    auto owner = controller.lock();
+    if (owner && owner->view == view && !owner->closed && latest_) {
+      Render(owner, true);
+    }
+  }
 }
 
 Host* Tab::Live(const viz::SurfaceId& surface) {
@@ -556,8 +675,9 @@ Host* Tab::Live(const viz::SurfaceId& surface) {
       continue;
     }
     auto* host = Host::FromID(id);
-    if (!host || Current(host) != surface || host->GetMainFrame() != main ||
-        host->GetDocumentToken() != capture.document) {
+    if (!host || host->GetMainFrame() != main ||
+        !MatchesStamp(Current(host), host->GetDocumentToken().value(), surface,
+                      capture.document.value())) {
       return nullptr;
     }
     auto* widget_view = Widget::From(host->GetRenderWidgetHost())->GetView();
@@ -577,11 +697,23 @@ Host* Tab::Live(const viz::SurfaceId& surface) {
 }
 
 void Tab::Forward(base::DictValue command) {
-  auto presented = command.FindInt("presented").value_or(0);
-  if (!generation_ || presented < generation_ || presented > g_sequence ||
-      commands_.size() >= 64) {
-    CancelInput();
-    return;
+  switch (Admit(command, grant_ ? grant_->epoch : 0, generation_, g_sequence,
+                commands_.size())) {
+    case Admission::kDrop:
+      return;
+    case Admission::kCancel:
+      CancelInput();
+      return;
+    case Admission::kRoute:
+      break;
+  }
+  if (command.contains("seq") || command.contains("epoch") ||
+      command.contains("window") || command.contains("ahead")) {
+    if (!grant_ || !input_.idle() || !Live(root_) ||
+        !fence_.Accept(*grant_, command)) {
+      CancelInput();
+      return;
+    }
   }
   commands_.push_back(std::move(command));
   if (commands_.size() == 1) {
@@ -674,8 +806,105 @@ void Tab::Finish(Host* target, gfx::PointF point) {
                                 ? base::TimeTicks::Now() + base::Seconds(5)
                                 : base::TimeTicks();
     }
-    input_.Forward(*web_contents(), *target, point, command);
+    const bool sequenced = command.contains("seq");
+    wheel_time_ = base::TimeTicks::Now();
+    if (sequenced) {
+      if (!grant_ || command.FindInt("epoch") != grant_->epoch ||
+          !Directory().Current(owner->reconnect_id, owner->generation) ||
+          target != web_contents()->GetPrimaryMainFrame() ||
+          Live(root_) != target || !input_.idle() || g_fence == UINT64_MAX ||
+          !fence_.Start(++g_fence, *command.FindInt("seq")) ||
+          !drains_.Begin(Widget::From(target->GetRenderWidgetHost()),
+                         fence_.tag)) {
+        CancelInput();
+        return;
+      }
+      consumed_ = false;
+      observed_ = target->GetRenderWidgetHost();
+      observed_->AddObserver(this);
+      observed_->AddInputEventObserver(this);
+      timeout_.Start(FROM_HERE, base::Seconds(2), this, &Tab::CancelInput);
+    }
+    input_.Forward(*web_contents(), *target, point, command, wheel_time_);
+    if (sequenced) {
+      return;
+    }
   }
+  Complete();
+}
+
+void Tab::OnInputEventAck(const content::RenderWidgetHost& host,
+                          blink::mojom::InputEventResultSource source,
+                          blink::mojom::InputEventResultState state,
+                          const blink::WebInputEvent& event) {
+  using Type = blink::WebInputEvent::Type;
+  using Phase = WheelFence::Phase;
+  if (&host != observed_) {
+    return;
+  }
+  if (event.GetType() == Type::kMouseWheel &&
+      event.TimeStamp() == wheel_time_ &&
+      static_cast<const blink::WebMouseWheelEvent&>(event).phase ==
+          blink::WebMouseWheelEvent::kPhaseBegan) {
+    const bool consumed =
+        state == blink::mojom::InputEventResultState::kConsumed;
+    if (fence_.WheelAck(consumed) && consumed) {
+      // No gesture is generated. Drain callbacks and obtain a real pose,
+      // then revoke instead of acknowledging the cancelled prediction.
+      consumed_ = true;
+      content::GetUIThreadTaskRunner()->PostTask(
+          FROM_HERE,
+          base::BindOnce(&Tab::Flush, queries_.GetWeakPtr(), fence_.tag));
+    }
+  } else if (event.GetType() == Type::kGestureScrollUpdate &&
+             event.TimeStamp() == wheel_time_) {
+    fence_.Advance(Phase::kUpdate);
+  } else if (event.GetType() == Type::kGestureScrollEnd &&
+             fence_.Advance(Phase::kEnd)) {
+    // A nonblocking end can be acknowledged on the browser stack. Let it
+    // unwind, then enqueue the flush on the very same widget input pipe.
+    content::GetUIThreadTaskRunner()->PostTask(
+        FROM_HERE,
+        base::BindOnce(&Tab::Flush, queries_.GetWeakPtr(), fence_.tag));
+  }
+}
+
+void Tab::Flush(uint64_t tag) {
+  auto* main = Live(root_);
+  if (fence_.tag == tag && main && main->GetRenderWidgetHost() == observed_ &&
+      drains_.Allows(Widget::From(observed_), tag)) {
+    Widget::From(observed_)->WaitForInputProcessed(
+        mojo::WrapCallbackWithDropHandler(
+            base::BindOnce(&Tab::Flushed, flush_callbacks_.GetWeakPtr(), tag),
+            base::BindOnce(&Tab::DropFlush, flush_callbacks_.GetWeakPtr(),
+                           tag)));
+  }
+}
+
+void Tab::DropFlush(uint64_t tag) {
+  if (tag == fence_.tag) {
+    CancelInput();
+  }
+}
+
+void Tab::Flushed(uint64_t tag) {
+  if (tag != fence_.tag) {
+    return;
+  }
+  auto* main = Live(root_);
+  if (main && main->GetRenderWidgetHost() == observed_ &&
+      !Widget::From(observed_)->IsHidden() && fence_.Flushed(tag)) {
+    auto& capture = captures_.at(main->GetGlobalId());
+    if (capture.control) {
+      capture.control->Fence(root_.local_surface_id(), capture.document.value(),
+                             tag);
+    }
+  }
+}
+
+void Tab::Complete() {
+  timeout_.Stop();
+  StopObserving();
   commands_.pop_front();
   if (!commands_.empty()) {
     Dispatch();
@@ -685,32 +914,108 @@ void Tab::Finish(Host* target, gfx::PointF point) {
 void Tab::Release(const Client& client) {
   if (controller.lock() == client) {
     CancelPrompts();
-    controller.reset();
     CancelInput();
+    controller.reset();
     LOG(INFO) << "gallium release view=" << view << " claim=" << claim;
   }
 }
 
-void Tab::Update(std::shared_ptr<const Frame> frame, InputSlots slots) {
+void Tab::Update(std::shared_ptr<const Frame> frame,
+                 InputSlots slots,
+                 const Capture* candidate) {
   auto root = frame->state.contains("error")
                   ? viz::SurfaceId()
                   : Current(web_contents()->GetPrimaryMainFrame());
-  if (root != root_ || slots != slots_ || !generation_) {
+  const bool changed = root != root_ || slots != slots_ || !generation_;
+  if (changed) {
+    if (fence_.tag) {
+      CancelInput();
+      return;
+    }
+    // The replacement below supersedes the old-root lease; don't reissue
+    // an old-root reset while that replacement is being assembled.
+    Revoke();
     CancelInput();
     root_ = root;
     slots_ = std::move(slots);
+    if (g_sequence == INT_MAX) {
+      CloseAttachments();
+      return;
+    }
     generation_ = g_sequence + 1;
-  } else if (latest_ && latest_->state == frame->state) {
+  }
+  auto owner = controller.lock();
+  auto* widget = Widget::From(
+      web_contents()->GetPrimaryMainFrame()->GetRenderWidgetHost());
+  const bool eligible =
+      widget && !widget->IsHidden() && drains_.Allows(widget, fence_.tag) &&
+      candidate && candidate->band && candidate->control &&
+      uncertain_document_ != candidate->document && owner &&
+      owner->view == view && !owner->closed &&
+      Directory().Current(owner->reconnect_id, owner->generation) &&
+      Live(root_) == web_contents()->GetPrimaryMainFrame();
+  const bool compatible =
+      eligible && (!grant_ || (candidate->paint == paint_ &&
+                               candidate->band->max == grant_->band.max &&
+                               candidate->band->mover == grant_->band.mover));
+  using Result = WheelFence::Result;
+  const auto result = drains_.Publish(fence_, candidate ? candidate->fence : 0,
+                                      compatible, consumed_);
+  if (result == Result::kHold) {
+    return;
+  }
+  const bool settled = result == Result::kAck;
+  bool publish = changed || settled;
+  bool resume = false;
+  if (result == Result::kRevoke && grant_) {
+    Revoke();
+    if (RetireWheels(commands_)) {
+      queries_.InvalidateWeakPtrs();
+      timeout_.Stop();
+      resume = !commands_.empty();
+    }
+    publish = true;
+  } else if (compatible) {
+    if (!grant_ && Issue(g_epoch)) {
+      grant_ = ScrollGrant{*candidate->band, g_epoch, claim, 1, 0};
+      paint_ = candidate->paint;
+      publish = true;
+    } else if (grant_) {
+      if (!SameWindow(*latest_, grant_->band, *frame, *candidate->band) &&
+          !Issue(grant_->window)) {
+        CloseAttachments();
+        return;
+      }
+      grant_->band = *candidate->band;
+      grant_->ack = fence_.ack;
+    }
+  }
+  if (!publish && latest_ && latest_->state == frame->state) {
+    return;
+  }
+  if (!Issue(g_sequence)) {
+    CloseAttachments();
     return;
   }
   latest_ = std::move(frame);
-  commit_ = ++g_sequence;
+  commit_ = g_sequence;
+  if (grant_) {
+    LOG(INFO) << "gallium scroll commit=" << commit_
+              << " epoch=" << grant_->epoch << " window=" << grant_->window
+              << " y=" << grant_->band.y << " lo=" << grant_->band.lo
+              << " hi=" << grant_->band.hi << " ack=" << grant_->ack;
+  }
   LOG(INFO) << "gallium publish commit=" << commit_
             << " source=" << latest_->source << " view=" << view;
   for (const auto& client : session_->clients) {
     if (client->view == view) {
       Render(client, false);
     }
+  }
+  if (settled) {
+    Complete();
+  } else if (resume) {
+    Dispatch();
   }
 }
 
@@ -729,6 +1034,22 @@ void Tab::Receive(Host* host, Capture capture) {
   auto* widget = Widget::From(host->GetRenderWidgetHost());
   widget->ForceFirstFrameAfterNavigationTimeout();
   widget->SynchronizeVisualPropertiesIgnoringPendingAck();
+  if (host == web_contents()->GetPrimaryMainFrame()) {
+    if (painted_document_ != capture.document) {
+      painted_document_ = capture.document;
+      high_water_ = 0;
+    }
+    if (capture.paint < high_water_) {
+      return;
+    }
+    high_water_ = capture.paint;
+  }
+  auto prior = captures_.find(host->GetGlobalId());
+  if (prior != captures_.end() && prior->second.surface == capture.surface &&
+      prior->second.document == capture.document &&
+      prior->second.paint > capture.paint) {
+    return;
+  }
   captures_.insert_or_assign(host->GetGlobalId(), std::move(capture));
   Refresh();
 }
@@ -737,9 +1058,11 @@ void Tab::Refresh(Host* deleted) {
   auto* main = web_contents()->GetPrimaryMainFrame();
   std::map<viz::SurfaceId, ChildFrame> children;
   bool ambiguous = false;
+  bool single = true;
   std::set<content::GlobalRenderFrameHostId> live;
   size_t bytes = 0;
   main->ForEachRenderFrameHost([&](Host* host) {
+    single &= host == main;
     if (host == deleted || ambiguous) {
       return;
     }
@@ -793,7 +1116,7 @@ void Tab::Refresh(Host* deleted) {
   }
   const auto& capture = root->second;
   if (capture.slots.empty()) {
-    Update(capture.frame);
+    Update(capture.frame, {}, single ? &capture : nullptr);
     return;
   }
   InputSlots approved;
@@ -886,13 +1209,14 @@ void Tab::DidOpenRequestedURL(content::WebContents* child,
             auto found = Sessions().find(id);
             if (found == Sessions().end() ||
                 !found->second.tabs.contains(opener) ||
-                found->second.tabs.size() >= kMaxTabs) {
+                found->second.tabs.size() >= kMaxTabs || !Issue(g_next_view)) {
               page->Close();
               return;
             }
             auto& session = found->second;
+            const int reserved = g_next_view;
             page->SetBounds(kBounds);
-            auto& tab = session.Add(child.get());
+            auto& tab = session.Add(child.get(), reserved);
             auto client = session.tabs.at(opener)->controller.lock();
             if (client && client->view == opener && !client->closed) {
               session.tabs.at(opener)->CancelPrompts();
@@ -1097,10 +1421,17 @@ void Dispatch(Client client, base::DictValue command) {
   }
   auto& tab = *session.tabs.at(client->view);
   if (*op == "reset") {
+    if (command.contains("epoch") &&
+        !tab.CurrentLease(client, command.FindInt("epoch").value_or(0))) {
+      return;
+    }
+    client->selecting = true;
     if (tab.controller.lock() == client) {
+      tab.CancelInput();
       tab.ResetPermission();
     }
     tab.Refresh();
+    client->selecting = false;
     tab.Render(client, true);
     return;
   }
@@ -1225,7 +1556,9 @@ void Publish(content::ChildProcessId process,
              std::shared_ptr<const Frame> frame,
              const base::flat_map<int, viz::SurfaceId>& slots,
              size_t bytes,
-             int video_layer) {
+             int video_layer,
+             mojom::PaintStampPtr stamp,
+             mojo::SharedRemote<mojom::ExportControl> control) {
   Tab* owner = nullptr;
   Host* match = nullptr;
   bool ambiguous = false;
@@ -1257,7 +1590,26 @@ void Publish(content::ChildProcessId process,
           << " slots=" << slots.size()
           << " size=" << frame->state.FindInt("width").value_or(0) << "x"
           << frame->state.FindInt("height").value_or(0);
-  owner->Receive(match, {match->GetDocumentToken(), Current(match),
-                         std::move(frame), slots, bytes, video_layer});
+  if (!stamp || !stamp->generation ||
+      !MatchesStamp(
+          Current(match), match->GetDocumentToken().value(),
+          viz::SurfaceId(match->GetRenderWidgetHost()->GetFrameSinkId(),
+                         surface),
+          stamp->document)) {
+    return;
+  }
+  std::optional<ScrollBand> band;
+  if (stamp && stamp->generation && stamp->mover && match == main &&
+      slots.empty() && !video_layer && bytes <= kMaxSnapshotBytes - 512) {
+    ScrollBand proposed{stamp->y, stamp->maximum, stamp->lo, stamp->hi,
+                        stamp->mover};
+    if (ScrollPaint(frame->state, proposed)) {
+      band = proposed;
+    }
+  }
+  owner->Receive(
+      match, {match->GetDocumentToken(), Current(match), std::move(frame),
+              slots, bytes, video_layer, band, stamp ? stamp->generation : 0,
+              stamp ? stamp->fence : 0, std::move(control)});
 }
 }  // namespace gallium

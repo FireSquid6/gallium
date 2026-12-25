@@ -665,6 +665,7 @@ bool Draw(SkCanvas& canvas,
 
 struct Layer {
   std::array<float, 13> geometry;
+  bool exact = false;
   base::ListValue ops;
 
   static bool Paint(SkCanvas& canvas,
@@ -726,6 +727,7 @@ bool ValidatePaint(const base::DictValue& state, size_t bytes, bool composed) {
       height <= 0 || height > kMaxViewportDimension || bytes > kCaptureLimit ||
       !assets || assets->size() > kMaxAssets || !order || order->empty() ||
       !layers || layers->size() > kMaxLayers ||
+      layers->EstimateMemoryUsage() > kDecodedPaintBytes ||
       order->size() != layers->size()) {
     return false;
   }
@@ -768,6 +770,7 @@ struct RenderStream::State {
   std::vector<int> order;
   std::map<int, Layer> layers;
   Assets assets;
+  std::optional<ScrollGrant> scroll;
 
   bool Update(base::ListValue* ids, base::ListValue& changes) {
     if (ids) {
@@ -808,6 +811,9 @@ struct RenderStream::State {
       }
       if (geometry && !Geometry(*geometry, layer.geometry)) {
         return false;
+      }
+      if (geometry) {
+        layer.exact = ExactGeometry(*geometry, layer.geometry);
       }
       if (suffix) {
         const size_t count = static_cast<size_t>(*suffix);
@@ -872,9 +878,14 @@ PageResult RenderStream::ApplyParsed(base::DictValue root, size_t bytes) {
   if (root.contains("video") && (video <= 0 || video == INT_MAX)) {
     return invalid;
   }
+  const auto* record = root.FindDict("scroll");
+  auto grant = record ? ScrollGrant::Parse(*record, height) : std::nullopt;
+  if (root.contains("scroll") && (!grant || video)) {
+    return invalid;
+  }
   if (base_id < 0 || base_id >= commit || (!base_id && !order) || !layers ||
       !assets || assets->size() > kMaxAssets || !valid_size ||
-      root.size() != 6u + !!order + !!video) {
+      root.size() != 6u + !!order + !!video + !!grant) {
     return invalid;
   }
   if (!base_id) {
@@ -886,9 +897,38 @@ PageResult RenderStream::ApplyParsed(base::DictValue root, size_t bytes) {
     Reset();
     return base::unexpected(PageError::kNeedReset);
   }
+  if (grant && (grant->epoch < last_epoch_ ||
+                (grant->epoch == last_epoch_ && !state->scroll))) {
+    return invalid;
+  }
+  if (grant && state->scroll && grant->epoch == state->scroll->epoch) {
+    auto prior = *state->scroll;
+    prior.band.y = grant->band.y;
+    if (grant->claim != prior.claim || grant->ack < prior.ack ||
+        grant->window < prior.window || state->width != width ||
+        state->height != height ||
+        (grant->window == prior.window &&
+         (order || !assets->empty() || grant->band != prior.band ||
+          std::ranges::any_of(
+              *layers,
+              [](const auto& change) {
+                return !change.is_dict() || change.GetDict().contains("ops");
+              })))) {
+      return invalid;
+    }
+  }
+  if (grant) {
+    last_epoch_ = grant->epoch;
+  }
+  state->scroll = grant;
   state->video_layer = video;
   if (!state->Update(order, *layers) ||
       (video && !state->layers.contains(video + 1))) {
+    return invalid;
+  }
+  if (grant &&
+      (state->order.size() < 2 || state->order.size() > 3 ||
+       state->order.front() != 1 || state->order.back() != grant->band.mover)) {
     return invalid;
   }
   state->width = width;
@@ -963,9 +1003,19 @@ PageResult RenderStream::Raster(std::unique_ptr<State> state,
   {
     SkCanvas canvas(bitmap);
     canvas.clear(SK_ColorWHITE);
+    size_t remaining = kDecodedPaintBytes;
     for (int id : state->order) {
       const auto& layer = state->layers.at(id);
-      if (!Layer::Paint(canvas, replay, layer.geometry, layer.ops)) {
+      const size_t retained = layer.ops.EstimateMemoryUsage();
+      if (retained > remaining) {
+        return invalid;
+      }
+      remaining -= retained;
+      if (!Layer::Paint(canvas, replay, layer.geometry, layer.ops) ||
+          (state->scroll &&
+           (!layer.exact ||
+            !ScrollLayer(state->scroll->band, state->width, state->height, id,
+                         layer.geometry, layer.ops)))) {
         return invalid;
       }
     }
@@ -984,7 +1034,8 @@ PageResult RenderStream::Raster(std::unique_ptr<State> state,
   bitmap.setImmutable();
   return Page{
       last_commit_,           std::move(bitmap),     replay.protected_images,
-      replay.missing_content, replay.pending_images, state_->video_layer};
+      replay.missing_content, replay.pending_images, state_->video_layer,
+      state_->scroll};
 }
 
 }  // namespace gallium

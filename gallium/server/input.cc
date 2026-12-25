@@ -71,14 +71,15 @@ void Scroll(content::RenderWidgetHost& host,
             const base::DictValue& command,
             gfx::PointF position,
             gfx::PointF screen,
-            int mods) {
+            int mods,
+            base::TimeTicks wheel_time) {
   auto dx = command.FindInt("dx");
   auto dy = command.FindInt("dy");
   if (!dx || !dy || *dx < -32768 || *dx > 32768 || *dy < -32768 ||
       *dy > 32768 || (!*dx && !*dy)) {
     return;
   }
-  Wheel event(Type::kMouseWheel, mods, base::TimeTicks::Now());
+  Wheel event(Type::kMouseWheel, mods, wheel_time);
   event.SetPositionInWidget(position);
   event.SetPositionInScreen(screen);
   event.delta_x = *dx;
@@ -102,7 +103,8 @@ InputState::~InputState() = default;
 void InputState::Forward(content::WebContents& contents,
                          content::RenderFrameHost& target,
                          gfx::PointF position,
-                         const base::DictValue& command) {
+                         const base::DictValue& command,
+                         base::TimeTicks wheel_time) {
   auto* op = command.FindString("op");
   int mods = command.FindInt("mods").value_or(-1);
   // Keyboard, button, lock and side bits; not browser-internal event flags.
@@ -125,7 +127,7 @@ void InputState::Forward(content::WebContents& contents,
   pointer_ = target.GetWeakDocumentPtr();
   gfx::PointF screen(*command.FindInt("x"), *command.FindInt("y"));
   if (*op == "wheel") {
-    Scroll(host, command, position, screen, mods);
+    Scroll(host, command, position, screen, mods, wheel_time);
     return;
   }
   auto* action = command.FindString("type");

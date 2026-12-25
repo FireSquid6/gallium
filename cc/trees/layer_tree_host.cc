@@ -25,6 +25,7 @@
 #include "base/memory/ptr_util.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/metrics/histogram_macros.h"
+#include "base/no_destructor.h"
 #include "base/numerics/safe_math.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/stringprintf.h"
@@ -110,6 +111,45 @@ bool AreParentSequencesEqual(const viz::LocalSurfaceId& lsi1,
 }
 
 }  // namespace
+
+namespace {
+// Renderer main sequence. Never retain a widget to satisfy a fence.
+auto& ExportHosts() {
+  static base::NoDestructor<std::vector<base::WeakPtr<LayerTreeHost>>> hosts;
+  return *hosts;
+}
+}  // namespace
+
+void SetExportPaint(LayerTreeHost& host,
+                    const base::UnguessableToken& document,
+                    const gfx::Rect& contents,
+                    bool repainted) {
+  auto& paint = host.pending_commit_state()->export_paint;
+  // Reserve the terminal stamp for a permanent visible-only denial. Never
+  // wrap to the unstamped sentinel or reuse an earlier proof.
+  const bool exhausted = paint.generation >= UINT64_MAX - 1;
+  const auto coverage = exhausted ? gfx::Rect() : contents;
+  const bool changed = paint.document != document || paint.contents != coverage;
+  if (changed || repainted) {
+    paint = {document, coverage, exhausted ? UINT64_MAX : paint.generation + 1};
+    if (changed) {
+      host.SetNeedsCommit();
+    }
+  }
+}
+
+void FenceExport(const viz::LocalSurfaceId& surface,
+                 const base::UnguessableToken& document,
+                 uint64_t fence) {
+  for (const auto& host : ExportHosts()) {
+    if (host && host->local_surface_id_from_parent() == surface &&
+        host->pending_commit_state()->export_paint.document == document) {
+      host->pending_commit_state()->export_fence = fence;
+      host->SetNeedsCommitWithForcedRedraw();
+      return;
+    }
+  }
+}
 
 LayerTreeHost::InitParams::InitParams() = default;
 LayerTreeHost::InitParams::~InitParams() = default;
@@ -466,6 +506,14 @@ std::unique_ptr<CommitState> LayerTreeHost::WillCommit(
   mutator_host()->RemoveStaleTriggers();
 
   client_->WillSnapshotCommitState();
+  if (GetLayerTreeExport() && !pending_commit_state()->export_paint.contents.IsEmpty()) {
+    auto& hosts = ExportHosts();
+    std::erase_if(hosts, [this](const auto& host) { return !host || host.get() == this; });
+    if (hosts.size() == 32) {
+      hosts.erase(hosts.begin());
+    }
+    hosts.push_back(weak_ptr_factory_.GetWeakPtr());
+  }
 
   // TODO(paint-dev): We can avoid the churn of this call when (!has_updates) if
   // we know there are no paint event handlers registered.

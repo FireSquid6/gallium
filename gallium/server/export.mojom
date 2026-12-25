@@ -7,11 +7,31 @@ module gallium.mojom;
 import "services/viz/public/mojom/compositing/local_surface_id.mojom";
 import "services/viz/public/mojom/compositing/surface_id.mojom";
 
+import "mojo/public/mojom/base/unguessable_token.mojom";
+
+struct PaintStamp {
+  mojo_base.mojom.UnguessableToken document;
+  uint64 generation;
+  uint64 fence;
+  int32 y;
+  int32 maximum;
+  int32 lo;
+  int32 hi;
+  int32 mover;
+};
+
+interface ExportControl {
+  Fence(viz.mojom.LocalSurfaceId surface,
+        mojo_base.mojom.UnguessableToken document, uint64 fence);
+};
+
 interface PageExport {
+  Register(pending_remote<ExportControl> control);
   // Browser receipt frees the single encoder slot; never waits for a client.
   // The browser supplies the owning FrameSinkId from the authenticated view.
   Snapshot(viz.mojom.LocalSurfaceId surface, int32 commit, string json,
-           map<int32, viz.mojom.SurfaceId> slots, int32 video_layer) => ();
+           map<int32, viz.mojom.SurfaceId> slots, int32 video_layer,
+           PaintStamp? stamp) => ();
   Audio(int32 layer, int32 claim, int64 ticks_us, array<int16> samples,
         bool stop) => (int32 current_claim);
 };

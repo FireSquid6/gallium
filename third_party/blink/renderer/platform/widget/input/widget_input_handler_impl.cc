@@ -15,6 +15,7 @@
 #include "base/trace_event/trace_event.h"
 #include "build/build_config.h"
 #include "cc/input/browser_controls_animation_params.h"
+#include "cc/trees/layer_tree_export.h"
 #include "mojo/public/cpp/bindings/self_owned_associated_receiver.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/input/web_coalesced_input_event.h"
@@ -228,6 +229,12 @@ void WidgetInputHandlerImpl::DispatchNonBlockingEvent(
 void WidgetInputHandlerImpl::WaitForInputProcessed(
     WaitForInputProcessedCallback callback) {
   DCHECK(!input_processed_ack_);
+  if (cc::GetLayerTreeExport()) {
+    // Release() must not turn destruction into successful settlement. The
+    // browser handles pipe loss; only the queued barrier may send a reply.
+    input_handler_manager_->WaitForInputProcessed(std::move(callback));
+    return;
+  }
 
   // Store so that we can respond even if the renderer is destructed.
   input_processed_ack_ = std::move(callback);

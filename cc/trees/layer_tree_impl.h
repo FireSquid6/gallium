@@ -28,6 +28,7 @@
 #include "cc/paint/deferred_value_map.h"
 #include "cc/resources/ui_resource_client.h"
 #include "cc/trees/browser_controls_params.h"
+#include "cc/trees/layer_tree_export.h"
 #include "cc/trees/layer_tree_host.h"
 #include "cc/trees/layer_tree_host_impl.h"
 #include "cc/trees/property_tree.h"
@@ -300,6 +301,8 @@ class CC_EXPORT LayerTreeImpl {
     return property_change_forces_commit_criteria_;
   }
 
+  const ExportPaint& export_paint() const { return export_paint_; }
+  uint64_t export_fence() const { return export_fence_; }
   int source_frame_number() const { return source_frame_number_; }
   void set_source_frame_number(int frame_number) {
     source_frame_number_ = frame_number;
@@ -952,6 +955,8 @@ class CC_EXPORT LayerTreeImpl {
 
   raw_ptr<LayerTreeHostImpl> host_impl_;
   viz::BeginFrameArgs created_begin_frame_args_;
+  ExportPaint export_paint_;
+  uint64_t export_fence_ = 0;
   int source_frame_number_ = 0;
   BeginMainFrameTraceId trace_id_{0};
   raw_ptr<HeadsUpDisplayLayerImpl> hud_layer_;

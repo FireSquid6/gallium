@@ -70,6 +70,11 @@ class CORE_EXPORT DOMVisualViewport final : public EventTarget {
   DEFINE_ATTRIBUTE_EVENT_LISTENER(scroll, kScroll)
 
  private:
+  void AddedEventListener(const AtomicString&,
+                          RegisteredEventListener&) override;
+  void RemovedEventListener(const AtomicString&,
+                            const RegisteredEventListener&) override;
+  void ScheduleExportCheck(const AtomicString&);
   Member<LocalDOMWindow> window_;
 };
 

@@ -16,6 +16,189 @@
 
 namespace gallium {
 namespace {
+TEST(ScrollTest, DelayedOrdinaryHitSurvivesLeaseLossAndStaleWheelCannotCancel) {
+  std::deque<base::DictValue> commands;
+  for (auto op : {"mouse", "wheel"}) {
+    auto ordinary = base::DictValue().Set("op", op).Set("presented", 12);
+    EXPECT_EQ(Admit(ordinary, 9, 12, 13, 0), Admission::kRoute);
+    commands.push_back(ordinary.Clone());
+    commands.push_back(base::DictValue().Set("op", "wheel").Set("seq", 1));
+    EXPECT_FALSE(RetireWheels(commands));
+    ASSERT_EQ(commands.size(), 1u);
+    EXPECT_EQ(commands.front(), ordinary);
+    commands.push_front(base::DictValue().Set("op", "wheel").Set("seq", 2));
+    EXPECT_TRUE(RetireWheels(commands));
+    ASSERT_EQ(commands.size(), 1u);
+    EXPECT_EQ(commands.front(), ordinary);
+    commands.clear();
+  }
+  auto late =
+      base::DictValue().Set("op", "wheel").Set("epoch", 8).Set("presented", 10);
+  EXPECT_EQ(Admit(late, 9, 12, 13, 64), Admission::kDrop);
+  EXPECT_EQ(Admit(late, 9, 12, 13, 0), Admission::kDrop);
+  EXPECT_EQ(Admit(late, 8, 12, 13, 0), Admission::kCancel);
+}
+
+TEST(ScrollTest, LateFlushCannotAuthorizeNewDocumentOnSameWidget) {
+  using Result = WheelFence::Result;
+  struct Widget {
+    base::WeakPtr<Widget> GetWeakPtr() { return weak.GetWeakPtr(); }
+    base::WeakPtrFactory<Widget> weak{this};
+  } original, replacement;
+  InputDrains<Widget> drains;
+  WheelFence fence;
+  fence.accepted = 1;
+  ASSERT_TRUE(fence.Start(5, 1));
+  ASSERT_TRUE(drains.Begin(&original, fence.tag));
+  ASSERT_TRUE(fence.WheelAck(true));
+  fence = {};  // Navigation cancels while the flush is in flight.
+  auto new_document = [&] {
+    return drains.Publish(fence, 0, drains.Allows(&original, fence.tag), false);
+  };
+  EXPECT_EQ(new_document(), Result::kRevoke);
+  EXPECT_FALSE(fence.Flushed(5));
+  EXPECT_EQ(new_document(), Result::kRevoke);
+  EXPECT_EQ(drains.Publish(fence, 5, false, false), Result::kRevoke);
+  EXPECT_FALSE(drains.Begin(&original, 6));
+
+  // A separate widget can grant immediately and settle its own wheel.
+  EXPECT_TRUE(drains.Allows(&replacement, 0));
+  fence.accepted = 1;
+  ASSERT_TRUE(fence.Start(7, 1));
+  ASSERT_TRUE(drains.Begin(&replacement, fence.tag));
+  ASSERT_TRUE(fence.WheelAck(false));
+  ASSERT_TRUE(fence.Advance(WheelFence::Phase::kUpdate));
+  ASSERT_TRUE(fence.Advance(WheelFence::Phase::kEnd));
+  EXPECT_FALSE(fence.Flushed(5));
+  ASSERT_TRUE(fence.Flushed(7));
+  EXPECT_EQ(drains.Publish(fence, 5, true, false), Result::kHold);
+  EXPECT_FALSE(drains.Allows(&replacement, 0));
+  EXPECT_EQ(drains.Publish(fence, 7, true, false), Result::kAck);
+  EXPECT_TRUE(drains.Allows(&replacement, 0));
+  EXPECT_FALSE(drains.Allows(&original, 0));
+  original.weak.InvalidateWeakPtrs();
+  EXPECT_TRUE(drains.Allows(&original, 0));
+}
+
+TEST(ScrollTest, OnlyActuallySentBaselinesSurviveWithinOneEpoch) {
+  ScrollGrant grant{{0, 100, 0, 100, 2}, 4, 1, 2, 0};
+  auto wheel = base::DictValue()
+                   .Set("view", 3)
+                   .Set("presented", 15)
+                   .Set("claim", 1)
+                   .Set("epoch", 4)
+                   .Set("window", 2);
+  std::deque<SentGrant> sent;
+  RememberGrant(sent, 3, 15, grant);
+  ASSERT_EQ(sent.size(), 1u);
+  EXPECT_TRUE(sent.front().Matches(wheel));
+  for (auto key : {"view", "presented", "claim", "epoch", "window"}) {
+    auto bad = wheel.Clone();
+    bad.Set(key, 999);
+    EXPECT_FALSE(sent.front().Matches(bad));
+  }
+  for (int commit = 16; commit <= 31; ++commit) {
+    ++grant.window;
+    RememberGrant(sent, 3, commit, grant);
+  }
+  EXPECT_TRUE(sent.front().Matches(wheel));
+  RememberGrant(sent, 3, 32, grant);
+  EXPECT_EQ(sent.size(), 17u);
+  EXPECT_FALSE(sent.front().Matches(wheel));
+  ++grant.epoch;
+  RememberGrant(sent, 3, 33, grant);
+  ASSERT_EQ(sent.size(), 1u);
+  EXPECT_FALSE(sent.front().Matches(wheel));
+  RememberGrant(sent, 3, 34, std::nullopt);
+  EXPECT_TRUE(sent.empty());
+}
+
+TEST(ScrollTest, PublicationRequiresLiveDrainedAndTaggedCapture) {
+  using Result = WheelFence::Result;
+  using Phase = WheelFence::Phase;
+  for (bool consumed : {false, true}) {
+    WheelFence queue;
+    queue.accepted = 2;
+    ASSERT_TRUE(queue.Start(50, 1));
+    EXPECT_FALSE(queue.Start(51, 2));
+    EXPECT_EQ(queue.Publication(50, true, consumed), Result::kHold);
+    ASSERT_TRUE(queue.WheelAck(consumed));
+    if (!consumed) {
+      ASSERT_TRUE(queue.Advance(Phase::kUpdate));
+      ASSERT_TRUE(queue.Advance(Phase::kEnd));
+    }
+    EXPECT_EQ(queue.Publication(50, true, consumed), Result::kHold);
+    ASSERT_TRUE(queue.Flushed(50));
+    EXPECT_EQ(queue.Publication(0, true, consumed), Result::kHold);
+    EXPECT_EQ(queue.Publication(49, false, consumed), Result::kHold);
+    EXPECT_EQ(queue.Publication(50, true, consumed),
+              consumed ? Result::kRevoke : Result::kAck);
+    EXPECT_TRUE(queue.Start(51, 2));
+    EXPECT_EQ(queue.Publication(50, true, false), Result::kHold);
+    queue = {};
+    EXPECT_FALSE(queue.Flushed(51));
+    EXPECT_EQ(queue.Publication(51, false, false), Result::kRevoke);
+  }
+  int counter = INT_MAX - 1;
+  EXPECT_TRUE(Issue(counter));
+  EXPECT_FALSE(Issue(counter));
+  EXPECT_EQ(counter, INT_MAX);
+}
+
+TEST(ScrollTest, OnlyTaggedPostGestureCaptureSettlesEvenWithoutDamage) {
+  ScrollGrant grant{{0, 100, 0, 100, 2}, 4, 1, 2, 0};
+  auto wheel = base::DictValue()
+                   .Set("op", "wheel")
+                   .Set("x", 1)
+                   .Set("y", 1)
+                   .Set("view", 3)
+                   .Set("claim", 1)
+                   .Set("presented", 15)
+                   .Set("epoch", 4)
+                   .Set("window", 2)
+                   .Set("seq", 1)
+                   .Set("ahead", -1)
+                   .Set("dx", 0)
+                   .Set("dy", 120)
+                   .Set("mods", 0);
+  WheelFence fence;
+  for (auto invalid : {"claim", "seq", "epoch", "mods", "dx", "ahead"}) {
+    auto bad = wheel.Clone();
+    bad.Set(invalid, 9);
+    EXPECT_FALSE(fence.Accept(grant, bad));
+  }
+  EXPECT_TRUE(fence.Accept(grant, wheel));
+  EXPECT_FALSE(fence.Accept(grant, wheel));
+  for (int seq = 2; seq <= 17; ++seq) {
+    wheel.Set("seq", seq);
+    EXPECT_EQ(fence.Accept(grant, wheel), seq <= 16);
+  }
+  ASSERT_TRUE(fence.Start(88, 1));
+  EXPECT_FALSE(fence.Settle(88));
+  using Phase = WheelFence::Phase;
+  EXPECT_FALSE(fence.Advance(Phase::kEnd));
+  EXPECT_TRUE(fence.Advance(Phase::kWheel));
+  EXPECT_FALSE(fence.Settle(88));
+  EXPECT_TRUE(fence.Advance(Phase::kUpdate));
+  EXPECT_FALSE(fence.Settle(88));
+  EXPECT_TRUE(fence.Advance(Phase::kEnd));
+  // Browser-side ignored gesture-end ACK is not a renderer queue flush.
+  EXPECT_FALSE(fence.Settle(88));
+  EXPECT_FALSE(fence.Flushed(87));
+  EXPECT_TRUE(fence.Flushed(88));
+  EXPECT_FALSE(fence.Flushed(88));
+  EXPECT_FALSE(fence.Settle(0));
+  EXPECT_FALSE(fence.Settle(87));
+  EXPECT_EQ(fence.ack, 0);
+  EXPECT_TRUE(fence.Settle(88));
+  EXPECT_FALSE(fence.Settle(88));
+  EXPECT_EQ(fence.ack, 1);
+  EXPECT_TRUE(fence.Start(90, 2));
+  fence = {};  // Consumed / invalidated before generating a gesture.
+  EXPECT_FALSE(fence.Settle(90));
+  EXPECT_FALSE(fence.Advance(Phase::kWheel));
+}
+
 Frame Example() {
   auto state = base::JSONReader::ReadDict(R"({
     "width":40,"height":30,"order":[1],"assets":{},
@@ -58,6 +241,16 @@ class ComposeTest : public testing::Test {
         ->state.contains("error");
   }
 };
+
+TEST_F(ComposeTest, ScrollStampRejectsStaleWidgetAndReusedSurface) {
+  const auto document = base::UnguessableToken::Create();
+  EXPECT_TRUE(MatchesStamp(main, document, main, document));
+  EXPECT_FALSE(
+      MatchesStamp(main, document, main, base::UnguessableToken::Create()));
+  EXPECT_FALSE(MatchesStamp(main, document, leaf, document));
+  EXPECT_FALSE(MatchesStamp(main, document, {{1, 1}, {2, 1, token}}, document));
+  EXPECT_FALSE(MatchesStamp({}, document, {}, document));
+}
 
 TEST_F(ComposeTest, RequiresExactLiveSinkAndBothSequences) {
   for (const viz::SurfaceId& other :

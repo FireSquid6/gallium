@@ -35,6 +35,43 @@ std::string Full(std::string_view ops, std::string_view assets = "") {
                        ops, R"(]}],"assets":{)", assets, "}}"});
 }
 
+TEST(SnapshotTest, ScrollProofIsStrictAndNeverInheritedAcrossDeltas) {
+  const std::string full = R"({"commit":1,"base":0,"width":40,"height":30,
+    "scroll":{"epoch":7,"claim":2,"window":8,"ack":0,"movers":[2],
+              "y":0,"max":100,"lo":0,"hi":60},
+    "order":[1,2],"layers":[{"id":1,"geometry":[0,0,40,30,1,0,0,1,0,0,40,30,1],
+    "ops":[["rect",0,0,40,30,"FFFFFFFF",true]]},
+    {"id":2,"geometry":[0,0,40,30,1,0,0,1,0,0,40,130,1],
+    "ops":[["rect",0,0,40,60,"FF00FF00",true]]}],"assets":{}})";
+  RenderStream stream;
+  auto first = stream.Apply(full);
+  ASSERT_TRUE(first.has_value());
+  ASSERT_TRUE(first->scroll);
+  EXPECT_EQ(first->scroll->window, 8);
+  for (const char* movers : {"[2,2]", "[1]", "[3]", "[]", "null"}) {
+    auto bad = full;
+    bad.replace(bad.find("[2]"), 3, movers);
+    EXPECT_FALSE(RenderStream().Apply(bad).has_value());
+  }
+  for (const char* value : {"29", "91", "2147483647", "45.5", "-1"}) {
+    auto bad = full;
+    bad.replace(bad.find("60"), 2, value);
+    EXPECT_FALSE(RenderStream().Apply(bad).has_value());
+  }
+  auto next = stream.Apply(R"({"commit":2,"base":1,"width":40,"height":30,
+    "layers":[],"assets":{}})");
+  ASSERT_TRUE(next.has_value());
+  EXPECT_FALSE(next->scroll);
+  EXPECT_FALSE(stream
+                   .Apply(R"({"commit":3,"base":2,"width":40,"height":30,
+    "layers":[],"assets":{},"scroll":{"epoch":7,"claim":2,"window":8,"ack":1,
+    "movers":[2],"y":0,"max":100,"lo":0,"hi":60}})")
+                   .has_value());
+  auto reset = full;
+  reset.replace(reset.find("\"commit\":1"), 10, "\"commit\":4");
+  EXPECT_FALSE(stream.Apply(reset).has_value());
+}
+
 TEST(SnapshotTest, UsesCapturedDimensionsAndRejectsInvalidSizes) {
   RenderStream stream;
   for (auto size :
@@ -901,6 +938,28 @@ TEST(SnapshotTest, ProtectedImageWarningFollowsRetainedPaint) {
   ASSERT_TRUE(page.has_value());
   EXPECT_FALSE(page->protected_images);
   EXPECT_EQ(page->bitmap.getColor(15, 15), SK_ColorRED);
+}
+
+TEST(SnapshotTest, DecodedStorageIsChargedAcrossSuffixDeltas) {
+  // Each small JSON number in a nested stop is a full decoded Value. Reach
+  // the storage cap before either the operation count or packet size cap.
+  std::string gradient = R"(["linear",0,0,1,1,0,0,1,0,0,false,[)";
+  for (int i = 0; i < 31; ++i) {
+    gradient += "[0,1,0,0,1],";
+  }
+  gradient += R"([1,0,0,1,1]],1,false,false,[1,0,0,1,0,0]])";
+  std::string ops;
+  for (int i = 0; i < 3200; ++i) {
+    if (i) {
+      ops += ',';
+    }
+    ops += gradient;
+  }
+  auto delta = PaintDelta(base::StrCat({R"("suffix":3200,"ops":[)", ops, "]"}));
+  ASSERT_LT(delta.size(), 2097152u);
+  RenderStream stream;
+  ASSERT_TRUE(stream.Apply(Full(ops)).has_value());
+  EXPECT_EQ(stream.Apply(delta).error(), PageError::kInvalid);
 }
 
 TEST(SnapshotTest, BoundsSizeDepthAndRetainedOperationCount) {

@@ -5,6 +5,7 @@
 #include "third_party/blink/renderer/core/frame/event_handler_registry.h"
 
 #include "base/feature_list.h"
+#include "cc/trees/layer_tree_export.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_add_event_listener_options.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_event_listener_options.h"
@@ -64,7 +65,11 @@ EventHandlerRegistry::~EventHandlerRegistry() {
 bool EventHandlerRegistry::EventTypeToClass(const AtomicString& event_type,
                                             bool passive,
                                             EventHandlerClass* result) {
-  if (event_type == event_type_names::kScroll) {
+  // A listener-only update must schedule a commit and withdraw a previously
+  // certified root even when it caused no layout or paint invalidation.
+  if (event_type == event_type_names::kScroll ||
+      (cc::GetLayerTreeExport() &&
+       event_type == event_type_names::kScrollend)) {
     *result = kScrollEvent;
   } else if (event_type == event_type_names::kWheel ||
              event_type == event_type_names::kMousewheel) {

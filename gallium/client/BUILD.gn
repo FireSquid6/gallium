@@ -20,12 +20,12 @@ source_set("paint") {
   ]
   public_deps = [
     "//base",
+    "//gallium/protocol",
     "//skia",
     "//skia:skia_core_public_headers",
   ]
   deps = [
     "//crypto",
-    "//gallium/protocol",
     "//third_party/zlib",
   ]
 }
