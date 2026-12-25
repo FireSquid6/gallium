@@ -202,6 +202,7 @@ class Tab final : public content::WebContentsObserver,
   void DropFlush(uint64_t tag);
   void CloseAttachments();
   void Revoke();
+  bool RetireLease();
   void RenderWidgetHostDestroyed(content::RenderWidgetHost*) override;
   void OnInputEventAck(const content::RenderWidgetHost& host,
                        blink::mojom::InputEventResultSource source,
@@ -216,7 +217,17 @@ class Tab final : public content::WebContentsObserver,
   void DidStartLoading() override;
   void DidStopLoading() override;
   void DidStartNavigation(content::NavigationHandle* navigation) override {
-    if (grant_) {
+    if (grant_ && navigation->IsSameDocument() && !fence_.tag) {
+      // A history change during a press does not release the button.
+      const bool resume = RetireLease();
+      auto owner = controller.lock();
+      if (owner && !owner->closed && owner->view == view) {
+        Render(owner, true);
+      }
+      if (resume) {
+        Dispatch();
+      }
+    } else if (grant_) {
       CancelInput();
     }
     if (navigation->IsInPrimaryMainFrame()) {
@@ -627,6 +638,16 @@ void Tab::Revoke() {
   grant_.reset();
 }
 
+bool Tab::RetireLease() {
+  Revoke();
+  if (!RetireWheels(commands_)) {
+    return false;
+  }
+  queries_.InvalidateWeakPtrs();
+  timeout_.Stop();
+  return !commands_.empty();
+}
+
 void Tab::CancelInput() {
   const bool uncertain = fence_.tag != 0;
   const bool withdraw = grant_.has_value();
@@ -714,6 +735,8 @@ void Tab::Forward(base::DictValue command) {
       CancelInput();
       return;
     }
+    VLOG(1) << "gallium wheel accepted=" << fence_.accepted
+            << " earlier=" << commands_.size() << " idle=" << input_.idle();
   }
   commands_.push_back(std::move(command));
   if (commands_.size() == 1) {
@@ -896,6 +919,7 @@ void Tab::Flushed(uint64_t tag) {
       !Widget::From(observed_)->IsHidden() && fence_.Flushed(tag)) {
     auto& capture = captures_.at(main->GetGlobalId());
     if (capture.control) {
+      VLOG(1) << "gallium wheel flushed tag=" << tag;
       capture.control->Fence(root_.local_surface_id(), capture.document.value(),
                              tag);
     }
@@ -954,10 +978,13 @@ void Tab::Update(std::shared_ptr<const Frame> frame,
       owner->view == view && !owner->closed &&
       Directory().Current(owner->reconnect_id, owner->generation) &&
       Live(root_) == web_contents()->GetPrimaryMainFrame();
+  const bool frame_changed =
+      !fence_.tag && (!latest_ || latest_->state != frame->state);
   const bool compatible =
-      eligible && (!grant_ || (candidate->paint == paint_ &&
-                               candidate->band->max == grant_->band.max &&
-                               candidate->band->mover == grant_->band.mover));
+      eligible &&
+      (!grant_ ||
+       (candidate->paint == paint_ &&
+        fence_.CanContinue(grant_->band, *candidate->band, frame_changed)));
   using Result = WheelFence::Result;
   const auto result = drains_.Publish(fence_, candidate ? candidate->fence : 0,
                                       compatible, consumed_);
@@ -968,12 +995,7 @@ void Tab::Update(std::shared_ptr<const Frame> frame,
   bool publish = changed || settled;
   bool resume = false;
   if (result == Result::kRevoke && grant_) {
-    Revoke();
-    if (RetireWheels(commands_)) {
-      queries_.InvalidateWeakPtrs();
-      timeout_.Stop();
-      resume = !commands_.empty();
-    }
+    resume = RetireLease();
     publish = true;
   } else if (compatible) {
     if (!grant_ && Issue(g_epoch)) {
@@ -990,7 +1012,7 @@ void Tab::Update(std::shared_ptr<const Frame> frame,
       grant_->ack = fence_.ack;
     }
   }
-  if (!publish && latest_ && latest_->state == frame->state) {
+  if (!publish && !frame_changed) {
     return;
   }
   if (!Issue(g_sequence)) {
@@ -1013,6 +1035,8 @@ void Tab::Update(std::shared_ptr<const Frame> frame,
     }
   }
   if (settled) {
+    VLOG(1) << "gallium wheel settled tag=" << candidate->fence
+            << " commit=" << commit_;
     Complete();
   } else if (resume) {
     Dispatch();

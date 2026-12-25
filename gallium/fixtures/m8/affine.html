@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Gradient and coverage</title>
+<style>body { margin: 0 }</style>
+<svg width="360" height="240">
+  <defs>
+    <linearGradient id="bands" gradientUnits="userSpaceOnUse" x2="140"
+                    gradientTransform="translate(24 24) rotate(20) scale(1.25 .75)">
+      <stop offset=".5" stop-color="red"/>
+      <stop offset=".5" stop-color="blue"/>
+    </linearGradient>
+  </defs>
+  <rect x="10.5" y="10" width="300" height="100" fill="url(#bands)" fill-opacity=".5"/>
+  <rect x="10.5" y="120" width="300" height="40" fill="black"/>
+  <rect x="10.5" y="170" width="300" height="40" fill="black" shape-rendering="crispEdges"/>
+</svg>

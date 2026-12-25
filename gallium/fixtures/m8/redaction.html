@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Loading local image</title>
+<!-- Open via 127.0.0.1:38762. A real cross-origin draw, not a protected asset. -->
+<style>
+  body { margin: 32px }
+  div, canvas { width: 32px; height: 32px; display: inline-block }
+  div { background: red }
+  canvas + div { background: blue }
+</style>
+<div></div><canvas width="32" height="32"></canvas><div></div>
+<p><button>Remove canvas</button></p>
+<script>
+  const image = new Image();
+  const canvas = document.querySelector('canvas');
+  image.onload = () => {
+    canvas.getContext('2d', {willReadFrequently: true}).drawImage(image, 0, 0, 32, 32);
+    document.title = 'Redaction ready';
+  };
+  image.src = 'http://localhost:38762/m2/signal.png';
+  document.querySelector('button').onclick = () => {
+    canvas.remove();
+    document.title = 'Canvas removed';
+  };
+</script>

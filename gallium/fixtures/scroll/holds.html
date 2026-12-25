@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Release probe</title>
+<style>
+  html { scrollbar-width: none }
+  body { margin: 0; font: 24px/64px sans-serif }
+  div { height: 64px }
+  div:nth-child(odd) { background: #9fd }
+</style>
+<body>
+<script>
+  for (let i = 0; i < 64; ++i) {
+    const row = document.createElement('div');
+    row.textContent = `Row ${i}`;
+    document.body.append(row);
+  }
+  let presses = 0;
+  let clicks = 0;
+  for (const type of ['mousedown', 'mouseup', 'keydown', 'keyup', 'click']) {
+    document.addEventListener(type, event => {
+      if (type.endsWith('down')) history.replaceState(null, '', `#press${++presses}`);
+      if (type === 'click') ++clicks;
+      const target = event.code || event.target.textContent;
+      document.title = `${type} ${target} clicks ${clicks}`;
+    });
+  }
+</script>

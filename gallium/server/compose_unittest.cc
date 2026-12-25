@@ -162,6 +162,48 @@ base::DictValue WheelCommand() {
       .Set("mods", 0);
 }
 
+TEST(ScrollTest, UnfencedMotionRetiresEachLeaseWithoutCancellingOrdinaryHits) {
+  using Result = WheelFence::Result;
+  ScrollGrant grant{{0, 100, 0, 100, 2}, 4, 1, 2, 0};
+  std::deque<SentGrant> sent;
+  std::deque<base::DictValue> commands;
+  commands.push_back(base::DictValue().Set("op", "mouse").Set("type", "up"));
+  for (int i = 0; i < 18; ++i) {
+    commands.push_back(base::DictValue().Set("op", "wheel").Set("dy", -1));
+  }
+  commands.push_back(WheelCommand());
+  WheelFence fence;
+  // Loss of the original paint retires sequencing, not the pending release.
+  EXPECT_EQ(fence.Publication(0, false, false), Result::kRevoke);
+  EXPECT_FALSE(RetireWheels(commands));
+  ASSERT_EQ(commands.size(), 19u);
+  EXPECT_EQ(*commands.front().FindString("type"), "up");
+  commands.pop_front();
+
+  // Regrant before every retained wheel. A key or async scroll can also
+  // change pose without changing the paint generation or advancing ACK.
+  int commit = 15;
+  while (!commands.empty()) {
+    ASSERT_TRUE(Issue(grant.epoch));
+    RememberGrant(sent, 3, ++commit, grant);
+    ASSERT_EQ(sent.size(), 1u);
+    const bool unchanged = fence.CanContinue(grant.band, grant.band, false);
+    EXPECT_EQ(fence.Publication(0, unchanged, false), Result::kPublish);
+    EXPECT_FALSE(fence.CanContinue(grant.band, grant.band, true));
+    auto next = grant.band;
+    next.y -= *commands.front().FindInt("dy");
+    commands.pop_front();
+    const bool compatible = fence.CanContinue(grant.band, next, true);
+    ASSERT_EQ(fence.Publication(0, compatible, false), Result::kRevoke);
+    EXPECT_EQ(fence.ack, 0);
+    EXPECT_FALSE(RetireWheels(commands));
+    RememberGrant(sent, 3, ++commit, std::nullopt);
+    EXPECT_TRUE(sent.empty());
+    grant.band = next;
+  }
+  EXPECT_EQ(grant.band.y, 18);
+}
+
 TEST(ScrollTest, PendingMouseUpCanDrainBeforeWheelInjection) {
   ScrollGrant grant{{0, 100, 0, 100, 2}, 4, 1, 2, 0};
   WheelFence fence;
@@ -215,7 +257,11 @@ TEST(ScrollTest, OnlyTaggedPostGestureCaptureSettlesEvenWithoutDamage) {
   EXPECT_FALSE(fence.Settle(0));
   EXPECT_FALSE(fence.Settle(87));
   EXPECT_EQ(fence.ack, 0);
-  EXPECT_TRUE(fence.Settle(88));
+  auto moved = grant.band;
+  ++moved.y;
+  const bool compatible = fence.CanContinue(grant.band, moved, true);
+  EXPECT_EQ(fence.Publication(0, compatible, false), WheelFence::Result::kHold);
+  EXPECT_EQ(fence.Publication(88, compatible, false), WheelFence::Result::kAck);
   EXPECT_FALSE(fence.Settle(88));
   EXPECT_EQ(fence.ack, 1);
   EXPECT_TRUE(fence.Start(90, 2, true));

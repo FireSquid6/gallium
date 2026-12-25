@@ -768,6 +768,8 @@ class Encoder {
     // Only a complete static backing needs no decoder metadata to redact.
     const bool generator = image.GetImageHeaderMetadata() != nullptr;
     if (image.is_read_back_disallowed()) {
+      VLOG(1) << "gallium protected image generator=" << generator
+              << " size=" << image.width() << "x" << image.height();
       return is_static && !image.is_multipart() &&
              (generator || (!image.IsLazyGenerated() &&
                             image.completion_state() ==
@@ -1742,6 +1744,10 @@ void EncodeLatest() {
       SelectBand(commit.viewport.size(), commit.paint.contents, commit.pose.y(),
                  commit.maximum.y(), commit.mover, prior);
   auto json = EncodeWithFallback(commit);
+  VLOG(1) << "gallium export generation=" << commit.paint.generation
+          << " cull=" << commit.paint.contents.ToString()
+          << " mover=" << commit.mover << " band=" << !!commit.band
+          << " tag=" << commit.fence;
   windows->erase(commit.surface);
   if (commit.band) {
     if (windows->size() == 32) {

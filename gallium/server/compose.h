@@ -63,6 +63,9 @@ struct WheelFence {
   bool WheelAck(bool consumed);
   bool Flushed(uint64_t token);
   bool Settle(uint64_t token);
+  bool CanContinue(const ScrollBand& previous,
+                   const ScrollBand& next,
+                   bool frame_changed) const;
   enum class Result { kHold, kPublish, kAck, kRevoke };
   Result Publication(uint64_t token, bool compatible, bool consumed);
 };

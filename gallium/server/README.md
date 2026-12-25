@@ -188,7 +188,17 @@ a tagged cc commit (not Viz presentation). Receipt of that pose advances
 unsupported and quarantines prediction for that document, never re-labels
 pre-input pixels. Only the current controller can receive a grant; all
 attachments continue ordinary authoritative replay. See `prefetch_test.py`
-for the isolated matched-server probe. This step does not move the client.
+for the isolated matched-server probe (serve `scroll/index.html` and
+`scroll/holds.html` on loopback port 38762). The client can preview a wheel
+from its last painted grant, not from the latest received command stream.
+
+A change to the pose, window or scene outside a fenced wheel retires the
+old grant. Otherwise unsequenced updates could evict the painted baseline
+without advancing `ack`. Same-document history changes outside a drain also
+withdraw the grant, but preserve ordinary input, including a pending release.
+Document replacement and ambiguous drains still cancel input. See
+[the integrated checks](../../GALLIUM_RENDERING_SCROLL_R5.md) for the exact
+runtime, delayed-reply method, fixtures and limits.
 
 ## Retention and backpressure
 

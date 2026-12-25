@@ -332,6 +332,14 @@ bool WheelFence::Settle(uint64_t token) {
   return true;
 }
 
+bool WheelFence::CanContinue(const ScrollBand& previous,
+                             const ScrollBand& next,
+                             bool frame_changed) const {
+  // Untagged publications can evict the painted baseline without any ACK.
+  return previous.max == next.max && previous.mover == next.mover &&
+         (tag || (!frame_changed && previous == next));
+}
+
 WheelFence::Result WheelFence::Publication(uint64_t token,
                                            bool compatible,
                                            bool consumed) {

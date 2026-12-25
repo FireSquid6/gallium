@@ -78,6 +78,22 @@ def check(host, build):
         reset = render(observer, view)
         assert reset['base'] == 0 and reset['scroll']['claim'] == state['claim']
         assert reset['scroll']['epoch'] > initial['epoch']
+        # replaceState on mousedown changes URL, not pointer ownership.
+        observer.command('navigate', view, claim=state['claim'],
+                         url='http://127.0.0.1:38762/scroll/holds.html')
+        while True:
+            page = observer.until(view=view)
+            if 'scroll' in page and page['scroll']['epoch'] > reset['scroll']['epoch']:
+                break
+        mouse = dict(claim=state['claim'], x=350, y=150, button=1, clicks=1)
+        observer.command('mouse', view, **mouse, type='down', mods=64,
+                         presented=page['commit'])
+        pressed = observer.until(kind='state', title='mousedown Row 2 clicks 0')
+        assert pressed['url'].endswith('#press1')
+        observer.command('mouse', view, **mouse, type='up', mods=0,
+                         presented=page['commit'])
+        observer.until(kind='state', title='click Row 2 clicks 1')
+        print('PASS same-document change preserves release and one click')
         observer.command('destroySession', view)
         observer.destroyed()
         owner.destroyed()

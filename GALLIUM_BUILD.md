@@ -67,14 +67,18 @@ target_cpu = "x64"
 ozone_platform_wayland = true
 ozone_platform_headless = true
 use_remoteexec = false
+concurrent_links = 1
 root_extra_deps = [ "//gallium" ]
 gallium_build_id = "$build"
 EOF
 cp "$out/args.gn" "$evidence/"
 gn gen "$out" --threads=2 --fail-on-unused-args
 gn check "$out" '//gallium/*' --threads=2
+grep -A1 '^pool build_toolchain_link_pool$' "$out/build.ninja" | grep -Fx '  depth = 1'
 autoninja -C "$out" -j 2 gallium
-for suite in client server protocol; do "$out/gallium_${suite}_unittests"; done
+for suite in client server protocol; do
+  "$out/gallium_${suite}_unittests" --test-launcher-jobs=2
+done
 python3 -B gallium/server/bridge_test.py -v
 sha256sum "$out"/gallium_{server,client,*_unittests} > "$evidence/SHA256SUMS"
 )
