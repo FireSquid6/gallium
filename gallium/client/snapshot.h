@@ -30,6 +30,10 @@ struct Page {
   bool pending_images;
   int video_layer = 0;
   std::optional<ScrollGrant> scroll = std::nullopt;
+  // Optional immutable backing shared with the worker and viewport subsets.
+  SkBitmap strip = {};
+  int view = 0;
+  int claim = 0;
 };
 
 enum class PageError { kOffline, kInvalid, kUnsupported, kNeedReset, kWaiting };

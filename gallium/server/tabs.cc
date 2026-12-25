@@ -709,8 +709,8 @@ void Tab::Forward(base::DictValue command) {
   }
   if (command.contains("seq") || command.contains("epoch") ||
       command.contains("window") || command.contains("ahead")) {
-    if (!grant_ || !input_.idle() || !Live(root_) ||
-        !fence_.Accept(*grant_, command)) {
+    if (!grant_ || !Live(root_) ||
+        !fence_.Accept(*grant_, command, input_.idle(), commands_.size())) {
       CancelInput();
       return;
     }
@@ -812,8 +812,8 @@ void Tab::Finish(Host* target, gfx::PointF point) {
       if (!grant_ || command.FindInt("epoch") != grant_->epoch ||
           !Directory().Current(owner->reconnect_id, owner->generation) ||
           target != web_contents()->GetPrimaryMainFrame() ||
-          Live(root_) != target || !input_.idle() || g_fence == UINT64_MAX ||
-          !fence_.Start(++g_fence, *command.FindInt("seq")) ||
+          Live(root_) != target || g_fence == UINT64_MAX ||
+          !fence_.Start(++g_fence, *command.FindInt("seq"), input_.idle()) ||
           !drains_.Begin(Widget::From(target->GetRenderWidgetHost()),
                          fence_.tag)) {
         CancelInput();

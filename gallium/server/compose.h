@@ -54,8 +54,11 @@ struct WheelFence {
   uint64_t tag = 0;
   int accepted = 0;
   int ack = 0;
-  bool Accept(const ScrollGrant& grant, const base::DictValue& command);
-  bool Start(uint64_t token, int seq);
+  bool Accept(const ScrollGrant& grant,
+              const base::DictValue& command,
+              bool idle,
+              size_t earlier);
+  bool Start(uint64_t token, int seq, bool idle);
   bool Advance(Phase expected);
   bool WheelAck(bool consumed);
   bool Flushed(uint64_t token);

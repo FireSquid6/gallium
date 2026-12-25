@@ -11,7 +11,6 @@
 #include <limits>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -28,6 +27,7 @@
 #include "gallium/client/browser.h"
 #include "gallium/client/input.h"
 #include "gallium/client/local_file.h"
+#include "gallium/client/preview.h"
 #include "gallium/client/snapshot.h"
 #include "gallium/client/ssh_stream.h"
 #include "gallium/protocol/session.h"
@@ -80,7 +80,10 @@ class Connection : public base::RefCountedDeleteOnSequence<Connection> {
   Reply Run(Action action, std::string value);
   Reply Resume(std::string destination, std::string id);
   Update NextPage();
-  SessionStatus Send(std::string json) { return client_.SendCommand(json); }
+  SessionStatus Send(Command command) {
+    return browser_.Write(client_, command);
+  }
+  bool ResetPending(int view) const { return view && reset_ == view; }
   void ResetView(int view) { reset_ = view; }
   void Shutdown() { stream_.Shutdown(); }
 
@@ -170,14 +173,7 @@ Update Connection::NextPage() {
   if (!stream_.WaitForSnapshot()) {
     return base::unexpected(PageError::kOffline);
   }
-  auto json = client_.ReadSnapshot();
-  if (!json.has_value()) {
-    return base::unexpected(json.error() == SessionStatus::kDisconnected
-                                ? PageError::kOffline
-                                : PageError::kInvalid);
-  }
-  browser_.Reset(reset_.exchange(0));
-  return browser_.Apply(*json);
+  return browser_.Read(client_, reset_.exchange(0));
 }
 
 Reply Connection::Error(SessionStatus status) {
@@ -219,6 +215,9 @@ class PageView final : public views::ImageView {
   gfx::Size GetMinimumSize() const override { return {}; }
 
   void OnBoundsChanged(const gfx::Rect& previous) override {
+    if (previous.size() != size()) {
+      StopPreview();
+    }
     UpdateScale();
     ImageView::OnBoundsChanged(previous);
     ResizeIfNeeded();
@@ -226,38 +225,78 @@ class PageView final : public views::ImageView {
 
   void SetControl(int view) {
     CancelClipboard();
-    held_keys_.clear();
-    dragging_ = false;
+    display_.CancelInput();
     controlled_ = view;
-    requested_ = {};
+    display_.RequestViewport({});
     ResizeIfNeeded();
   }
 
-  void ShowPage(const Page& page) {
-    viewport_ = gfx::Size(page.bitmap.width(), page.bitmap.height());
-    UpdateScale();
-    pending_commit_ = page.commit;
-    SetImage(ui::ImageModel::FromImageSkia(
-        gfx::ImageSkia::CreateFrom1xBitmap(page.bitmap)));
+  void OnDeviceScaleFactorChanged(float old_scale, float new_scale) override {
+    StopPreview();
+    ImageView::OnDeviceScaleFactorChanged(old_scale, new_scale);
   }
 
-  int presented() const { return presented_; }
+  bool ShowPage(const BrowserState& state, const Page& page) {
+    if (!display_.Show(state, page)) {
+      return false;
+    }
+    viewport_ = gfx::Size(page.bitmap.width(), page.bitmap.height());
+    UpdateScale();
+    Display();
+    return true;
+  }
+
+  void CancelInput() {
+    display_.CancelInput();
+    StopPreview(/*invalidate=*/true);
+  }
+
+  void StopPreview(bool invalidate = false) {
+    CancelClipboard();
+    const bool restore = display_.preview().has_value();
+    if (invalidate) {
+      display_.InvalidateLease();
+    } else {
+      display_.StopPreview();
+    }
+    if (restore) {
+      Display();
+    }
+  }
+
+  void Wheel(const BrowserState& state,
+             base::DictValue fields,
+             base::FunctionRef<bool(Command)> enqueue) {
+    CancelClipboard();
+    const auto before = display_.revision();
+    const bool idle = HasFocus() && GetWidget()->IsActive() &&
+                      !GetWidget()->HasCapture() &&
+                      viewport_ == GetImageBounds().size();
+    if (display_.Wheel(state, std::move(fields), idle, enqueue) &&
+        display_.revision() != before) {
+      Display();
+    }
+  }
+
+  int presented() const { return display_.presented(); }
 
   void ClearPage() {
-    presented_ = 0;
+    display_.Clear();
     viewport_ = {};
-    dragging_ = false;
     CancelClipboard();
-    pending_commit_.reset();
     SetImage(ui::ImageModel());
   }
 
   void OnPaint(gfx::Canvas* canvas) override {
+    const auto revision = display_.revision();
     ImageView::OnPaint(canvas);
-    if (pending_commit_) {
-      presented_ = *pending_commit_;
-      fprintf(stderr, "gallium present commit=%d\n", *pending_commit_);
-      pending_commit_.reset();
+    if (GetImageBounds().IsEmpty() || revision != display_.revision()) {
+      return;
+    }
+    if (display_.Painted(revision)) {
+      fprintf(stderr, "gallium present commit=%d\n", presented());
+    } else if (auto y = display_.preview()) {
+      fprintf(stderr, "gallium preview presented=%d y=%d\n", presented(), *y);
     }
   }
 
@@ -272,6 +311,11 @@ class PageView final : public views::ImageView {
   }
 
  private:
+  void Display() {
+    SetImage(ui::ImageModel::FromImageSkia(
+        gfx::ImageSkia::CreateFrom1xBitmap(display_.bitmap())));
+  }
+
   void UpdateScale() {
     auto size = FitPage(viewport_, GetContentsBounds().size());
     if (size != GetImageBounds().size()) {
@@ -285,8 +329,7 @@ class PageView final : public views::ImageView {
       return;
     }
     size.SetToMin(gfx::Size(kMaxViewportDimension, kMaxViewportDimension));
-    if (requested_ != size) {
-      requested_ = size;
+    if (display_.RequestViewport(size)) {
       send_.Run("resize", base::DictValue()
                               .Set("width", size.width())
                               .Set("height", size.height()));
@@ -301,45 +344,63 @@ class PageView final : public views::ImageView {
          (ui::EF_BACK_MOUSE_BUTTON | ui::EF_FORWARD_MOUSE_BUTTON))) {
       return false;
     }
-    send_.Run("mouse", MouseFields(event, *point));
+    auto fields = MouseFields(event, *point);
+    if (!display_.Allows("mouse", fields)) {
+      return false;
+    }
+    send_.Run("mouse", std::move(fields));
     return true;
   }
 
+  bool CancelDrag() {
+    return display_.CancelDrag([this] {
+      // Never synthesize an activating mouseup to clean up lost capture.
+      ClearPage();
+      send_.Run("reset", {});
+    });
+  }
+
   bool OnMousePressed(const ui::MouseEvent& event) override {
+    // RootView gives a chord only one release callback.
+    if (CancelDrag()) {
+      return true;
+    }
     if (!Mouse(event, false)) {
       return false;
     }
     RequestFocus();
-    dragging_ = true;
+    display_.Press();
     return true;
   }
   void OnMouseMoved(const ui::MouseEvent& event) override {
     Mouse(event, false);
   }
   bool OnMouseDragged(const ui::MouseEvent& event) override {
-    return dragging_ && Mouse(event, true);
+    return display_.dragging() && Mouse(event, true);
   }
   void OnMouseReleased(const ui::MouseEvent& event) override {
-    if (dragging_) {
+    if (display_.EndDrag()) {
       Mouse(event, true);
-      dragging_ = false;
     }
   }
-  void OnMouseCaptureLost() override { dragging_ = false; }
+  void OnMouseCaptureLost() override { CancelDrag(); }
   bool OnMouseWheel(const ui::MouseWheelEvent& event) override {
     // RootView dispatches the original wheel event in root coordinates.
     auto location = ConvertPointToTarget(GetWidget()->GetRootView(), this,
                                          event.location());
     auto point = ViewportPoint(viewport_, GetImageBounds(), location, false);
-    if (!point || !controlled_) {
+    if (!point || !controlled_ || !presented()) {
       return false;
+    }
+    if (event.IsAnyButton() || (event.flags() & ui::EF_SCROLL_BY_PAGE)) {
+      StopPreview();
     }
     send_.Run("wheel", WheelFields(event, *point));
     return true;
   }
 
   bool CanUseClipboard() const {
-    return controlled_ && !viewport_.IsEmpty() && HasFocus() &&
+    return controlled_ && display_.Allows("paste", {}) && HasFocus() &&
            GetWidget()->IsActive();
   }
   void CancelClipboard() {
@@ -347,7 +408,10 @@ class PageView final : public views::ImageView {
     weak_.InvalidateWeakPtrs();
   }
   void OnBlur() override {
-    CancelClipboard();
+    display_.Blur([this](base::DictValue fields) {
+      send_.Run("key", std::move(fields));
+    });
+    StopPreview();
     ImageView::OnBlur();
   }
   void Paste(std::u16string text) {
@@ -365,23 +429,17 @@ class PageView final : public views::ImageView {
     if (!controlled_ || viewport_.IsEmpty() || !HasFocus()) {
       return false;
     }
-    if (event.type() == ui::EventType::kKeyReleased) {
-      if (held_keys_.erase(event.code())) {
-        send_.Run("key", KeyFields(event));
+    auto code = event.key_code();
+    if (event.type() == ui::EventType::kKeyReleased || !event.IsControlDown() ||
+        event.IsAltDown() || event.IsShiftDown() ||
+        (code != ui::VKEY_C && code != ui::VKEY_X && code != ui::VKEY_V)) {
+      auto fields = KeyFields(event);
+      if (display_.Key(fields, event.is_repeat())) {
+        send_.Run("key", std::move(fields));
       }
       return true;
     }
-    if (event.is_repeat() && !held_keys_.contains(event.code())) {
-      return true;
-    }
-    auto code = event.key_code();
-    if (!event.IsControlDown() || event.IsAltDown() || event.IsShiftDown() ||
-        (code != ui::VKEY_C && code != ui::VKEY_X && code != ui::VKEY_V)) {
-      held_keys_.insert(event.code());
-      send_.Run("key", KeyFields(event));
-      return true;
-    }
-    if (!CanUseClipboard()) {
+    if (event.is_repeat() || !CanUseClipboard()) {
       return true;
     }
     CancelClipboard();
@@ -402,11 +460,7 @@ class PageView final : public views::ImageView {
   int next_intent_ = 0;
   int copy_intent_ = 0;
   gfx::Size viewport_;
-  gfx::Size requested_;
-  std::set<ui::DomCode> held_keys_;
-  bool dragging_ = false;
-  int presented_ = 0;
-  std::optional<int> pending_commit_;
+  Presentation display_;
   base::WeakPtrFactory<PageView> weak_{this};
 };
 
@@ -449,6 +503,7 @@ class Picker final : public views::View,
   void Present(Update update);
   void ShowState(BrowserState state);
   void Send(std::string_view op, base::DictValue fields = {});
+  bool Queue(Command command, bool move);
   void WriteNext();
   void Sent(SessionStatus status);
   void Navigate(std::string_view op);
@@ -504,7 +559,7 @@ class Picker final : public views::View,
   scoped_refptr<base::SingleThreadTaskRunner> reader_;
   scoped_refptr<base::SequencedTaskRunner> writer_;
   scoped_refptr<Connection> connection_;
-  std::deque<std::string> pending_;
+  std::deque<Command> pending_;
   bool writing_ = false;
   bool last_move_ = false;
   base::WeakPtrFactory<Picker> weak_{this};
@@ -752,7 +807,6 @@ bool Picker::AcceleratorPressed(const ui::Accelerator& accelerator) {
     address_->RequestFocus();
     address_->SelectAll(false);
   } else if (accelerator.IsShiftDown()) {
-    connection_->ResetView(state_.view);
     page_->ClearPage();
     status_->SetText(u"Waiting for fresh page…");
     Send("reset");
@@ -795,9 +849,30 @@ void Picker::Send(std::string_view op, base::DictValue fields) {
   if (!connection_ || !writer_) {
     return;
   }
-  if (op == "mouse" || op == "wheel" || op == "key" || op == "copy" ||
-      op == "cut" || op == "paste") {
+  if (op == "wheel") {
+    page_->Wheel(state_, std::move(fields), [this](Command command) {
+      return Queue(std::move(command), false);
+    });
+    return;
+  }
+  if (op == "mouse" || op == "key" || op == "copy" || op == "cut" ||
+      op == "paste") {
     fields.Set("presented", page_->presented());
+  }
+  if (op == "audioAck" || op == "imageAck") {
+    auto done = base::BindOnce(
+        [](base::WeakPtr<Picker> picker, SessionStatus status) {
+          if (picker && status != SessionStatus::kOk) {
+            picker->Retry();
+          }
+        },
+        weak_.GetWeakPtr());
+    if (!PostCredit(*writer_, state_, op,
+                    base::BindOnce(&Connection::Send, connection_),
+                    std::move(done))) {
+      Retry();
+    }
+    return;
   }
   auto* type = fields.FindString("type");
   if ((op == "mouse" || op == "key") && type && *type == "down") {
@@ -809,24 +884,14 @@ void Picker::Send(std::string_view op, base::DictValue fields) {
     status_->SetText(u"Command unavailable or text too large.");
     return;
   }
-  if (op == "audioAck") {
-    // Already bounded by remote credits. Survive a view/claim change that
-    // discards pending user input, or the next controller can lose credit.
-    writer_->PostTaskAndReplyWithResult(
-        FROM_HERE,
-        base::BindOnce(&Connection::Send, connection_, std::move(*json)),
-        base::BindOnce(
-            [](base::WeakPtr<Picker> picker, SessionStatus status) {
-              if (picker && status != SessionStatus::kOk) {
-                picker->Retry();
-              }
-            },
-            weak_.GetWeakPtr()));
-    return;
-  }
   if (op == "reset" || op == "selectTab" || op == "navigate" ||
       op == "closeTab" || op == "newTab" || op == "destroySession" ||
       op == "reload" || op == "back" || op == "forward") {
+    if (op == "selectTab" || op == "newTab") {
+      page_->StopPreview();
+    } else {
+      page_->CancelInput();
+    }
     if (op != "reset") {
       ClearFile();
     }
@@ -834,33 +899,44 @@ void Picker::Send(std::string_view op, base::DictValue fields) {
     audio_.Stop();
   }
   if (op == "reset") {
+    connection_->ResetView(state_.view);
     fprintf(stderr, "gallium request snapshot\n");
   }
+  if (op == "resize" || op == "takeover") {
+    page_->CancelInput();
+  }
+  Queue({std::move(*json), {}, op == "reset" ? state_.view : 0}, move);
+}
+
+bool Picker::Queue(Command command, bool move) {
   // Collapse only adjacent moves. Never drop a release or replay queued input.
   if (move && last_move_ && !pending_.empty()) {
-    pending_.back() = std::move(*json);
-    return;
+    pending_.back() = std::move(command);
+    return true;
   }
   if (pending_.size() >= 128) {
     Retry();
-    return;
+    return false;
   }
-  pending_.push_back(std::move(*json));
+  pending_.push_back(std::move(command));
   last_move_ = move;
   WriteNext();
+  return writing_;
 }
 
 void Picker::WriteNext() {
   if (writing_ || pending_.empty()) {
     return;
   }
-  writing_ = true;
-  writer_->PostTaskAndReplyWithResult(
+  writing_ = writer_->PostTaskAndReplyWithResult(
       FROM_HERE,
       base::BindOnce(&Connection::Send, connection_,
                      std::move(pending_.front())),
       base::BindOnce(&Picker::Sent, weak_.GetWeakPtr()));
   pending_.pop_front();
+  if (!writing_) {
+    Retry();
+  }
 }
 
 void Picker::Sent(SessionStatus status) {
@@ -943,6 +1019,7 @@ void Picker::ShowState(BrowserState state) {
   retry_.Reset();
   return_->SetVisible(false);
   status_->SetMultiLine(false);
+  new_tab_->SetEnabled(state.tabs.size() < kMaxTabs);
   // Views selects the first tab automatically. Keep every real tab clickable.
   if (!state.view && !state.tabs.empty()) {
     state.tabs.insert(state.tabs.begin(), Tab{0, "Choose a tab"});
@@ -955,11 +1032,15 @@ void Picker::ShowState(BrowserState state) {
   if (authority_changed) {
     video_layer_ = 0;
     audio_.Stop();
-    pending_.clear();
+    DiscardInput(pending_, changed ? 0 : state.view);
+    last_move_ = false;
   }
-  if (changed) {
+  if (changed || (authority_changed && state.claim)) {
     page_->ClearPage();
     render_status_ = u"Waiting for page…";
+  } else if (authority_changed || state.url != state_.url ||
+             (state.loading && !state_.loading)) {
+    page_->StopPreview(/*invalidate=*/true);
   }
   tabs_->set_listener(nullptr);
   tabs_->SetVisible(!state.tabs.empty());
@@ -982,7 +1063,6 @@ void Picker::ShowState(BrowserState state) {
   GetWidget()->widget_delegate()->SetTitle(
       u"Gallium — " +
       (state.view ? base::UTF8ToUTF16(state.title) : selected_));
-  new_tab_->SetEnabled(true);
   bool observer = state.view && !state.claim;
   close_tab_->SetVisible(!observer);
   close_tab_->SetEnabled(state.claim != 0);
@@ -1204,7 +1284,11 @@ void Picker::Present(Update update) {
       } else {
         render_status_ = result->pending_images ? u"Loading images…" : u"";
       }
-      page_->ShowPage(*result);
+      if (!connection_->ResetPending(state_.view) &&
+          !page_->ShowPage(state_, *result)) {
+        Close(u"Invalid page identity — connection closed.");
+        return;
+      }
     } else {
       page_->ClearPage();
       switch (result.error()) {

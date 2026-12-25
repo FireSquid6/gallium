@@ -64,7 +64,9 @@ TEST(BrowserTest, ScrollRequiresMatchingControllerViewAndClaim) {
       R"({"view":1,"commit":4,"base":3,"width":40,"height":30,
     "scroll":{"epoch":8,"claim":14,"window":8,"ack":2,"movers":[2],
               "y":0,"max":100,"lo":0,"hi":60},"layers":[],"assets":{}})";
-  ASSERT_TRUE(std::get<PageResult>(stream.Apply(delta)).has_value());
+  // This receiver has not sent any sequenced commands.
+  EXPECT_EQ(std::get<PageResult>(stream.Apply(delta)).error(),
+            PageError::kInvalid);
   EXPECT_EQ(
       std::get<PageResult>(
           stream.Apply(R"({"view":1,"commit":5,"base":4,"width":40,"height":30,

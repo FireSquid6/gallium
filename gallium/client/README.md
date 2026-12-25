@@ -40,6 +40,28 @@ reset. Unsupported content clears the page but keeps reading, while invalid
 data and connection loss clear the page and terminate the stream.
 See the [M4 fixture](../fixtures/m4/README.md) for browsing checks.
 
+### Controller scroll preview
+
+For a [certified root picture](../protocol/README.md) the reader also paints
+one immutable local strip (up to 24 MiB) and reuses it across position-only
+updates. A queued unmodified vertical wheel on the idle focused page may
+immediately show a viewport subset. The client signals low margin in the
+direction of travel. Chromium still receives the original wheel once and
+determines the actual offset, coverage and refill. There is no scroll command
+replay. Observers, nested, sticky, fixed, handler-driven or otherwise
+uncertified pages stay authoritative. A miss, unsafe hard-edge rounding,
+allocation pressure or exhausted command/baseline budget uses ordinary wheel
+routing. Ordinary wheels have no settlement ACK, so each reserves one
+baseline slot until the next lease. After 16, that lease stays ordinary.
+No wheel is sent before the first authoritative paint of a new viewport.
+
+`gallium preview presented=N y=Y` logs a Views preview submission against
+an earlier real paint, not a new server commit. New content actions wait for
+outstanding wheel acknowledgements and exact authoritative paint; ignored
+clicks are not replayed. The reader always rasterizes the normal viewport
+independently. During preview only, antialias rounding can differ at clipped
+path edges. See [R4 evidence](../../GALLIUM_SCROLL_R4.md) for bounds and tests.
+
 After selection, the window retains an opaque reconnect ID in memory only.
 On link loss it shows **Offline**, drops queued commands, held input, clipboard
 intents and the render baseline, and retries the same SSH destination after

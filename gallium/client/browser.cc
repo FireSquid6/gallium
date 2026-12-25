@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "base/base64.h"
+#include "base/functional/bind.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/strings/string_util.h"
@@ -20,7 +21,6 @@ namespace gallium {
 namespace {
 
 constexpr size_t kTitleLimit = 4096;
-constexpr size_t kMaxTabs = 32;
 
 bool ValidText(const std::string* text, size_t limit) {
   return text && text->size() <= limit && !text->contains('\0') &&
@@ -93,10 +93,86 @@ void ReconnectTimer::Reset() {
   delay_ = base::Seconds(1);
 }
 
+void DiscardInput(std::deque<Command>& pending, int view) {
+  auto reset = std::ranges::find(pending, view, &Command::reset_view);
+  if (!view || reset == pending.end()) {
+    pending.clear();
+    return;
+  }
+  Command keep = std::move(*reset);
+  pending.clear();
+  pending.push_back(std::move(keep));
+}
+
+bool PostCredit(base::SequencedTaskRunner& writer,
+                const BrowserState& state,
+                std::string_view op,
+                base::OnceCallback<SessionStatus(Command)> send,
+                base::OnceCallback<void(SessionStatus)> done) {
+  auto json = EncodeCommand(state, op);
+  return json && writer.PostTaskAndReplyWithResult(
+                     FROM_HERE,
+                     base::BindOnce(std::move(send), Command{std::move(*json)}),
+                     std::move(done));
+}
+
 BrowserStream::BrowserStream() = default;
 BrowserStream::~BrowserStream() = default;
 
+SessionStatus BrowserStream::Write(SessionClient& client,
+                                   const Command& command) {
+  if (!command.wheel.seq) {
+    return client.SendCommand(command.json);
+  }
+  {
+    base::AutoLock lock(wheel_lock_);
+    started_ = command.wheel;
+  }
+  auto status = client.SendCommand(command.json);
+  base::AutoLock lock(wheel_lock_);
+  if (status == SessionStatus::kOk) {
+    sent_ = command.wheel;
+  } else {
+    failed_ = true;
+  }
+  completed_.Signal();
+  return status;
+}
+
+WheelStamp BrowserStream::AtReceipt() {
+  base::AutoLock lock(wheel_lock_);
+  return started_;
+}
+
+bool BrowserStream::Sent(int epoch, int ack) {
+  base::AutoLock lock(wheel_lock_);
+  // The peer can read the body before send() returns. Wait only for that
+  // particular write, never for a subsequent one or a UI completion callback.
+  while (!failed_ && started_.epoch == epoch && started_.seq == ack &&
+         (sent_.epoch != epoch || sent_.seq < ack)) {
+    completed_.Wait();
+  }
+  return sent_.epoch == epoch && sent_.seq >= ack;
+}
+
+Update BrowserStream::Read(SessionClient& client, int reset_view) {
+  // Freeze the upper bound at readability, before any frame bytes are read.
+  const auto started = AtReceipt();
+  auto json = client.ReadSnapshot();
+  if (!json.has_value()) {
+    return base::unexpected(json.error() == SessionStatus::kDisconnected
+                                ? PageError::kOffline
+                                : PageError::kInvalid);
+  }
+  Reset(reset_view);
+  return Decode(*json, started);
+}
+
 Update BrowserStream::Apply(std::string_view json) {
+  return Decode(json, AtReceipt());
+}
+
+Update BrowserStream::Decode(std::string_view json, WheelStamp started) {
   constexpr auto invalid = base::unexpected(PageError::kInvalid);
   if (json.size() > kMaxSnapshotBytes) {
     return invalid;
@@ -119,10 +195,19 @@ Update BrowserStream::Apply(std::string_view json) {
     if (view_ != view) {
       return invalid;
     }
+    if (resetting_ && root->FindInt("base").value_or(0) > 0) {
+      return base::unexpected(PageError::kWaiting);
+    }
+    resetting_ = false;
     if (const auto* grant = root->FindDict("scroll")) {
       const int epoch = grant->FindInt("epoch").value_or(0);
       if (!claim_ || grant->FindInt("claim") != claim_ ||
           epoch <= retired_epoch_) {
+        return invalid;
+      }
+      const int ack = grant->FindInt("ack").value_or(0);
+      if (ack > 0 &&
+          (epoch != started.epoch || ack > started.seq || !Sent(epoch, ack))) {
         return invalid;
       }
       highest_epoch_ = std::max(highest_epoch_, epoch);
@@ -130,7 +215,14 @@ Update BrowserStream::Apply(std::string_view json) {
       retired_epoch_ = highest_epoch_;
     }
     root->Remove("view");
-    return render_->ApplyParsed(std::move(*root), json.size());
+    auto page = render_->ApplyParsed(std::move(*root), json.size());
+    if (page.has_value()) {
+      page->view = view_;
+      page->claim = claim_;
+    } else if (page.error() == PageError::kNeedReset) {
+      Reset(view_);
+    }
+    return page;
   }
   if (kind && *kind == "audio") {
     const auto* pcm = root->FindString("pcm");
@@ -155,6 +247,10 @@ Update BrowserStream::Apply(std::string_view json) {
     auto page = render_->Images(root->FindInt("commit").value_or(0), *chunks);
     if (page && !page->has_value()) {
       return invalid;
+    }
+    if (page) {
+      (*page)->view = view_;
+      (*page)->claim = claim_;
     }
     return ImageProgress{std::move(page)};
   }
@@ -214,6 +310,7 @@ Update BrowserStream::Apply(std::string_view json) {
   claim_ = state->claim;
   if (view != view_) {
     view_ = view;
+    resetting_ = false;
     render_ = view ? std::make_unique<RenderStream>() : nullptr;
   }
   return std::move(*state);
@@ -222,6 +319,7 @@ Update BrowserStream::Apply(std::string_view json) {
 void BrowserStream::Reset(int view) {
   if (view && view == view_) {
     retired_epoch_ = highest_epoch_;
+    resetting_ = true;
     render_->Reset();
   }
 }

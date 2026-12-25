@@ -264,7 +264,15 @@ bool RetireWheels(std::deque<Dict>& commands) {
   return active;
 }
 
-bool WheelFence::Accept(const ScrollGrant& grant, const Dict& command) {
+bool WheelFence::Accept(const ScrollGrant& grant,
+                        const Dict& command,
+                        bool idle,
+                        size_t earlier) {
+  // An earlier mouse-up can still be awaiting its hit test. Start rechecks
+  // actual holds at the head of the ordered queue before injection.
+  if (!idle && !earlier) {
+    return false;
+  }
   const int dy = command.FindInt("dy").value_or(0);
   const int ahead = command.FindInt("ahead").value_or(0);
   if (command.size() != 12u + command.contains("ahead") ||
@@ -281,8 +289,9 @@ bool WheelFence::Accept(const ScrollGrant& grant, const Dict& command) {
   return true;
 }
 
-bool WheelFence::Start(uint64_t token, int seq) {
-  if (phase != Phase::kIdle || !token || ack >= accepted || seq != ack + 1) {
+bool WheelFence::Start(uint64_t token, int seq, bool idle) {
+  if (!idle || phase != Phase::kIdle || !token || ack >= accepted ||
+      seq != ack + 1) {
     return false;
   }
   tag = token;

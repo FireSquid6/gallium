@@ -5,6 +5,7 @@
 #ifndef GALLIUM_CLIENT_BROWSER_H_
 #define GALLIUM_CLIENT_BROWSER_H_
 
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -12,13 +13,19 @@
 #include <variant>
 #include <vector>
 
+#include "base/functional/callback_forward.h"
+#include "base/synchronization/condition_variable.h"
+#include "base/synchronization/lock.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/timer/timer.h"
 #include "base/values.h"
 #include "gallium/client/snapshot.h"
+#include "gallium/protocol/session.h"
 #include "ui/gfx/geometry/rect.h"
 
 namespace gallium {
 
+inline constexpr size_t kMaxTabs = 32;
 inline constexpr size_t kUrlLimit = 16 * 1024;
 inline constexpr size_t kClipboardLimit = 64 * 1024;
 
@@ -83,16 +90,49 @@ using Update = std::variant<BrowserState,
                             ImageProgress,
                             SessionDestroyed>;
 
+struct WheelStamp {
+  int epoch = 0;
+  int seq = 0;
+};
+
+struct Command {
+  std::string json;
+  WheelStamp wheel = {};
+  int reset_view = 0;
+};
+
+// Only an unsent claim-free reset may survive a same-view control change.
+void DiscardInput(std::deque<Command>& pending, int view);
+
+// Independent of the cancellable user queue, but ordered on the same writer.
+bool PostCredit(base::SequencedTaskRunner& writer,
+                const BrowserState& state,
+                std::string_view op,
+                base::OnceCallback<SessionStatus(Command)> send,
+                base::OnceCallback<void(SessionStatus)> done);
+
 // The selected view owns the only live render baseline.
 class BrowserStream {
  public:
   BrowserStream();
   ~BrowserStream();
 
+  // Only Write runs on the writer sequence, never the UI or reader.
+  SessionStatus Write(SessionClient& client, const Command& command);
+  Update Read(SessionClient& client, int reset_view);
   Update Apply(std::string_view json);
   void Reset(int view);
 
  private:
+  Update Decode(std::string_view json, WheelStamp started);
+  WheelStamp AtReceipt();
+  bool Sent(int epoch, int ack);
+  base::Lock wheel_lock_;
+  base::ConditionVariable completed_{&wheel_lock_};
+  WheelStamp started_ GUARDED_BY(wheel_lock_);
+  WheelStamp sent_ GUARDED_BY(wheel_lock_);
+  bool failed_ GUARDED_BY(wheel_lock_) = false;
+  bool resetting_ = false;
   int view_ = 0;
   int claim_ = 0;
   int highest_epoch_ = 0;

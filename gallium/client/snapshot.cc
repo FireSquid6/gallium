@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -19,6 +20,7 @@
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/memory/raw_ref.h"
+#include "base/process/memory.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/values.h"
@@ -763,6 +765,58 @@ bool ValidatePaint(const base::DictValue& state, size_t bytes, bool composed) {
          bytes <= kMaxSnapshotBytes - 64 + replay.static_bodies;
 }
 
+namespace {
+
+// Charge the pixel ref, not the cache entry: Views or a submitted subset may
+// still own the old strip during replacement, even across a reconnect.
+std::atomic<int> live_strips{0};
+
+bool AllocateStrip(int width, int height, SkBitmap& strip) {
+  if (++live_strips > 2) {
+    --live_strips;
+    return false;
+  }
+  const auto info = SkImageInfo::MakeN32Premul(width, height);
+  void* pixels = nullptr;
+  if (!base::UncheckedMalloc(info.computeMinByteSize(), &pixels)) {
+    --live_strips;
+    return false;
+  }
+  return strip.installPixels(
+      info, pixels, info.minRowBytes(),
+      [](void* data, void*) {
+        base::UncheckedFree(data);
+        --live_strips;
+      },
+      nullptr);
+}
+
+// A different integer origin can still change float rounding at a hard edge
+// (e.g. 600 + 0.49998f). Keep translations and rect/clip edges on a grid
+// exactly representable even at three times the decoder's coordinate bound.
+bool StableEdges(const base::ListValue& ops) {
+  for (const auto& item : ops) {
+    const auto& op = item.GetList();
+    if (op[0] != "matrix" && op[0] != "rect" && op[0] != "clip") {
+      continue;
+    }
+    const bool matrix = op[0] == "matrix";
+    if (matrix && (op[1].GetDouble() != 1 || op[2].GetDouble() ||
+                   op[3].GetDouble() || op[4].GetDouble() != 1)) {
+      return false;
+    }
+    for (size_t index = matrix ? 5 : 1; index < (matrix ? 7u : 5u); ++index) {
+      const double scaled = op[index].GetDouble() * 16;
+      if (std::trunc(scaled) != scaled) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
 struct RenderStream::State {
   int video_layer = 0;
   int width = 0;
@@ -771,6 +825,41 @@ struct RenderStream::State {
   std::map<int, Layer> layers;
   Assets assets;
   std::optional<ScrollGrant> scroll;
+  SkBitmap strip;
+
+  // ScrollLayer has proven that the last backdrop is uniform and opaque.
+  // Only the mover's outer viewport clip and integer origin change.
+  SkBitmap RasterStrip() {
+    const auto& band = scroll->band;
+    const auto& mover = layers.at(band.mover);
+    SkBitmap bitmap;
+    if (!StableEdges(mover.ops) ||
+        !AllocateStrip(width, band.hi - band.lo, bitmap)) {
+      return {};
+    }
+    const auto& backdrop = layers.at(order[order.size() - 2]);
+    auto geometry = mover.geometry;
+    geometry[3] = bitmap.height();
+    geometry[9] = -band.lo;
+    SkPaint paint;
+    if (!Color(backdrop.ops.front().GetList()[5], paint)) {
+      return {};
+    }
+    {
+      SkCanvas canvas(bitmap);
+      canvas.clear(paint.getColor());
+      const base::DictValue empty;
+      Replay replay{raw_ref(assets), raw_ref(empty), {}};
+      bool ok = Layer::Paint(canvas, replay, geometry, mover.ops);
+      // Resolve moves path assets; restore even on optional replay failure.
+      assets.merge(replay.used);
+      if (!ok) {
+        return {};
+      }
+    }
+    bitmap.setImmutable();
+    return bitmap;
+  }
 
   bool Update(base::ListValue* ids, base::ListValue& changes) {
     if (ids) {
@@ -905,7 +994,8 @@ PageResult RenderStream::ApplyParsed(base::DictValue root, size_t bytes) {
     auto prior = *state->scroll;
     prior.band.y = grant->band.y;
     if (grant->claim != prior.claim || grant->ack < prior.ack ||
-        grant->window < prior.window || state->width != width ||
+        grant->window < prior.window || grant->band.max != prior.band.max ||
+        grant->band.mover != prior.band.mover || state->width != width ||
         state->height != height ||
         (grant->window == prior.window &&
          (order || !assets->empty() || grant->band != prior.band ||
@@ -919,6 +1009,10 @@ PageResult RenderStream::ApplyParsed(base::DictValue root, size_t bytes) {
   }
   if (grant) {
     last_epoch_ = grant->epoch;
+  }
+  if (!grant || !state->scroll || grant->epoch != state->scroll->epoch ||
+      grant->window != state->scroll->window) {
+    state->strip.reset();
   }
   state->scroll = grant;
   state->video_layer = video;
@@ -1024,6 +1118,9 @@ PageResult RenderStream::Raster(std::unique_ptr<State> state,
     return invalid;
   }
   state->assets = std::move(replay.used);
+  if (state->scroll && state->strip.isNull()) {
+    state->strip = state->RasterStrip();
+  }
   fprintf(stderr,
           "gallium raster commit=%d bytes=%zu base=%d changes=%zu layers=%zu "
           "new_assets=%zu cached=%zu\n",
@@ -1035,7 +1132,7 @@ PageResult RenderStream::Raster(std::unique_ptr<State> state,
   return Page{
       last_commit_,           std::move(bitmap),     replay.protected_images,
       replay.missing_content, replay.pending_images, state_->video_layer,
-      state_->scroll};
+      state_->scroll,         state_->strip};
 }
 
 }  // namespace gallium

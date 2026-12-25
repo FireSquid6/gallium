@@ -36,16 +36,16 @@ source_set("snapshot") {
     "browser.h",
     "local_file.cc",
     "local_file.h",
+    "preview.cc",
+    "preview.h",
   ]
   public_deps = [
     ":paint",
     "//base",
+    "//gallium/protocol",
     "//ui/gfx/geometry",
   ]
-  deps = [
-    "//gallium/protocol",
-    "//url",
-  ]
+  deps = [ "//url" ]
 }
 
 executable("gallium_client") {
@@ -104,8 +104,12 @@ executable("gallium_client") {
 }
 
 test("gallium_client_unittests") {
+  public = []
   sources = [
+    "../server/compose.cc",
+    "../server/compose.h",
     "browser_unittest.cc",
+    "preview_unittest.cc",
     "snapshot_unittest.cc",
     "ssh_command_unittest.cc",
   ]
@@ -116,7 +120,11 @@ test("gallium_client_unittests") {
     "//base",
     "//base/test:run_all_unittests",
     "//base/test:test_support",
+    "//components/viz/common",
     "//crypto",
+    "//gallium/protocol",
     "//testing/gtest",
+    "//ui/gfx/geometry",
+    "//ui/gfx/geometry:geometry_skia",
   ]
 }
