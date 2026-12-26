@@ -176,6 +176,12 @@ class CC_PAINT_EXPORT CorePaintFlags {
   ALWAYS_INLINE void setUseDarkModeForImage(bool use_dark_mode_for_image) {
     bitfields_.use_dark_mode_for_image_ = use_dark_mode_for_image;
   }
+  ALWAYS_INLINE bool isDirectResourceImage() const {
+    return bitfields_.is_direct_resource_image_;
+  }
+  ALWAYS_INLINE void setDirectResourceImage(bool value) {
+    bitfields_.is_direct_resource_image_ = value;
+  }
   ALWAYS_INLINE SkScalar getStrokeWidth() const { return width_; }
   ALWAYS_INLINE void setStrokeWidth(SkScalar width) { width_ = width; }
   enum Cap {
@@ -231,6 +237,7 @@ class CC_PAINT_EXPORT CorePaintFlags {
     uint32_t use_dark_mode_for_image_ : 1;
     // Whether the arc should be drawn as a closed path.
     uint32_t is_arc_closed_ : 1;
+    uint32_t is_direct_resource_image_ : 1;
   };
 
   union {

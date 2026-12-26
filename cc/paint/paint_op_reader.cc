@@ -398,6 +398,7 @@ void PaintOpReader::Read(PaintFlags* flags) {
   Read(&flags->miter_limit_);
 
   ReadSimple(&flags->bitfields_uint_);
+  flags->setDirectResourceImage(false);
   ReadSimple(&flags->targeted_hdr_headroom_);
 
   Read(&flags->path_effect_);

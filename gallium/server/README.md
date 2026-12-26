@@ -236,11 +236,31 @@ clips and child transforms stay in surface space. Paint groups support exact RGB
 and [SVG luminance masks](../fixtures/m8/luma.html) (a unit-opacity SrcOver
 luma layer inside DstIn), not arbitrary filters. Plain SrcOver paths outside
 masks can use the same bounded linear and single-center radial gradients as
-ovals. Rectangular fills preserve local affine, draw alpha and antialiasing;
+ovals. A gradient whose matrix is only out of range by a common scale, such as
+SVG bounding-box units on a large shape, is sent with that scale moved into its
+points and radius. Gradient strokes on paths and ovals are sent as their filled
+outline; hairlines are refused. A static image over the 1 MiB per-draw cap is
+scaled down to fit it, not dropped; the 2 MiB total still yields placeholders.
+Text shadows reuse the bounded `shadow` command: each blurred layer merges one
+text blob's outlines, while sharp layers stay ordinary glyphs. A glyph without an
+outline, such as a color emoji, gets a `missing-glyph` marker for its shadow.
+Rectangular fills preserve local affine, draw alpha and antialiasing;
 [opaque full-turn sweeps](../fixtures/sweep/README.md) are limited to plain,
 isolated root pictures. A readback-denied static image with no generator
 header can be marked without decoding only with a complete non-lazy,
-non-texture backing, never a record or multipart source. Other compositor
+non-texture backing, never a record or multipart source.
+
+An ordinary cross-origin `<img>` is also readback-denied, although every
+browser displays it. `ImagePainter` therefore marks that one draw
+(`PaintFlags::setDirectResourceImage`) when an HTML image element paints the
+bitmap its own fetch produced. The exporter shows a denied image only for a
+marked draw of a complete, static, non-multipart generator, never as a mask
+source, and otherwise keeps the placeholder. The mark belongs to the draw, not to the
+`PaintImage`; it is cleared on paint-op deserialization and never changes
+`is_read_back_disallowed`, canvas tainting or CORS. Page scripts gain nothing:
+pixels go only to the authenticated viewer. CSS backgrounds, canvas, video,
+animated cross-origin images and cross-origin mask sources remain denied. See the
+[two-origin check](../fixtures/opaque-image/README.md). Other compositor
 masks or surfaces, unsupported paint/shaders, GPU-backed images and generic
 video paint fail visibly, not via a readback. An
 [out-of-process frame](../fixtures/embedded-frame/README.md) can occupy an
@@ -308,7 +328,7 @@ gallium/provision.sh --out "$out" --server me@browser --client workstation \
   `--restart` **loses all live sessions**. Only runtime files are replaced;
   profile, cache, existing unit and drop-ins stay in place. A missing unit
   is installed, not enabled. The server is started even on first install.
-  The script verifies service state, socket ownership/modes and a `gallium/11`
+  The script verifies service state, socket ownership/modes and a `gallium/12`
   hello from the client host. No session is selected or created.
 - `--launch` requests the native picker through the client's existing
   Wayland systemd user environment. It neither injects display credentials

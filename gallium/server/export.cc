@@ -767,7 +767,8 @@ class Encoder {
     // Without a generator header a lazy image could be a paint record.
     // Only a complete static backing needs no decoder metadata to redact.
     const bool generator = image.GetImageHeaderMetadata() != nullptr;
-    if (image.is_read_back_disallowed()) {
+    const bool restricted = image.is_read_back_disallowed();
+    auto redact = [&] {
       VLOG(1) << "gallium protected image generator=" << generator
               << " size=" << image.width() << "x" << image.height();
       return is_static && !image.is_multipart() &&
@@ -775,6 +776,12 @@ class Encoder {
                             image.completion_state() ==
                                 cc::PaintImage::CompletionState::kDone)) &&
              Placeholder("protected-image", dst, alpha, /*allow_opacity=*/true);
+    };
+    if (restricted &&
+        (!draw.flags.isDirectResourceImage() || !generator || !is_static ||
+         image.is_multipart() || mask_depth_ ||
+         image.completion_state() != cc::PaintImage::CompletionState::kDone)) {
+      return redact();
     }
     if (!generator) {
       return false;
@@ -800,19 +807,50 @@ class Encoder {
     const bool deferred = is_static && !mask_depth_;
     size_t& used = deferred ? static_draw_bytes_ : image_bytes_;
     const size_t limit = deferred ? kStaticDrawBytes : kMaxImageBytes;
+    const auto source = info;
+    if (deferred && source.computeMinByteSize() > kMaxImageBytes) {
+      const float scale = std::sqrt(static_cast<float>(kMaxImageBytes) /
+                                    source.computeMinByteSize());
+      info = info.makeWH(std::max(1, static_cast<int>(info.width() * scale)),
+                         std::max(1, static_cast<int>(info.height() * scale)));
+      src = SkRect::MakeLTRB(src.left() * info.width() / source.width(),
+                             src.top() * info.height() / source.height(),
+                             src.right() * info.width() / source.width(),
+                             src.bottom() * info.height() / source.height());
+      if (!src.intersect(SkRect::Make(info.dimensions()))) {
+        return false;
+      }
+    }
     if (info.computeMinByteSize() > kMaxImageBytes ||
         info.computeMinByteSize() > limit - used) {
       LOG(INFO) << "gallium image byte budget used=" << used
                 << " size=" << image.width() << "x" << image.height();
+      if (restricted && layer_depth_) {
+        return redact();
+      }
       return is_static && Placeholder("budget-image", dst, alpha);
     }
     used += info.computeMinByteSize();
-    std::vector<uint8_t> pixels(info.computeMinByteSize());
-    SkPixmap pixmap(info, pixels.data(), info.minRowBytes());
+    std::vector<uint8_t> pixels(source.computeMinByteSize());
+    SkPixmap pixmap(source, pixels.data(), source.minRowBytes());
     if (!image.Decode(pixmap, frame, cc::AuxImage::kDefault,
                       cc::PaintImage::kDefaultGeneratorClientId)) {
+      if (restricted) {
+        return redact();
+      }
       LOG(ERROR) << "gallium unsupported image decode";
       return false;
+    }
+    if (info != source) {
+      std::vector<uint8_t> scaled(info.computeMinByteSize());
+      SkPixmap target(info, scaled.data(), info.minRowBytes());
+      if (!pixmap.scalePixels(target,
+                              {SkFilterMode::kLinear, SkMipmapMode::kLinear})) {
+        LOG(ERROR) << "gallium unsupported image scale";
+        return false;
+      }
+      pixels.swap(scaled);
+      pixmap = target;
     }
     if (!pixmap.computeIsOpaque()) {
       std::vector<uint8_t> rgba(pixels.size());
@@ -1047,7 +1085,7 @@ class Encoder {
   bool Glyph(const SkFont& font,
              SkGlyphID glyph,
              SkPoint origin,
-             const cc::PaintFlags& flags) {
+             SkColor color) {
     auto outline = outlines_.find(glyph);
     if (outline != outlines_.end()) {
       verbs_ += outline->second.verbs;
@@ -1057,13 +1095,13 @@ class Encoder {
     } else {
       auto path = font.getPath(glyph);
       if (!path) {
-        if (flags.getAlphaf() == 1 && BitmapGlyph(font, glyph, origin)) {
+        const float alpha = SkColor4f::FromColor(color).fA;
+        if (alpha == 1 && BitmapGlyph(font, glyph, origin)) {
           return true;
         }
         const auto bounds = font.getBounds(glyph, nullptr);
         return bounds.isEmpty() ||
-               Placeholder("missing-glyph", bounds.makeOffset(origin),
-                           flags.getAlphaf());
+               Placeholder("missing-glyph", bounds.makeOffset(origin), alpha);
       }
       if (path->isEmpty()) {
         return true;
@@ -1076,16 +1114,40 @@ class Encoder {
       Outline asset{std::move(id), verbs_ - before};
       outline = outlines_.emplace(glyph, std::move(asset)).first;
     }
-    ops_.Append(Command("path", origin.x(), origin.y(), Color(flags.getColor()),
+    ops_.Append(Command("path", origin.x(), origin.y(), Color(color),
                         outline->second.id));
     return true;
   }
 
-  template <typename Text>
-  bool Glyphs(const Text& text) {
+  template <typename Op>
+  bool Text(const Op& text) {
     if (!text.blob) {
       return false;
     }
+    if (!text.flags.getLooper()) {
+      return Glyphs(text, SkPoint(), text.flags.getColor());
+    }
+    return Loop(text.flags, [&](const SkMatrix& matrix, SkColor color,
+                                float sigma, bool shadow) {
+      const SkPoint offset(matrix.getTranslateX(), matrix.getTranslateY());
+      if (sigma == 0) {
+        return Glyphs(text, offset, color, shadow);
+      }
+      SkPathBuilder outline;
+      if (!Glyphs(text, offset, color, shadow, &outline)) {
+        return false;
+      }
+      const SkPath path = outline.detach();
+      return path.isEmpty() || Blur(path, color, sigma);
+    });
+  }
+
+  template <typename Op>
+  bool Glyphs(const Op& text,
+              SkPoint offset,
+              SkColor color,
+              bool shadow = false,
+              SkPathBuilder* merged = nullptr) {
     for (SkTextBlobRunIterator run(text.blob.get()); !run.done(); run.next()) {
       const bool horizontal =
           run.positioning() == SkTextBlobRunIterator::kHorizontal_Positioning;
@@ -1108,7 +1170,23 @@ class Encoder {
         SkPoint origin = {text.x + positions[horizontal ? index : index * 2],
                           text.y + (horizontal ? run.offset().y()
                                                : positions[index * 2 + 1])};
-        if (!Glyph(run.font(), ids[index], origin, text.flags)) {
+        origin += offset;
+        if (shadow) {
+          const auto path = run.font().getPath(ids[index]);
+          if (!path) {
+            const auto bounds = run.font().getBounds(ids[index], nullptr);
+            if (!bounds.isEmpty() &&
+                !Placeholder("missing-glyph", bounds.makeOffset(origin), 1)) {
+              return false;
+            }
+            continue;
+          }
+          if (merged) {
+            merged->addPath(*path, origin.x(), origin.y());
+            continue;
+          }
+        }
+        if (!Glyph(run.font(), ids[index], origin, color)) {
           return false;
         }
       }
@@ -1304,6 +1382,20 @@ class Encoder {
         !gradient->colorSpace()->isSRGB()) {
       return false;
     }
+    std::array<float, 6> affine;
+    if (matrix.asAffine(affine.data()) && !ValidGradientMatrix(affine)) {
+      float scale = 0;
+      for (float value : base::span(affine).first<4>()) {
+        scale = std::max(scale, std::abs(value));
+      }
+      if (!(scale > 0 && std::isfinite(scale))) {
+        return false;
+      }
+      matrix.preScale(1 / scale, 1 / scale);
+      info.fPoint[0] *= scale;
+      info.fPoint[1] *= scale;
+      info.fRadius[0] *= scale;
+    }
     base::ListValue command;
     const auto start = info.fPoint[0];
     if (radial && !ValidRadialGradient(start.x(), start.y(), info.fRadius[0])) {
@@ -1334,7 +1426,22 @@ class Encoder {
         base::span(colors).first(count), base::span(positions).first(count));
   }
 
-  bool Shadow(const SkPath& path, const cc::PaintFlags& flags) {
+  bool GradientPath(const SkPath& path, const cc::PaintFlags& flags) {
+    if (flags.getStyle() == cc::PaintFlags::kFill_Style) {
+      return Gradient(path.getBounds(), flags, /*oval=*/false, &path);
+    }
+    SkPath outline;
+    if (!flags.getFillPath(path, &outline)) {
+      return false;
+    }
+    auto fill = flags;
+    fill.setStyle(cc::PaintFlags::kFill_Style);
+    return outline.isEmpty() ||
+           Gradient(outline.getBounds(), fill, /*oval=*/false, &outline);
+  }
+
+  template <typename Draw>
+  bool Loop(const cc::PaintFlags& flags, Draw draw) {
     // Inspect looper offsets and paint without drawing or allocating pixels.
     SkNoDrawCanvas canvas(1, 1);
     bool valid = true;
@@ -1359,17 +1466,27 @@ class Encoder {
             color =
                 paint.getColorFilter()->filterColor4f(color, nullptr, nullptr);
           }
-          auto id = Path(path.makeTransform(state->getTotalMatrix()));
-          if (id.empty()) {
-            LOG(ERROR) << "gallium unsupported shadow path unique="
-                       << unique_verbs_;
-            valid = false;
-            return;
-          }
-          ops_.Append(
-              Command("shadow", id, Color(color.toSkColor()), blur.fSigma));
+          valid = draw(state->getTotalMatrix(), color.toSkColor(), blur.fSigma,
+                       !!paint.getColorFilter());
         });
     return valid;
+  }
+
+  bool Blur(const SkPath& path, SkColor color, float sigma) {
+    auto id = Path(path);
+    if (id.empty()) {
+      LOG(ERROR) << "gallium unsupported shadow path unique=" << unique_verbs_;
+      return false;
+    }
+    ops_.Append(Command("shadow", id, Color(color), sigma));
+    return true;
+  }
+
+  bool Shadow(const SkPath& path, const cc::PaintFlags& flags) {
+    return Loop(flags,
+                [&](const SkMatrix& matrix, SkColor color, float sigma, bool) {
+                  return Blur(path.makeTransform(matrix), color, sigma);
+                });
   }
 
   bool IsInvert(const cc::PaintFlags& flags) {
@@ -1408,6 +1525,8 @@ class Encoder {
       bool shape = op.GetType() == kDrawRect || op.GetType() == kDrawRRect ||
                    op.GetType() == kDrawDRRect || op.GetType() == kDrawPath ||
                    op.GetType() == kDrawLine || op.GetType() == kDrawOval;
+      bool text =
+          op.GetType() == kDrawTextBlob || op.GetType() == kDrawTextSlugs;
       bool mask = flags.getBlendMode() == SkBlendMode::kDstIn &&
                   (op.GetType() == kSaveLayer || shape);
       bool multiply_layer = op.GetType() == kSaveLayer &&
@@ -1416,7 +1535,10 @@ class Encoder {
           (flags.getShader() && op.GetType() != kDrawRect &&
            op.GetType() != kDrawOval && op.GetType() != kDrawPath) ||
           ((flags.getShader() || flags.getLooper()) &&
-           (!shape || flags.getStyle() != cc::PaintFlags::kFill_Style ||
+           ((!shape && !text) ||
+            (flags.getStyle() != cc::PaintFlags::kFill_Style &&
+             !(flags.getShader() &&
+               (op.GetType() == kDrawOval || op.GetType() == kDrawPath))) ||
             flags.getBlendMode() != SkBlendMode::kSrcOver)) ||
           (flags.getColorFilter() &&
            (op.GetType() != kSaveLayer || !dst_in_depth_ ||
@@ -1573,8 +1695,7 @@ class Encoder {
       case kDrawPath: {
         const auto& draw = static_cast<const cc::DrawPathOp&>(op);
         if (draw.flags.getShader()) {
-          return Gradient(draw.path.getBounds(), draw.flags, /*oval=*/false,
-                          &draw.path);
+          return GradientPath(draw.path, draw.flags);
         }
         return Shape(draw.path, draw.flags);
       }
@@ -1596,6 +1717,9 @@ class Encoder {
       case kDrawOval: {
         const auto& draw = static_cast<const cc::DrawOvalOp&>(op);
         if (draw.flags.getShader()) {
+          if (draw.flags.getStyle() != cc::PaintFlags::kFill_Style) {
+            return GradientPath(SkPath::Oval(draw.oval), draw.flags);
+          }
           return Gradient(draw.oval, draw.flags, /*oval=*/true);
         }
         return Shape(SkPath::Oval(draw.oval), draw.flags);
@@ -1628,9 +1752,9 @@ class Encoder {
                      SkCanvas::kFast_SrcRectConstraint);
       }
       case kDrawTextBlob:
-        return Glyphs(static_cast<const cc::DrawTextBlobOp&>(op));
+        return Text(static_cast<const cc::DrawTextBlobOp&>(op));
       case kDrawTextSlugs:
-        return Glyphs(static_cast<const cc::DrawTextSlugsOp&>(op));
+        return Text(static_cast<const cc::DrawTextSlugsOp&>(op));
       default:
         return false;
     }

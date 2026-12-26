@@ -47,7 +47,7 @@ whitespace. At most 128 names; the complete list fits in one frame.
 
 | Request (tab-separated fields) | Reply |
 | --- | --- |
-| `hello`, `gallium/11`, build ID | `ready`, `gallium/11`, same ID; or `incompatible` then close |
+| `hello`, `gallium/12`, build ID | `ready`, `gallium/12`, same ID; or `incompatible` then close |
 | `list` | `names` followed by zero or more name fields |
 | `create`, name | `created`, `exists` or `full` |
 | `select`, name | `selected`, reconnect ID; or `missing` or `full` |
@@ -171,7 +171,13 @@ allowed. `base` names the previous sent commit or is zero for a complete reset.
 Selection starts a new stream. On baseline mismatch or manual reset, discard
 state, request a fresh snapshot and ignore queued deltas until a reset.
 `{"view":V,"commit":N,"error":"unsupported"}` clears the page and baseline; the next
-renderable update must reset. Invalid updates close the connection.
+renderable update must reset. `"error":"waiting"` (protocol 12) does the same
+for a gap the browser expects: a committed document or resized surface that
+has not painted yet. Refused, over-budget or invalid paint, uncertain input
+and renderer loss stay `unsupported`. Only the browser issues `waiting`; the
+same value in a renderer capture is invalid. The server forces a reset after
+either error even if it was coalesced away. Invalid updates close the
+connection.
 
 * Every supported update includes `width` and `height` (integers in 1–2048)
   from the captured viewport. Use these for raster and input coordinates,
@@ -268,7 +274,7 @@ renderable update must reset. Invalid updates close the connection.
   SrcOver oval and path fills outside mask or filtered groups qualify.
 * `["protected-image",x,y,w,h]` and `["budget-image",x,y,w,h]` mark static
   images blocked by readback policy or the per-replay byte cap. No bytes are
-  decoded or transferred for these draws. `["missing-glyph",x,y,w,h]` marks
+  transferred for these draws. `["missing-glyph",x,y,w,h]` marks
   nonempty ink bounds without an outline, at the shaped glyph position.
   Only plain, full-alpha SrcOver draws qualify. Protected images may also
   have a contained source crop or enclosing SrcOver opacity groups, never
@@ -296,7 +302,7 @@ renderable update must reset. Invalid updates close the connection.
   replacement or layer removal clears it.
 * Per replay: 8192 ops, 4096 incoming assets, save depth 64, 32768 unique path verbs, 131072
   expanded verbs, 2 MiB deferred static RGBA plus 1 MiB inline RGBA. Each
-  source is at most 1 MiB and 1024 per axis. Charge the full source on every
+  sent source (the server shrinks larger static images) is at most 1 MiB and 1024 per axis. Charge the full source on every
   draw, including crops and cache hits, even after deferred completion. Up to eight nested groups and 32 Mi pixels of
   cumulative device clips for groups and shadows. Coordinates within ±262144.
 

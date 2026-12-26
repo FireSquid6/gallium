@@ -526,11 +526,13 @@ void GraphicsContext::DrawImage(
     SkBlendMode op,
     RespectImageOrientationEnum should_respect_image_orientation,
     Image::ImageClampingMode clamping_mode,
-    const ImageNodeAnimationInfo* image_node_animation_info) {
+    const ImageNodeAnimationInfo* image_node_animation_info,
+    bool is_direct_resource_image) {
   const gfx::RectF src = src_ptr ? *src_ptr : gfx::RectF(image.Rect());
   cc::PaintFlags image_flags = ImmutableState()->FillFlags();
   image_flags.setBlendMode(op);
   image_flags.setColor(SkColors::kBlack);
+  image_flags.setDirectResourceImage(is_direct_resource_image);
 
   SkSamplingOptions sampling = ComputeSamplingOptions(image, dest, src);
   DarkModeFilter* dark_mode_filter = GetDarkModeFilterForImage(auto_dark_mode);

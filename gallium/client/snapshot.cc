@@ -954,10 +954,11 @@ PageResult RenderStream::ApplyParsed(base::DictValue root, size_t bytes) {
   bool valid_size = width > 0 && width <= kMaxViewportDimension && height > 0 &&
                     height <= kMaxViewportDimension;
   if (const auto* error = root.FindString("error");
-      error && *error == "unsupported" &&
+      error && (*error == "unsupported" || *error == "waiting") &&
       (root.size() == 2 || (root.size() == 4 && valid_size))) {
     waiting_ = false;
-    return base::unexpected(PageError::kUnsupported);
+    return base::unexpected(*error == "waiting" ? PageError::kWaiting
+                                                : PageError::kUnsupported);
   }
   int base_id = root.FindInt("base").value_or(-1);
   auto* order = root.FindList("order");

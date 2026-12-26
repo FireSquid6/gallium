@@ -8,21 +8,33 @@
 
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
+#include "base/memory/discardable_memory_allocator.h"
 #include "base/memory/ref_counted.h"
+#include "base/test/test_discardable_memory_allocator.h"
 #include "cc/paint/display_item_list.h"
+#include "cc/paint/draw_looper.h"
 #include "cc/paint/paint_image_builder.h"
+#include "cc/paint/paint_image_generator.h"
 #include "cc/paint/paint_op.h"
 #include "cc/paint/paint_shader.h"
 #include "cc/paint/texture_backing.h"
 #include "cc/trees/layer_tree_export.h"
 #include "cc/trees/property_tree.h"
 #include "gallium/client/snapshot.h"
+#include "gallium/protocol/session.h"
 #include "gallium/server/compose.h"
 #include "gpu/command_buffer/common/mailbox.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/skia/include/core/SkBlurTypes.h"
 #include "third_party/skia/include/core/SkCanvas.h"
+#include "third_party/skia/include/core/SkFont.h"
+#include "third_party/skia/include/core/SkMaskFilter.h"
 #include "third_party/skia/include/core/SkPath.h"
+#include "third_party/skia/include/core/SkPathBuilder.h"
+#include "third_party/skia/include/core/SkPictureRecorder.h"
 #include "third_party/skia/include/core/SkRRect.h"
+#include "third_party/skia/include/core/SkTextBlob.h"
+#include "third_party/skia/include/utils/SkCustomTypeface.h"
 
 namespace gallium {
 namespace {
@@ -49,7 +61,29 @@ PageResult Replay(std::string_view json) {
   frame->Set("layers", std::move(layers));
   frame->Set("commit", 1);
   frame->Set("base", 0);
-  return RenderStream().Apply(*base::WriteJson(*frame));
+  base::DictValue bodies;
+  for (auto [key, value] : *frame->FindDict("assets")) {
+    auto& asset = value.GetList();
+    if (asset[0] == "static") {
+      asset[0] = base::Value("pending");
+      bodies.Set(key, std::move(asset[3]));
+      asset.erase(asset.begin() + 3);
+    }
+  }
+  RenderStream stream;
+  auto page = stream.Apply(*base::WriteJson(*frame));
+  for (auto [key, value] : bodies) {
+    std::string_view body = value.GetString();
+    while (page.has_value() && !body.empty()) {
+      const auto chunk = body.substr(0, kImageChunkBytes);
+      body.remove_prefix(chunk.size());
+      auto next = stream.Images(1, base::DictValue().Set(key, chunk));
+      if (next) {
+        page = std::move(*next);
+      }
+    }
+  }
+  return page;
 }
 
 TEST(ExportTest, RootMotionRequiresScrollAncestryAndNoOtherScroller) {
@@ -291,6 +325,165 @@ TEST(ExportTest, RedactsOnlySafeStaticNonGeneratorDraws) {
   EXPECT_EQ(encode(image), json);
 }
 
+class SolidGenerator : public cc::PaintImageGenerator {
+ public:
+  explicit SolidGenerator(int size, bool decodable = true)
+      : PaintImageGenerator(SkImageInfo::MakeN32Premul(size, size), {}),
+        decodable_(decodable) {}
+  sk_sp<const SkData> GetEncodedData() const override { return nullptr; }
+  bool GetPixels(SkPixmap pixels,
+                 size_t,
+                 cc::PaintImage::GeneratorClientId,
+                 uint64_t) override {
+    return decodable_ && pixels.erase(SkColors::kGreen);
+  }
+  bool QueryYUVA(const SkYUVAPixmapInfo::SupportedDataTypes&,
+                 SkYUVAPixmapInfo*) const override {
+    return false;
+  }
+  bool GetYUVAPlanes(const SkYUVAPixmaps&,
+                     size_t,
+                     uint64_t,
+                     cc::PaintImage::GeneratorClientId) override {
+    return false;
+  }
+  const cc::ImageHeaderMetadata* GetMetadataForDecodeAcceleration()
+      const override {
+    return &metadata_;
+  }
+
+ private:
+  const bool decodable_;
+  const cc::ImageHeaderMetadata metadata_;
+};
+
+TEST(ExportTest, DisplaysRestrictedImageOnlyForItsDirectResourceDraw) {
+  base::TestDiscardableMemoryAllocator allocator;
+  base::DiscardableMemoryAllocator::SetInstance(&allocator);
+  using Builder = cc::PaintImageBuilder;
+  using Image = cc::PaintImage;
+  auto make = [](int size, bool decodable = true) {
+    return Builder::WithDefault()
+        .set_id(Image::GetNextId())
+        .set_paint_image_generator(sk_make_sp<SolidGenerator>(size, decodable))
+        .set_is_read_back_disallowed(true)
+        .TakePaintImage();
+  };
+  const auto image = make(32);
+  ASSERT_TRUE(image.GetImageHeaderMetadata());
+  enum class Group { kNone, kOpacity, kMask };
+  auto encode = [](const Image& source, bool direct,
+                   Group group = Group::kNone) {
+    return Encode([&](cc::DisplayItemList& display) {
+      cc::PaintFlags flags;
+      flags.setColor(SK_ColorRED);
+      display.push<cc::DrawRectOp>(SkRect::MakeWH(96, 96), flags);
+      if (group == Group::kOpacity) {
+        display.push<cc::SaveLayerAlphaOp>(0.5f);
+      } else if (group == Group::kMask) {
+        flags.setBlendMode(SkBlendMode::kDstIn);
+        display.push<cc::SaveLayerOp>(flags);
+        flags.setBlendMode(SkBlendMode::kSrcOver);
+      }
+      flags.setDirectResourceImage(direct);
+      display.push<cc::DrawImageRectOp>(
+          source, SkRect::MakeIWH(source.width(), source.height()),
+          SkRect::MakeXYWH(32, 0, 32, 32), SkSamplingOptions(), &flags,
+          SkCanvas::kStrict_SrcRectConstraint);
+      if (group != Group::kNone) {
+        display.push<cc::RestoreOp>();
+      }
+    });
+  };
+  constexpr std::string_view no_assets = R"("assets":{})";
+  auto expect_shown = [&](const std::string& json) {
+    auto page = Replay(json);
+    ASSERT_TRUE(page.has_value()) << json;
+    EXPECT_FALSE(page->protected_images);
+    EXPECT_EQ(page->bitmap.getColor(40, 15), SK_ColorGREEN);
+    EXPECT_EQ(page->bitmap.getColor(31, 15), SK_ColorRED);
+  };
+  auto expect_redacted = [&](const std::string& json) {
+    EXPECT_NE(json.find(no_assets), std::string::npos) << json;
+    auto page = Replay(json);
+    ASSERT_TRUE(page.has_value()) << json;
+    EXPECT_TRUE(page->protected_images);
+    EXPECT_NE(page->bitmap.getColor(40, 15), SK_ColorGREEN);
+  };
+
+  expect_shown(encode(image, true));
+  EXPECT_TRUE(image.is_read_back_disallowed());
+  expect_redacted(encode(image, false));
+  expect_redacted(
+      encode(Builder::WithCopy(image)
+                 .set_completion_state(Image::CompletionState::kPartiallyDone)
+                 .TakePaintImage(),
+             true));
+  expect_redacted(encode(make(32, /*decodable=*/false), true));
+
+  constexpr auto* unsupported = R"({"error":"unsupported"})";
+  EXPECT_EQ(encode(image, true, Group::kMask), unsupported);
+  EXPECT_EQ(
+      encode(Builder::WithCopy(image).set_is_multipart(true).TakePaintImage(),
+             true),
+      unsupported);
+  EXPECT_EQ(encode(Builder::WithCopy(image)
+                       .set_animation_type(Image::AnimationType::kAnimated)
+                       .TakePaintImage(),
+                   true),
+            unsupported);
+
+  const auto large = make(513);
+  expect_shown(encode(large, true));
+  expect_redacted(encode(large, false));
+  base::DiscardableMemoryAllocator::SetInstance(nullptr);
+}
+
+class SplitGenerator : public SolidGenerator {
+ public:
+  SplitGenerator() : SolidGenerator(1024) {}
+  bool GetPixels(SkPixmap pixels,
+                 size_t,
+                 cc::PaintImage::GeneratorClientId,
+                 uint64_t) override {
+    const auto right = SkIRect::MakeXYWH(pixels.width() / 2, 0,
+                                         pixels.width() / 2, pixels.height());
+    return pixels.erase(SkColors::kGreen) &&
+           pixels.erase(SkColors::kBlue, &right);
+  }
+};
+
+TEST(ExportTest, ShrinksOversizedStaticImagesWithinTheTotalBudget) {
+  base::TestDiscardableMemoryAllocator allocator;
+  base::DiscardableMemoryAllocator::SetInstance(&allocator);
+  const auto image =
+      cc::PaintImageBuilder::WithDefault()
+          .set_id(cc::PaintImage::GetNextId())
+          .set_paint_image_generator(sk_make_sp<SplitGenerator>())
+          .TakePaintImage();
+  const auto json = Encode([&](cc::DisplayItemList& display) {
+    cc::PaintFlags flags;
+    auto draw = [&](SkRect src, float y) {
+      display.push<cc::DrawImageRectOp>(
+          image, src, SkRect::MakeXYWH(0, y, 96, 32), SkSamplingOptions(),
+          &flags, SkCanvas::kStrict_SrcRectConstraint);
+    };
+    draw(SkRect::MakeWH(1024, 1024), 0);
+    draw(SkRect::MakeLTRB(512, 0, 1024, 1024), 32);
+    draw(SkRect::MakeWH(1024, 1024), 64);
+  });
+  EXPECT_NE(json.find(R"(["static",512,512,)"), std::string::npos);
+  auto page = Replay(json);
+  ASSERT_TRUE(page.has_value());
+  EXPECT_EQ(page->bitmap.getColor(46, 16), SK_ColorGREEN);
+  EXPECT_EQ(page->bitmap.getColor(50, 16), SK_ColorBLUE);
+  EXPECT_EQ(page->bitmap.getColor(0, 48), SK_ColorBLUE);
+  EXPECT_EQ(page->bitmap.getColor(95, 48), SK_ColorBLUE);
+  EXPECT_EQ(page->bitmap.getColor(48, 80), SK_ColorLTGRAY);
+  EXPECT_TRUE(page->missing_content);
+  base::DiscardableMemoryAllocator::SetInstance(nullptr);
+}
+
 TEST(ExportTest, SiblingRunsCannotReenterAnEarlierGroup) {
   using Step = OpacityRuns::Step;
   OpacityRuns runs;
@@ -432,6 +625,175 @@ TEST(ExportTest, RetainsGradientSpacePaintAlphaAndCoverage) {
   EXPECT_EQ(page->bitmap.getColor(30, 60), 0xff7f7fffu);
   interpolation.fColorSpace = SkGradient::Interpolation::ColorSpace::kOKLab;
   EXPECT_FALSE(Replay(encode()).has_value());
+}
+
+TEST(ExportTest, ScalesBoundingBoxGradientsWithinMatrixLimits) {
+  const SkColor4f colors[] = {SkColors::kRed, SkColors::kGreen,
+                              SkColors::kBlue};
+  const SkPoint points[] = {{0, 0}, {1, 1}};
+  const auto path = SkPath::Circle(48, 48, 44);
+  for (const auto& local :
+       {SkMatrix::MakeAll(512, 0, -200, 0, 384, -150, 0, 0, 1),
+        SkMatrix::MakeAll(0, -300, 200, 200, 0, -50, 0, 0, 1),
+        SkMatrix::Scale(1.f / 512, 1.f / 512)}) {
+    const float unit = local.getScaleX() == 1.f / 512 ? 512 * 96 : 1;
+    const SkPoint ends[] = {points[0] * unit, points[1] * unit};
+    for (bool radial : {false, true}) {
+      cc::PaintFlags flags;
+      flags.setAntiAlias(true);
+      flags.setShader(radial ? cc::PaintShader::MakeRadialGradient(
+                                   ends[1] * 0.5f, unit / 2, colors, nullptr, 3,
+                                   SkTileMode::kClamp, {}, 0, &local)
+                             : cc::PaintShader::MakeLinearGradient(
+                                   ends, colors, nullptr, 3, SkTileMode::kClamp,
+                                   {}, 0, &local));
+      const auto json = Encode([&](cc::DisplayItemList& display) {
+        display.push<cc::DrawPathOp>(path, flags);
+      });
+      auto page = Replay(json);
+      ASSERT_TRUE(page.has_value()) << json;
+      SkBitmap reference;
+      reference.allocN32Pixels(96, 96);
+      SkCanvas canvas(reference);
+      canvas.clear(SK_ColorWHITE);
+      canvas.drawPath(path, flags.ToSkPaint());
+      for (int y = 0; y < 96; ++y) {
+        for (int x = 0; x < 96; ++x) {
+          const auto actual = page->bitmap.getColor4f(x, y);
+          const auto expected = reference.getColor4f(x, y);
+          for (int channel = 0; channel < 4; ++channel) {
+            ASSERT_NEAR(actual[channel], expected[channel], 1.01f / 255)
+                << x << "," << y << " radial=" << radial;
+          }
+        }
+      }
+    }
+  }
+  const auto flat = SkMatrix::Scale(512, 1);
+  EXPECT_EQ(
+      Encode([&](cc::DisplayItemList& display) {
+        cc::PaintFlags flags;
+        flags.setShader(cc::PaintShader::MakeLinearGradient(
+            points, colors, nullptr, 3, SkTileMode::kClamp, {}, 0, &flat));
+        display.push<cc::DrawPathOp>(path, flags);
+      }),
+      R"({"error":"unsupported"})");
+}
+
+TEST(ExportTest, TextShadowsDrawBeneathGlyphs) {
+  base::TestDiscardableMemoryAllocator allocator;
+  base::DiscardableMemoryAllocator::SetInstance(&allocator);
+  SkCustomTypefaceBuilder builder;
+  builder.setGlyph(0, 1, SkPath());
+  builder.setGlyph(1, 1, SkPath::Rect(SkRect::MakeLTRB(0, -1, 0.8f, 0)));
+  SkPictureRecorder recorder;
+  recorder.beginRecording(1, 1)->drawColor(SK_ColorGREEN);
+  builder.setGlyph(2, 1, recorder.finishRecordingAsDrawable(),
+                   SkRect::MakeLTRB(0, -1, 0.8f, 0));
+  const SkFont font(builder.detach(), 20);
+  SkGlyphID glyphs[] = {1, 0, 1};
+  const SkScalar x[] = {0, 20, 40};
+  auto blob = SkTextBlob::MakeFromPosTextH(glyphs, sizeof(glyphs), x, 0, font,
+                                           SkTextEncoding::kGlyphID);
+  auto encode = [&](float sigma, SkColor4f shadow) {
+    cc::DrawLooperBuilder looper;
+    looper.AddUnmodifiedContent();
+    looper.AddShadow({10, 30}, sigma, shadow, 0);
+    cc::PaintFlags flags;
+    flags.setAntiAlias(true);
+    flags.setColor(SK_ColorBLUE);
+    flags.setLooper(looper.Detach());
+    return Encode([&](cc::DisplayItemList& display) {
+      display.push<cc::DrawTextBlobOp>(blob, 10.f, 40.f, flags);
+    });
+  };
+
+  const auto sharp = encode(0, SkColors::kRed);
+  EXPECT_EQ(sharp.find(R"("shadow")"), std::string::npos) << sharp;
+  auto page = Replay(sharp);
+  ASSERT_TRUE(page.has_value()) << sharp;
+  EXPECT_EQ(page->bitmap.getColor(15, 30), SK_ColorBLUE);
+  EXPECT_EQ(page->bitmap.getColor(55, 30), SK_ColorBLUE);
+  EXPECT_EQ(page->bitmap.getColor(35, 30), SK_ColorWHITE);
+  EXPECT_EQ(page->bitmap.getColor(25, 60), SK_ColorRED);
+  EXPECT_EQ(page->bitmap.getColor(65, 60), SK_ColorRED);
+  EXPECT_EQ(page->bitmap.getColor(45, 60), SK_ColorWHITE);
+
+  const auto soft = encode(2, {1, 0, 0, 0.5f});
+  page = Replay(soft);
+  ASSERT_TRUE(page.has_value()) << soft;
+  SkBitmap reference;
+  reference.allocN32Pixels(96, 96);
+  SkCanvas canvas(reference);
+  canvas.clear(SK_ColorWHITE);
+  SkPaint paint;
+  paint.setAntiAlias(true);
+  paint.setColor(0x80FF0000);
+  paint.setMaskFilter(SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, 2));
+  SkPathBuilder outline;
+  outline.addRect(SkRect::MakeLTRB(20, 50, 36, 70));
+  outline.addRect(SkRect::MakeLTRB(60, 50, 76, 70));
+  canvas.drawPath(outline.detach(), paint);
+  paint.setMaskFilter(nullptr);
+  paint.setColor(SK_ColorBLUE);
+  canvas.drawRect(SkRect::MakeLTRB(10, 20, 26, 40), paint);
+  canvas.drawRect(SkRect::MakeLTRB(50, 20, 66, 40), paint);
+  ExpectEqualPixels(page->bitmap, reference);
+
+  glyphs[2] = 2;
+  blob = SkTextBlob::MakeFromPosTextH(glyphs, sizeof(glyphs), x, 0, font,
+                                      SkTextEncoding::kGlyphID);
+  for (float sigma : {0.f, 2.f}) {
+    const auto mixed = encode(sigma, {1, 0, 0, 0.5f});
+    page = Replay(mixed);
+    ASSERT_TRUE(page.has_value()) << mixed;
+    EXPECT_TRUE(page->missing_content);
+    EXPECT_EQ(page->bitmap.getColor(15, 30), SK_ColorBLUE);
+    EXPECT_EQ(page->bitmap.getColor(65, 60), SK_ColorGRAY);
+  }
+
+  EXPECT_EQ(encode(kMaxShadowSigma + 1, SkColors::kRed),
+            R"({"error":"unsupported"})");
+  base::DiscardableMemoryAllocator::SetInstance(nullptr);
+}
+
+TEST(ExportTest, StrokesGradientsAsFilledOutlines) {
+  const SkPoint points[] = {{0, 0}, {96, 0}};
+  const SkColor4f colors[] = {SkColors::kRed, SkColors::kBlue};
+  cc::PaintFlags flags;
+  flags.setAntiAlias(true);
+  flags.setStyle(cc::PaintFlags::kStroke_Style);
+  flags.setShader(cc::PaintShader::MakeLinearGradient(points, colors, nullptr,
+                                                      2, SkTileMode::kClamp));
+  const auto oval = SkRect::MakeLTRB(16, 16, 80, 80);
+  auto encode = [&](bool path) {
+    return Encode([&](cc::DisplayItemList& display) {
+      if (path) {
+        display.push<cc::DrawPathOp>(SkPath::Oval(oval), flags);
+      } else {
+        display.push<cc::DrawOvalOp>(oval, flags);
+      }
+    });
+  };
+  EXPECT_EQ(encode(true), R"({"error":"unsupported"})");
+  flags.setStrokeWidth(12);
+  for (bool path : {false, true}) {
+    const auto json = encode(path);
+    auto page = Replay(json);
+    ASSERT_TRUE(page.has_value()) << json;
+    SkBitmap reference;
+    reference.allocN32Pixels(96, 96);
+    SkCanvas canvas(reference);
+    canvas.clear(SK_ColorWHITE);
+    auto paint = flags.ToSkPaint();
+    paint.setStyle(SkPaint::kFill_Style);
+    SkPath outline;
+    ASSERT_TRUE(flags.getFillPath(SkPath::Oval(oval), &outline));
+    canvas.drawPath(outline, paint);
+    ExpectEqualPixels(page->bitmap, reference);
+    EXPECT_EQ(page->bitmap.getColor(48, 48), SK_ColorWHITE);
+    EXPECT_NE(page->bitmap.getColor(16, 48), SK_ColorWHITE);
+  }
 }
 
 }  // namespace

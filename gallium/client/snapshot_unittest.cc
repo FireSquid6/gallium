@@ -612,6 +612,36 @@ std::string PaintDelta(std::string_view fields) {
                        fields, "}]}"});
 }
 
+TEST(SnapshotTest, WaitDropsBaselineAndRequiresStrictShape) {
+  RenderStream stream;
+  ASSERT_TRUE(stream.Apply(Full(kRed)).has_value());
+  EXPECT_EQ(stream.Apply(R"({"commit":3,"error":"waiting"})").error(),
+            PageError::kWaiting);
+  EXPECT_EQ(
+      stream
+          .Apply(
+              R"({"commit":4,"base":2,"width":960,"height":540,"assets":{},"layers":[]})")
+          .error(),
+      PageError::kNeedReset);
+  EXPECT_TRUE(
+      stream
+          .Apply(
+              R"({"commit":5,"base":0,"width":960,"height":540,"order":[],"assets":{},"layers":[]})")
+          .has_value());
+  EXPECT_EQ(stream.Apply(R"({"commit":6,"error":"waiting"})").error(),
+            PageError::kWaiting);
+  EXPECT_EQ(stream.Apply(R"({"commit":7,"error":"unsupported"})").error(),
+            PageError::kUnsupported);
+  for (auto json :
+       {R"({"commit":8,"error":"waiting","base":0})",
+        R"({"commit":8,"error":"loading"})", R"({"commit":8,"error":true})",
+        R"({"commit":8,"error":"waiting","width":1,"height":0})",
+        R"({"commit":8,"waiting":true})"}) {
+    RenderStream strict;
+    EXPECT_EQ(strict.Apply(json).error(), PageError::kInvalid) << json;
+  }
+}
+
 TEST(SnapshotTest, RetainedSuffixReplaysUnderNewClipAndTransform) {
   const auto assets = base::StrCat({Id(kPath), ":", kPath});
   const auto tail = base::StrCat(

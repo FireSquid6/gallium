@@ -170,8 +170,8 @@ std::string Update(const Frame& frame,
   message.Set("view", view);
   message.Set("commit", commit);
   const auto& state = frame.state;
-  if (state.contains("error")) {
-    message.Set("error", "unsupported");
+  if (const auto* error = state.FindString("error")) {
+    message.Set("error", *error);
     return *base::WriteJson(message);
   }
   if (video_layer > 0) {
@@ -397,7 +397,7 @@ void Stream(int socket, SessionServer& server) {
         next.frame->state.contains("error") ? std::nullopt : next.scroll);
     LOG(INFO) << "gallium wire commit=" << next.commit << " base=" << base_id
               << " updates=" << updates << " bytes=" << json.size()
-              << " unsupported=" << next.frame->state.contains("error")
+              << " error=" << next.frame->state.contains("error")
               << " view=" << next.view;
     if (next.frame->state.contains("error")) {
       previous.reset();

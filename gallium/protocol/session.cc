@@ -76,7 +76,7 @@ bool ValidId(std::string_view id) {
 
 std::string Identity(std::string_view build_id) {
   CHECK(ValidName(build_id));
-  return base::StrCat({"gallium/11\t", build_id});
+  return base::StrCat({"gallium/12\t", build_id});
 }
 
 bool ReadExactly(SessionStream& stream, base::span<char> remaining) {

@@ -1,8 +1,43 @@
-# Wikipedia rendering — W1 diagnosis
+# Wikipedia rendering
+
+- [Fixes and verification](#fixes-and-verification) (W2, W3)
+- [W1 diagnosis](#w1-diagnosis), kept as written; its "no persistent article refusal" finding was incomplete.
+
+## Fixes and verification
+
+| Report | Cause | Fix |
+| --- | --- | --- |
+| "Unsupported" while loading | A committed page with no paint yet, or a resize, was sent as `unsupported` | Browser-only `"error":"waiting"` (protocol 12). The client shows "Waiting for fresh page…". Refused paint, over-budget, uncertain input and renderer loss still say `unsupported` |
+| Missing homepage images | Ordinary cross-origin `<img>` treated as undisplayable because scripts may not read it | `ImagePainter` marks that one draw; the exporter shows only marked, complete, static images. Canvas taint, CORS and readback rules are unchanged |
+| Missing featured picture | 960×640 source exceeds the 1 MiB per-image cap | Shrunk to fit the cap (627×418) instead of dropped. The 2 MiB total is unchanged |
+| BWV 110 unsupported | The `<audio controls>` time label has a text shadow; one refused draw cleared the page | Text shadows use the existing `shadow` command |
+| Portal unsupported near the bottom | SVG logo gradients with bounding-box units, and a gradient stroke | Common scale moved into the gradient geometry; strokes sent as filled outlines |
+
+W1 did not find the last three: its article sweep recorded no refusal at the player, and it did not report on the featured picture or portal footer.
+
+### Checks
+
+All on minibox-one, final source, build `w2-13457b4a11f87a` (client sha256 `785931af…`, server `cfead417…`, `final.sha256`). Evidence: `~/gallium-build/w2.wJd3Akkt`.
+
+- `gn check //gallium/*`, full client and server links; native suites: 87 client, 41 server, 18 protocol. `bridge_test.py`: 5. Release, deploy and provision shell tests pass (`provision_test.sh` needs `umask 077`; it fails the same way before this change without it).
+- [`opaque_test.py`](gallium/server/opaque_test.py) with [its two-origin fixture](gallium/fixtures/opaque-image/README.md). The previous R5 server fails it, and a held navigation there sends `unsupported`.
+- Regressions: lifecycle, control, reconnect, image (both), scroll, frame input, glyph, permissions.
+- `wiki_scroll.py`: portal, Main Page and article scrolled top to bottom at 1264×900 with unmodified DOM. No `unsupported`, no budget placeholders. One 16×16 PDF link icon, a cross-origin CSS background, stays gray by design.
+- Native client in an isolated `adm` desktop (`gui/`): `main-held.png` (waiting text with stylesheets held), `main.png`, `featured.png`, `portal-bottom.png`, `article.png`, `shadow.png`; wheel scroll to the article's end without a refusal. Taken on `w2-88db5ac1126849`, before the final emoji-shadow change and reformatting.
+
+### Limits
+
+- `prefetch_test.py` passes all eight scroll steps, then hangs at its last mouse-press check on this host. The unmodified R5 server hangs at the same line; not investigated.
+- The bridge ran locally through a stand-in `ssh`, not over a real SSH connection.
+- Requests were default-deny: score notation, audio, analytics and login were blocked. The two notation images declare 582×337 and 766×557, within what the exporter shows, but were not displayed here.
+- Still unsupported or gray: images over 1024 px on an axis (refuses the page), cross-origin CSS backgrounds and animated images, tiled image backgrounds.
+- Client and server must be upgraded together (protocol 12). Nothing was deployed.
+
+## W1 diagnosis
 
 **Two confirmed mechanisms, not three distinct encoder failures.** In the matching R5 apps, all three URLs sent `unsupported` **before** their first new-document paint. All recovered. Separately, the English Main Page's ordinary thumbnails were replaced with gray boxes **by the exporter**, not lost in transit. The portal globe arrived and displayed. No independent persistent article refusal reproduced under the content restrictions below. This is a diagnosis, not a fix or an unrestricted compatibility claim.
 
-## Actual browser and Views evidence
+### Actual browser and Views evidence
 
 Evidence root **`/home/firesquid/gallium-build/w1.r7rYKgrK`** on minibox-one. First run: `cdp` (server browser request/response and DOM observations), `server.log` (export → widget → publish → wire), `events` (`sent` = forwarded, `reply` may be held), `apps.log` (client raster/present), named client screenshots. Second, fresh article run under `icons/` has its own numbering. Use `SHA256SUMS` there at the evidence root. All three main documents returned **HTTP 200 text/html, secure**; no certificate exception. Times across machines are not used to order events. Numbers below are **wire commits**, not cc source numbers.
 
@@ -18,7 +53,7 @@ The application sent `loading:true` for each destination. With the SSH reply gat
 
 Resize also caused transient errors: e.g. run 2, 538 → 539 valid 1584×886. A separate exploratory resize loop was **interrupted**, not passed: it incorrectly expected 2544 instead of the 2048 cap (`gallium/client/picker.cc:331`). Recorded requests still show 1385/1387/1389/1396/1403/1410 each followed by base-zero success at 1044×636, 1350×654, 1424×786, 1712×966, 1904×1086 and 2048×1326 respectively. `icons/clamped-small.png` shows the article and partial warning. Different user viewport, content, interactions or a persistent failure outside these observations remain unverified.
 
-## Where the warning originates
+### Where the warning originates
 
 Paths below use `S=gallium/server`, `C=gallium/client`, `B=third_party/blink/renderer`.
 
@@ -26,7 +61,7 @@ Paths below use `S=gallium/server`, `C=gallium/client`, `B=third_party/blink/ren
 * Loading state (`S/tabs.cc:513–541,1159–1165`) is independent. Publication invalidates root/lease and queues per attachment (563–593); frames may coalesce. `S/server_main.cc:170–176,350–413` writes `error:unsupported`, drops the sent baseline/transfers and next sends a full reset. `C/snapshot.cc:935–988` recognizes the explicit error and discards baseline. `C/picker.cc:1270–1326` clears the page, shows that error and independently prefixes “Loading…”. This is **not** the client rejecting a malformed successful scene.
 * Distinct genuine failures exist: encoder refusal (`S/export.cc:494–497,1120–1141`), invalid capture/aggregate composition (`S/compose.cc:390–458`), over-budget or ambiguous eviction (`S/tabs.cc:1128–1138`), uncertain fence or renderer death (651–675,1185–1191), oversize wire after full retry (`S/server_main.cc:380–395`). Do not suppress them based on loading, source number or a timer. An optional scroll-band attempt can retry visible-only (`S/export.cc:1669–1690`); a diagnostic log alone is not a wire refusal.
 
-## Where the images go
+### Where the images go
 
 * **Positive:** portal `Wikipedia-logo-v2.png`, secure 200 PNG, DOM decode true. On release, 51 introduced `pending` 200×183 ID prefix `2e5f01bbfe`; 65,536 + 65,536 + 64,128 encoded bytes across 51–52, three `imageAck`s. Commit 52 rerasterized and presented again after completion. No enduring missing portal globe reproduced.
 * **Original Main Page:** `cdp` lines 74 onward and 106: `thumb.wikimedia.org` WebP responses despite `.jpg` paths, secure 200; no `crossOrigin` attribute, complete, natural 250×333 Homer and 120×192 manuscript, displayed boxes 121×161 and 111×178. `server.log` at 14:01:46 reports `protected image generator=1` for those exact sizes. The original Main Page DOM decode command buffered until the article; **no explicit original Main Page decode promise result**. Network success, intrinsic size and actual generator draws are established. Gallium never attempted its asset decode for those draws. This is sufficient to locate the loss, not proof of every source pixel.
@@ -34,13 +69,13 @@ Paths below use `S=gallium/server`, `C=gallium/client`, `B=third_party/blink/ren
 * **Control only:** back on Main Page at 1904×966, 1642 had protected draws. Changed only the Homer element to `crossOrigin="anonymous"` via the isolated pipe (`cdp:263–270`); real CORS load from cache and `decode()` succeeded. 1643 introduced `0a6c86a5ca…` pending 250×333; six × 65,536 + 50,784 = 444,000 base64 bytes (333,000 RGBA), seven credits, second raster/present of 1643. `cors-small.png` visibly shows Homer and other still-gray thumbnails. **Not an original-page fix.** Neither a hostname nor ACAO text on an opaque response grants access.
 * Eligible source pipeline: `S/export.cc:653–681,797–855` charges full draws, decodes sRGB, encodes addressed assets; `S/compose.cc:390–419` and `C/snapshot.cc:722–765` validate capture. `S/server_main.cc:97–134,219–251,269–312` introduces pending IDs, one outstanding bounded packet, view-scoped credit. `C/browser.cc:174–225`, `C/snapshot.cc:147–215,268–315,1033–1135` check scope, dimensions, costs, current live ID/commit, complete digest/length and replay latest order locally; `C/picker.cc:1253–1264` credits chunks. No server page pixels needed.
 
-## Minimal W2 and deterministic checks
+### Minimal W2 and deterministic checks
 
 1. **Classify the expected invalidation at its source.** `S/tabs.cc` including early frame deletion, committed primary replacement, repeated refresh/select/reset and known resize gap; factor a small tested decision beside `S/compose.{h,cc}` if needed. Separate expected no-current-paint from actual failures/evictions. Keep cancellation, grant/input fencing, old page/audio/asset retirement and force a fresh base even if the wait coalesces. Carry a strict browser-only sequenced wait through `S/server_main.cc` and `C/snapshot.cc` to existing `PageError::kWaiting` if appropriate; audit `C/browser.cc`/picker reset behavior. No renderer-supplied wait. Version a changed wire contract in `gallium/protocol/{session.cc,README.md}` and matching handshake tests/scripts. Do not merely skip publication or hide unsupported while loading.
 2. **Separate ordinary resource display from script readback.** No existing independent authorization found in `Encoder::Image`; generic generator metadata or a new wire boolean is not proof. Smallest candidate: narrowly attest **direct** ordinary raster `<img>` paints at `B/core/paint/image_painter.cc` with their actual `ImageResourceContent`/`BitmapImage` producer, binding provenance to that resource's current successful, complete static non-multipart decoder backing and that draw. Carry it locally through the necessary Blink drawing options/`bitmap_image.cc` and cc draw/paint types to `S/export.cc`; default absent, invalidate on substitution, rewrapping, canvas/record reuse or other taint. A global copied image flag is unsafe (`bitmap_image.cc:604–616`, `unaccelerated_static_bitmap_image.cc:153–156`, `cc/paint/paint_image_builder.cc:105–108`). Keep `is_read_back_disallowed` and all JS/canvas checks intact. Require explicit trusted display authority for this case, not renderer assertions accepted by the browser; if it cannot be established, keep denial and escalate that boundary. Do not authorize protected media, textures, arbitrary generators, canvas, masks or nested denied content. Reuse existing bounded static asset path and full validation, not new raw transport, refetches, DOM/credential changes or site rules. No demonstrated need to expand shader, decoder, ACK or budget scope.
 3. **Red/green:** extend existing `S/compose_unittest.cc`, `C/{snapshot,browser}_unittest.cc` and lifecycle probe: old valid → committed replacement held before first paint → wait, no old input/grant even if loading stops → new base zero. Capture every event; cover deletion, coalescing, reset, queued credit, invalid/mixed markers, real unsupported during load, renderer loss and recovery. Extend `gallium/fixtures/delayed-image/server.py`, `S/image_test.py`, `S/export_unittest.cc` with original distinct graphics on two origins: same-origin, anonymous success/denial, ordinary opaque direct image, broken/partial then final, tainted canvas reuse and genuinely protected controls. Gate response and credit separately; assert load/error, canvas readback still denied, exact authorized bytes/ID, crop/order pixels after replacement, no unauthorized asset, malformed digest and budget negatives. Keep 1024 axes, 1 MiB individual/2 MiB static draw caps. Existing non-generator test is not that producer case. No sleeps; synchronize on events and actual client presentation. Repeat all three URLs with unmodified DOM under the permitted filter; investigate a new persistent article blocker only if observed.
 
-## Reproduction, identity and cleanup
+### Reproduction, identity and cleanup
 
 Product base `c9e89fecd35a8029d8099682a14c2641b4ac4e03`; `8ed638eb590` added only the checklist. `sha256sum -c ~/gallium-build/r5.BMeegHHD/build.j2jZ02Wg/SOURCE_SHA256SUMS` matched 58/59, only later `gallium/server/README.md` differs (`source`). Existing matching `r5-5a10eda8fc9fd0-build.j2jZ02Wg` pair per [R5](GALLIUM_RENDERING_SCROLL_R5.md); checked actual client `c2d243afd177fff09faa476065012415867bb1b4f1eee8905ce53cbb1f5ac57e`, server `d7d6a47ecc545c0cc416fa373d329a835d01b6eac28b81f511a1c7a262c16e4e` (`client.sha`, `preflight`), handshake ready. Existing warm native binaries, private HOME/TMPDIR, no build:
 

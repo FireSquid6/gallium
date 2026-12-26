@@ -419,6 +419,10 @@ std::shared_ptr<const Frame> Unsupported() {
   return std::make_shared<Frame>(0, Dict().Set("error", "unsupported"));
 }
 
+std::shared_ptr<const Frame> Waiting() {
+  return std::make_shared<Frame>(0, Dict().Set("error", "waiting"));
+}
+
 std::shared_ptr<const Frame> Compose(
     const viz::SurfaceId& root_surface,
     const Frame& root,

@@ -155,6 +155,7 @@ std::shared_ptr<const Frame> ParseCapture(int source,
                                           size_t slots,
                                           int& video_layer);
 std::shared_ptr<const Frame> Unsupported();
+std::shared_ptr<const Frame> Waiting();
 std::shared_ptr<const Frame> Compose(
     const viz::SurfaceId& root_surface,
     const Frame& root,

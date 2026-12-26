@@ -543,6 +543,7 @@ TEST_F(ComposeTest,
   int video = 17;
   constexpr auto* error = R"({"error":"unsupported"})";
   EXPECT_FALSE(ParseCapture(1, error, 1, video));
+  EXPECT_FALSE(ParseCapture(1, *base::WriteJson(Waiting()->state), 0, video));
   EXPECT_FALSE(ParseCapture(1, *base::WriteJson(child.state), 0, video));
   auto unavailable = ParseCapture(1, error, 0, video);
   ASSERT_TRUE(unavailable && unavailable->explicitly_unsupported);

@@ -197,6 +197,28 @@ TEST(BrowserTest, StateMustPrecedeRenderAndTabSwitchDropsBaseline) {
   EXPECT_TRUE(std::get<PageResult>(stream.Apply(first)).has_value());
 }
 
+TEST(BrowserTest, WaitEndsPendingResetAndAcceptsOnlyAFreshBase) {
+  BrowserStream stream;
+  stream.Apply(State("1"));
+  auto first = kFirst;
+  ASSERT_TRUE(std::get<PageResult>(stream.Apply(first)).has_value());
+  EXPECT_EQ(std::get<PageResult>(
+                stream.Apply(R"({"view":1,"commit":2,"error":"waiting"})"))
+                .error(),
+            PageError::kWaiting);
+  EXPECT_EQ(std::get<PageResult>(
+                stream.Apply(
+                    R"({"view":1,"commit":3,"base":1,"width":800,"height":600,
+                  "layers":[],"assets":{}})"))
+                .error(),
+            PageError::kNeedReset);
+  EXPECT_TRUE(
+      std::get<PageResult>(stream.Apply(
+                               R"({"view":1,"commit":4,"base":0,"width":800,
+                  "height":600,"order":[],"layers":[],"assets":{}})"))
+          .has_value());
+}
+
 TEST(BrowserTest, ImageCreditIsViewScopedAndDoesNotRequireControl) {
   BrowserStream stream;
   auto observer =

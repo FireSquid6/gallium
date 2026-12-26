@@ -198,6 +198,7 @@ class Tab final : public content::WebContentsObserver,
   bool consumed_ = false;
   std::optional<blink::DocumentToken> uncertain_document_;
   std::optional<blink::DocumentToken> painted_document_;
+  bool paint_failed_ = false;
   uint64_t high_water_ = 0;
   void DropFlush(uint64_t tag);
   void CloseAttachments();
@@ -585,7 +586,7 @@ void Tab::Render(const Client& client, bool reset) {
     client->audio_since =
         base::TimeTicks::Now().since_origin().InMicroseconds();
   }
-  pending.reset |= reset;
+  pending.reset |= reset || (latest_ && latest_->state.contains("error"));
   pending.scroll = controller.lock() == client ? grant_ : std::nullopt;
   pending.frame = latest_;
   pending.commit = reset ? g_sequence : commit_;
@@ -663,6 +664,7 @@ void Tab::CancelInput() {
     uncertain_document_ = painted_document_;
     captures_.clear();
     generation_ = 0;
+    paint_failed_ = true;
     latest_ = Unsupported();
     if (!Issue(g_sequence)) {
       CloseAttachments();
@@ -1130,14 +1132,17 @@ void Tab::Refresh(Host* deleted) {
   if (ambiguous || bytes > 2 * kMaxSnapshotBytes || captures_.size() > 129) {
     children.clear();
     captures_.clear();
+    paint_failed_ = true;
   }
+  paint_failed_ |= deleted == main;
   auto root = captures_.find(main->GetGlobalId());
   if (root == captures_.end()) {
     if (latest_) {
-      Update(Unsupported());
+      Update(paint_failed_ ? Unsupported() : Waiting());
     }
     return;
   }
+  paint_failed_ = false;
   const auto& capture = root->second;
   if (capture.slots.empty()) {
     Update(capture.frame, {}, single ? &capture : nullptr);
@@ -1167,6 +1172,13 @@ void Tab::DidFinishNavigation(content::NavigationHandle* navigation) {
   if (navigation->HasCommitted() && !navigation->IsSameDocument() &&
       navigation->GetRenderFrameHost()->IsActive()) {
     generation_ = 0;
+    if (navigation->IsInPrimaryMainFrame()) {
+      if (fence_.tag) {
+        uncertain_document_ = painted_document_;
+      }
+      Revoke();
+      paint_failed_ = false;
+    }
     CancelInput();
     if (navigation->IsInPrimaryMainFrame()) {
       ResetPermission();
@@ -1187,6 +1199,7 @@ void Tab::PrimaryMainFrameRenderProcessGone(base::TerminationStatus) {
   files.NewDocument();
   intent_ = 0;
   captures_.clear();
+  paint_failed_ = true;
   Update(Unsupported());
 }
 
