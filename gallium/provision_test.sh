@@ -16,10 +16,10 @@ echo 'gallium_build_id = "release-001"' >"$out/args.gn"
 echo '#define BUILDFLAG_INTERNAL_GALLIUM_BUILD_ID() ("release-001")' >"$out/gen/gallium/protocol/buildflags.h"
 for file in gallium_{server,client} chrome_crashpad_handler icudtl.dat snapshot_blob.bin \
   v8_context_snapshot.bin libEGL.so libGLESv2.so libvk_swiftshader.so libvulkan.so.1 \
-  vk_swiftshader_icd.json headless_{command_resources,lib_data,lib_strings}.pak content_shell.pak; do
+  vk_swiftshader_icd.json gallium_extensions.pak headless_{command_resources,lib_data,lib_strings}.pak content_shell.pak; do
   echo "release-001 $file" >"$out/$file"
 done
-chmod +x "$out"/gallium_* "$out/chrome_crashpad_handler"
+chmod +x "$out"/gallium_{server,client} "$out/chrome_crashpad_handler"
 
 cat >"$root/bin/ssh" <<'SH'
 #!/usr/bin/env bash
@@ -100,6 +100,7 @@ rm "$root/fail"
 [[ -e $root/active && -e $root/launched && -e $unit ]]
 [[ -e $client/content_shell.pak && ! -e $server/content_shell.pak ]]
 [[ -e $server/headless_lib_data.pak && ! -e $client/headless_lib_data.pak ]]
+[[ -f $server/gallium_extensions.pak && ! -e $client/gallium_extensions.pak ]]
 for file in "$server/gallium_server" "$server/gallium_bridge" "$client/gallium_client" "$unit"; do
   echo old >"$file"
 done

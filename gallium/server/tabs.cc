@@ -41,6 +41,7 @@
 #include "gallium/server/compose.h"
 #include "gallium/server/files.h"
 #include "gallium/server/input.h"
+#include "extensions/browser/extensions_browser_client.h"
 #include "headless/lib/browser/headless_browser_context_impl.h"
 #include "headless/lib/browser/headless_permission_manager.h"
 #include "headless/lib/browser/headless_web_contents_impl.h"
@@ -138,7 +139,11 @@ class Tab final : public content::WebContentsObserver,
       : WebContentsObserver(contents),
         files(contents),
         view(id),
-        session_(session) {}
+        session_(session) {
+    if (auto* client = extensions::ExtensionsBrowserClient::Get()) {
+      client->CreateExtensionWebContentsObserver(contents);
+    }
+  }
 
   ~Tab() override { StopObserving(); }
 

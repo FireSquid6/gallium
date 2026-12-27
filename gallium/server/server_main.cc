@@ -17,9 +17,11 @@
 #include <string_view>
 #include <utility>
 
+#include "base/base_paths.h"
 #include "base/check.h"
 #include "base/command_line.h"
 #include "base/environment.h"
+#include "base/files/file_util.h"
 #include "base/files/scoped_file.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
@@ -27,6 +29,8 @@
 #include "base/json/json_writer.h"
 #include "base/logging.h"
 #include "base/memory/raw_ptr.h"
+#include "base/no_destructor.h"
+#include "base/path_service.h"
 #include "base/posix/eintr_wrapper.h"
 #include "base/process/process.h"
 #include "base/strings/string_number_conversions.h"
@@ -34,17 +38,29 @@
 #include "base/task/thread_pool.h"
 #include "base/threading/scoped_blocking_call.h"
 #include "base/values.h"
+#include "chrome/common/extensions/chrome_extensions_client.h"
 #include "content/public/app/content_main.h"
 #include "content/public/browser/browser_thread.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
-#include "content/public/renderer/render_thread.h"
+#include "content/public/browser/site_isolation_policy.h"
+#include "extensions/browser/extension_web_contents_observer.h"
+#include "extensions/browser/extensions_browser_client.h"
+#include "extensions/browser/renderer_startup_helper.h"
+#include "extensions/common/constants.h"
+#include "extensions/common/extensions_client.h"
+#include "gallium/server/extension_renderer_client.h"
 #include "gallium/server/tabs.h"
+#include "headless/lib/headless_content_client.h"
+#include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
+#include "ui/base/resource/resource_bundle.h"
 // Linked by content/public/common; :switches itself is content-private.
 #include "content/public/common/content_switches.h"  // nogncheck
 #include "gallium/protocol/session.h"
 #include "gallium/server/compose.h"
 #include "gallium/server/export.h"
 #include "gallium/server/export.mojom.h"
+#include "gallium/server/extension_browser_client.h"
 #include "headless/lib/browser/headless_browser_context_impl.h"
 #include "headless/lib/browser/headless_browser_impl.h"
 #include "headless/lib/browser/headless_content_browser_client.h"
@@ -56,6 +72,7 @@
 #include "net/base/sockaddr_storage.h"     // nogncheck
 #include "net/base/sockaddr_util_posix.h"  // nogncheck
 #include "url/gurl.h"
+#include "url/origin.h"
 
 namespace gallium {
 namespace {
@@ -425,6 +442,68 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
   explicit BrowserClient(headless::HeadlessBrowserImpl* browser)
       : HeadlessContentBrowserClient(browser) {}
 
+  void AppendExtraCommandLineSwitches(base::CommandLine* command,
+                                      int id) override {
+    HeadlessContentBrowserClient::AppendExtraCommandLineSwitches(command, id);
+    if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+            kDevelopmentExtension)) {
+      command->AppendSwitch(kDevelopmentExtension);
+    }
+  }
+
+  bool ShouldEnableStrictSiteIsolation() override {
+    return base::CommandLine::ForCurrentProcess()->HasSwitch(
+               kDevelopmentExtension) ||
+           HeadlessContentBrowserClient::ShouldEnableStrictSiteIsolation();
+  }
+
+  // Only isolated worlds in ordinary web pages are supported. Never host an
+  // extension document, including a blob with an extension precursor origin.
+  bool DoesSiteRequireDedicatedProcess(content::BrowserContext* context,
+                                       const GURL& site) override {
+    return site.SchemeIs(extensions::kExtensionScheme) ||
+           HeadlessContentBrowserClient::DoesSiteRequireDedicatedProcess(
+               context, site);
+  }
+  bool CanCommitURL(content::RenderProcessHost* host,
+                    const GURL& url) override {
+    return !url.SchemeIs(extensions::kExtensionScheme) &&
+           url::Origin::Create(url).scheme() != extensions::kExtensionScheme &&
+           HeadlessContentBrowserClient::CanCommitURL(host, url);
+  }
+
+  void ExposeInterfacesToRenderer(service_manager::BinderRegistry* binders,
+                                  blink::AssociatedInterfaceRegistry* registry,
+                                  content::RenderProcessHost* host) override {
+    HeadlessContentBrowserClient::ExposeInterfacesToRenderer(binders, registry,
+                                                             host);
+    auto* client = extensions::ExtensionsBrowserClient::Get();
+    if (client && client->IsValidContext(host->GetBrowserContext())) {
+      registry->AddInterface<extensions::mojom::RendererHost>(
+          base::BindRepeating(
+              &extensions::RendererStartupHelper::BindForRenderer,
+              host->GetID()));
+    }
+  }
+  void RegisterAssociatedInterfaceBindersForRenderFrameHost(
+      content::RenderFrameHost& frame,
+      blink::AssociatedInterfaceRegistry& registry) override {
+    HeadlessContentBrowserClient::
+        RegisterAssociatedInterfaceBindersForRenderFrameHost(frame, registry);
+    auto* client = extensions::ExtensionsBrowserClient::Get();
+    if (client && client->IsValidContext(frame.GetBrowserContext())) {
+      registry.AddInterface<extensions::mojom::LocalFrameHost>(
+          base::BindRepeating(
+              [](content::RenderFrameHost* host,
+                 mojo::PendingAssociatedReceiver<
+                     extensions::mojom::LocalFrameHost> receiver) {
+                extensions::ExtensionWebContentsObserver::BindLocalFrameHost(
+                    std::move(receiver), host);
+              },
+              &frame));
+    }
+  }
+
   void BindHostReceiverForRenderer(
       content::RenderProcessHost* host,
       mojo::GenericPendingReceiver receiver) override {
@@ -480,11 +559,17 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
 
 class RendererClient final : public headless::HeadlessContentRendererClient {
  public:
-  void RenderThreadStarted() override {
-    mojo::PendingRemote<mojom::PageExport> remote;
-    content::RenderThread::Get()->BindHostReceiver(
-        remote.InitWithNewPipeAndPassReceiver());
-    StartExport(std::move(remote));
+  void RenderThreadStarted() override { StartRendererExport(); }
+};
+
+class ContentClient final : public headless::HeadlessContentClient {
+ public:
+  void AddAdditionalSchemes(Schemes* schemes) override {
+    if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+            kDevelopmentExtension)) {
+      schemes->standard_schemes.push_back(extensions::kExtensionScheme);
+      schemes->extension_schemes.push_back(extensions::kExtensionScheme);
+    }
   }
 };
 
@@ -493,12 +578,31 @@ class MainDelegate final : public headless::HeadlessContentMainDelegate {
   explicit MainDelegate(std::unique_ptr<headless::HeadlessBrowserImpl> browser)
       : MainDelegate(browser.get(), std::move(browser)) {}
 
+  content::ContentClient* CreateContentClient() override {
+    return &content_client_;
+  }
+  void PreSandboxStartup() override {
+    HeadlessContentMainDelegate::PreSandboxStartup();
+    if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+            kDevelopmentExtension)) {
+      const auto pack = base::PathService::CheckedGet(base::DIR_ASSETS)
+                            .Append("gallium_extensions.pak");
+      CHECK(base::PathExists(pack));
+      ui::ResourceBundle::GetSharedInstance().AddDataPackFromPath(
+          pack, ui::kScaleFactorNone);
+      static base::NoDestructor<extensions::ChromeExtensionsClient> common;
+      extensions::ExtensionsClient::Set(common.get());
+    }
+  }
   content::ContentBrowserClient* CreateContentBrowserClient() override {
     browser_client_ = std::make_unique<BrowserClient>(browser_);
     return browser_client_.get();
   }
   content::ContentRendererClient* CreateContentRendererClient() override {
-    renderer_client_ = std::make_unique<RendererClient>();
+    renderer_client_ =
+        base::CommandLine::ForCurrentProcess()->HasSwitch(kDevelopmentExtension)
+            ? CreateExtensionRenderer()
+            : std::make_unique<RendererClient>();
     return renderer_client_.get();
   }
 
@@ -508,7 +612,8 @@ class MainDelegate final : public headless::HeadlessContentMainDelegate {
       : HeadlessContentMainDelegate(std::move(browser)), browser_(ptr) {}
   const raw_ptr<headless::HeadlessBrowserImpl> browser_;
   std::unique_ptr<BrowserClient> browser_client_;
-  std::unique_ptr<RendererClient> renderer_client_;
+  ContentClient content_client_;
+  std::unique_ptr<content::ContentRendererClient> renderer_client_;
 };
 
 void Serve(base::ScopedFD client) {
@@ -581,6 +686,19 @@ void Listen() {
   }
 }
 
+void ServeProfile(headless::HeadlessBrowserContextImpl* profile, bool ready) {
+  if (!ready) {
+    auto* browser = profile->browser();
+    browser->BrowserMainThread()->PostTask(
+        FROM_HERE,
+        base::BindOnce(&headless::HeadlessBrowserImpl::ShutdownWithExitCode,
+                       browser->GetWeakPtr(), EXIT_FAILURE));
+    return;
+  }
+  StartTabs(profile);
+  base::ThreadPool::PostTask(FROM_HERE, kSocketTasks, base::BindOnce(&Listen));
+}
+
 void OnBrowserStart(headless::HeadlessBrowser* browser) {
   auto* context = browser->CreateBrowserContext();
   CHECK(context);
@@ -588,8 +706,20 @@ void OnBrowserStart(headless::HeadlessBrowser* browser) {
   CHECK(!profile->IsOffTheRecord()) << "Gallium requires --user-data-dir";
   LOG(INFO) << "gallium shared profile=" << profile->GetPath();
   browser->SetDefaultBrowserContext(context);
-  StartTabs(context);
-  base::ThreadPool::PostTask(FROM_HERE, kSocketTasks, base::BindOnce(&Listen));
+  const auto& command = *base::CommandLine::ForCurrentProcess();
+  if (command.HasSwitch(kDevelopmentExtension)) {
+    if (!command.GetSwitchValueNative(kDevelopmentExtension).empty() ||
+        !content::SiteIsolationPolicy::UseDedicatedProcessesForAllSites()) {
+      LOG(ERROR) << "Development extension requires site isolation and accepts "
+                    "no path";
+      ServeProfile(profile, false);
+      return;
+    }
+    StartDevelopmentExtensions(
+        profile, base::BindOnce(&ServeProfile, base::Unretained(profile)));
+    return;
+  }
+  ServeProfile(profile, true);
 }
 
 }  // namespace

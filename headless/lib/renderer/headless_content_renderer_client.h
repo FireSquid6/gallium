@@ -20,11 +20,13 @@ class HeadlessContentRendererClient : public content::ContentRendererClient {
 
   ~HeadlessContentRendererClient() override;
 
+ protected:
+  void RenderFrameCreated(content::RenderFrame* render_frame) override;
+
  private:
   // content::ContentRendererClient overrides.
   bool IsDecoderSupportedVideoType(const media::VideoType& type) override;
   bool ShouldSuppressAudioTracks() override;
-  void RenderFrameCreated(content::RenderFrame* render_frame) override;
   std::unique_ptr<blink::URLLoaderThrottleProvider>
   CreateURLLoaderThrottleProvider(
       blink::URLLoaderThrottleProviderType provider_type) override;

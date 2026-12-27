@@ -63,7 +63,7 @@ for binary in gallium_server gallium_client; do
 done
 common=(chrome_crashpad_handler icudtl.dat snapshot_blob.bin v8_context_snapshot.bin
   libEGL.so libGLESv2.so libvk_swiftshader.so libvulkan.so.1 vk_swiftshader_icd.json)
-server_files=(gallium_server headless_{command_resources,lib_data,lib_strings}.pak "${common[@]}")
+server_files=(gallium_server gallium_extensions.pak headless_{command_resources,lib_data,lib_strings}.pak "${common[@]}")
 client_files=(gallium_client content_shell.pak "${common[@]}")
 
 # Run the same worker under Bash locally and over SSH. The transport carries

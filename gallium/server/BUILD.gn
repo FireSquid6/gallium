@@ -4,6 +4,7 @@
 
 import("//mojo/public/tools/bindings/mojom.gni")
 import("//testing/test.gni")
+import("//tools/grit/repack.gni")
 
 assert(is_linux)
 
@@ -41,6 +42,43 @@ source_set("export") {
   ]
 }
 
+source_set("extension_policy") {
+  sources = [
+    "extension_policy.cc",
+    "extension_policy.h",
+  ]
+  public_deps = [
+    "//base",
+    "//extensions/browser",
+  ]
+  deps = [
+    "//components/crx_file",
+    "//crypto",
+    "//extensions/common",
+  ]
+}
+
+test("gallium_extension_unittests") {
+  sources = [ "extension_policy_unittest.cc" ]
+  data = [
+    "//gallium/fixtures/extension/",
+    "$root_gen_dir/chrome/common_resources.pak",
+    "$root_gen_dir/extensions/extensions_resources.pak",
+    "$root_gen_dir/extensions/strings/extensions_strings_en-US.pak",
+  ]
+  deps = [
+    ":extension_policy",
+    "//base",
+    "//base/test:run_all_unittests",
+    "//base/test:test_support",
+    "//chrome/common/extensions",
+    "//extensions/common",
+    "//testing/gtest",
+    "//ui/base",
+    "//url",
+  ]
+}
+
 test("gallium_server_unittests") {
   public = []
   sources = [
@@ -69,11 +107,33 @@ test("gallium_server_unittests") {
   ]
 }
 
+repack("development_resources") {
+  output = "$root_out_dir/gallium_extensions.pak"
+  sources = [
+    "$root_gen_dir/chrome/common_resources.pak",
+    "$root_gen_dir/extensions/extensions_renderer_generated_resources.pak",
+    "$root_gen_dir/extensions/extensions_renderer_resources.pak",
+    "$root_gen_dir/extensions/extensions_resources.pak",
+    "$root_gen_dir/extensions/strings/extensions_strings_en-US.pak",
+  ]
+  deps = [
+    "//chrome/common:resources",
+    "//extensions:extensions_resources",
+    "//extensions/strings",
+  ]
+}
+
 executable("gallium_server") {
   public = []
   sources = [
     "compose.cc",
     "compose.h",
+    "extension_browser_client.cc",
+    "extension_browser_client.h",
+    "extension_renderer_client.cc",
+    "extension_renderer_client.h",
+    "extension_system.cc",
+    "extension_system.h",
     "files.cc",
     "files.h",
     "input.cc",
@@ -84,18 +144,35 @@ executable("gallium_server") {
   ]
   configs += [ "//headless:headless_defines_config" ]
   deps = [
+    ":development_resources",
     ":export",
+    ":extension_policy",
     ":page_export",
     "//base",
     "//cc",
     "//cc/paint",
+    "//chrome/common/extensions",
+    "//components/crx_file",
     "//components/download/public/common:public",
     "//components/input",
+    "//components/keyed_service/content",
+    "//components/pref_registry",
+    "//components/prefs",
+    "//components/user_prefs",
+    "//components/value_store",
     "//components/viz/common",
     "//content/public/app",
     "//content/public/browser",
     "//content/public/common",
     "//content/public/renderer",
+    "//crypto",
+    "//extensions/browser",
+    "//extensions/browser/install",
+    "//extensions/browser/kiosk",
+    "//extensions/common",
+    "//extensions/common:common_constants",
+    "//extensions/common:mojom",
+    "//extensions/renderer",
     "//gallium/client:paint",
     "//gallium/protocol",
     "//headless:headless_browser",
@@ -105,11 +182,13 @@ executable("gallium_server") {
     "//net",
     "//services/network/public/cpp:is_potentially_trustworthy",
     "//services/network/public/mojom:mojom_permissions_policy_shared_cpp_sources",
+    "//services/service_manager/public/cpp",
     "//services/viz/public/mojom:surfaces",
     "//skia",
     "//skia:skia_core_public_headers",
     "//third_party/blink/public/common",
     "//third_party/blink/public/mojom:mojom_platform",
+    "//ui/base",
     "//ui/base/clipboard",
     "//ui/events:dom_keycode_converter",
     "//ui/gfx/geometry",

@@ -109,6 +109,7 @@ touch "$root/server/gallium/profile/keep"
 for home in "$HOME" "$client"; do
   [[ -L $home/.local/bin/gallium && $("$home/.local/bin/gallium" --version) == 'Gallium local-123456' ]]
   [[ $("$home/.local/bin/gallium") == gallium_client:0 ]]
+  [[ -f $(dirname "$(realpath "$home/.local/bin/gallium")")/gallium_extensions.pak ]]
 done
 [[ -f $root/server/gallium/profile/keep ]]
 cmp "$root/server/gallium/gallium_bridge" "${script%/*}/server/gallium_bridge.py"

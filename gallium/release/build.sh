@@ -36,7 +36,7 @@ gallium_build_id = "$build"
 EOF
 gn gen "$out" --fail-on-unused-args
 autoninja -C "$out" -j 32 gallium
-for suite in client server protocol; do "$out/gallium_${suite}_unittests"; done
+for suite in client server protocol extension; do "$out/gallium_${suite}_unittests"; done
 python3 gallium/server/bridge_test.py
 gallium/provision_test.sh
 gallium/release/test.sh

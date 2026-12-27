@@ -76,6 +76,11 @@ Linux x86-64, Bash, coreutils, ldd, Python 3.8+, systemd 254+ user managers
 and the runtime libraries. Log in graphically on the client first. The machine
 running the script and both destinations need tar and space for a full pair.
 
+The server runtime includes `gallium_extensions.pak`. Shipping this resource
+pack does not enable or install extensions. The development-only opt-in and
+fixed private snapshot are described in the source tree's `GALLIUM_EXTENSIONS.md`;
+no fixture or extension switch is installed by provisioning.
+
 This private deployment does not fetch releases or generate redistribution
 notices. It checks the ID in `args.gn`, generated flags and both binaries,
 then verifies a SHA-256 manifest on each host. These checks cannot detect a

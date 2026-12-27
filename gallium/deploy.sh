@@ -56,7 +56,7 @@ printf '%s\n' "$build" >"$tmp/VERSION"
 runtime=(gallium_client gallium_server chrome_crashpad_handler
   icudtl.dat snapshot_blob.bin v8_context_snapshot.bin
   libEGL.so libGLESv2.so libvk_swiftshader.so libvulkan.so.1 vk_swiftshader_icd.json
-  {content_shell,headless_command_resources,headless_lib_data,headless_lib_strings}.pak)
+  {content_shell,gallium_extensions,headless_command_resources,headless_lib_data,headless_lib_strings}.pak)
 cp -L -- "${runtime[@]/#/"$out"/}" "$tmp/"
 (cd "$tmp" && sha256sum VERSION gallium provision/server/gallium_bridge.py "${runtime[@]}" >SHA256SUMS)
 

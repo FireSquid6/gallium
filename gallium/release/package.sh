@@ -21,7 +21,7 @@ mkdir -p "$dest" "$bundle/gen/gallium/protocol" "$bundle/provision"/{server,prot
 cp -L "$out"/{gallium_client,gallium_server,chrome_crashpad_handler,LICENSES.txt,args.gn} \
   "$out"/{icudtl.dat,snapshot_blob.bin,v8_context_snapshot.bin} \
   "$out"/{libEGL.so,libGLESv2.so,libvk_swiftshader.so,libvulkan.so.1,vk_swiftshader_icd.json} \
-  "$out"/{content_shell,headless_command_resources,headless_lib_data,headless_lib_strings}.pak "$bundle/"
+  "$out"/{content_shell,gallium_extensions,headless_command_resources,headless_lib_data,headless_lib_strings}.pak "$bundle/"
 cp "$out/$flags" "$bundle/$flags"
 cp gallium/release/gallium LICENSE GALLIUM_RELEASE.md "$bundle/"
 cp gallium/provision.sh "$bundle/provision/"

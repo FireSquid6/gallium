@@ -45,10 +45,13 @@ class HEADLESS_EXPORT HeadlessContentMainDelegate
 
   ~HeadlessContentMainDelegate() override;
 
+ protected:
+  // Embedders may add resource packs after headless initializes the bundle.
+  void PreSandboxStartup() override;
+
  private:
   // content::ContentMainDelegate implementation:
   std::optional<int> BasicStartupComplete() override;
-  void PreSandboxStartup() override;
   std::variant<int, content::MainFunctionParams> RunProcess(
       const std::string& process_type,
       content::MainFunctionParams main_function_params) override;
