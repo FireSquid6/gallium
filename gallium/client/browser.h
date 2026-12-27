@@ -55,6 +55,15 @@ struct BrowserState {
   std::vector<Tab> tabs;
   std::string permission_origin;
   std::string permission_token;
+  int ticket = 0;
+};
+
+struct Inspection {
+  int view;
+  int claim;
+  int ticket;
+  std::vector<std::string> dom;
+  std::vector<std::string> console;
 };
 
 struct FileMessage {
@@ -83,6 +92,7 @@ struct ImageProgress {
   std::optional<PageResult> page;
 };
 using Update = std::variant<BrowserState,
+                            Inspection,
                             AudioPacket,
                             ClipboardText,
                             FileMessage,
@@ -135,6 +145,7 @@ class BrowserStream {
   bool resetting_ = false;
   int view_ = 0;
   int claim_ = 0;
+  int ticket_ = 0;
   int highest_epoch_ = 0;
   int retired_epoch_ = 0;
   int last_file_id_ = 0;

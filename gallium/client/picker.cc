@@ -25,6 +25,7 @@
 #include "base/task/thread_pool.h"
 #include "gallium/client/audio.h"
 #include "gallium/client/browser.h"
+#include "gallium/client/devtools.h"
 #include "gallium/client/input.h"
 #include "gallium/client/local_file.h"
 #include "gallium/client/preview.h"
@@ -512,6 +513,10 @@ class Picker final : public views::View,
   void TabSelectedAt(int index) override;
   void Close(std::u16string_view message);
 
+  void Inspect(std::string_view action);
+  std::unique_ptr<DevTools> tools_;
+  int retired_ticket_ = 0;
+  raw_ptr<views::MdTextButton> inspect_ = nullptr;
   void DecidePermission(std::string_view action);
   void FileEvent(FileMessage message);
   void FileSelected(const ui::SelectedFileInfo& file, int index) override;
@@ -744,6 +749,7 @@ void Picker::BuildWorkView() {
   address_->SetController(this);
   address_->SetReadOnly(true);
   row->SetFlexForView(address_, 1);
+  inspect_ = button("inspect", u"DevTools");
   new_tab_ = button("newTab", u"New tab");
   close_tab_ = button("closeTab", u"Close tab");
   takeover_ = button("takeover", u"Take control");
@@ -771,6 +777,7 @@ void Picker::BuildWorkView() {
   page_ = work_->AddChildView(std::make_unique<PageView>(
       base::BindRepeating(&Picker::Send, base::Unretained(this))));
   layout->SetFlexForView(page_, 1);
+  AddAccelerator(ui::Accelerator(ui::VKEY_F12, ui::EF_NONE));
   AddAccelerator(ui::Accelerator(ui::VKEY_L, ui::EF_CONTROL_DOWN));
   AddAccelerator(ui::Accelerator(ui::VKEY_R, ui::EF_CONTROL_DOWN));
   AddAccelerator(
@@ -803,7 +810,9 @@ bool Picker::AcceleratorPressed(const ui::Accelerator& accelerator) {
   if (!connection_ || !state_.view) {
     return true;
   }
-  if (accelerator.key_code() == ui::VKEY_L) {
+  if (accelerator.key_code() == ui::VKEY_F12) {
+    Navigate("inspect");
+  } else if (accelerator.key_code() == ui::VKEY_L) {
     address_->RequestFocus();
     address_->SelectAll(false);
   } else if (accelerator.IsShiftDown()) {
@@ -816,7 +825,35 @@ bool Picker::AcceleratorPressed(const ui::Accelerator& accelerator) {
   return true;
 }
 
+void Picker::Inspect(std::string_view action) {
+  if (!tools_ || !state_.ticket) {
+    return;
+  }
+  Send("inspect",
+       base::DictValue().Set("action", action).Set("ticket", state_.ticket));
+  if (action == "close") {
+    retired_ticket_ = state_.ticket;
+    state_.ticket = 0;
+    inspect_->SetEnabled(false);
+  }
+}
+
 void Picker::Navigate(std::string_view op) {
+  if (op == "inspect") {
+    if (!state_.ticket || !GetWidget()->IsActive()) {
+      return;
+    }
+    if (tools_ && tools_->open()) {
+      Inspect("refresh");
+      return;
+    }
+    tools_ = std::make_unique<DevTools>(
+        *GetWidget(),
+        base::BindRepeating(&Picker::Inspect, weak_.GetWeakPtr(), "refresh"),
+        base::BindOnce(&Picker::Inspect, weak_.GetWeakPtr(), "close"));
+    Inspect("open");
+    return;
+  }
   if (op == "destroySession") {
     ConfirmDestroy(false);
   }
@@ -887,6 +924,14 @@ void Picker::Send(std::string_view op, base::DictValue fields) {
   if (op == "reset" || op == "selectTab" || op == "navigate" ||
       op == "closeTab" || op == "newTab" || op == "destroySession" ||
       op == "reload" || op == "back" || op == "forward") {
+    if (tools_) {
+      Inspect("close");
+      tools_.reset();
+      if (!writer_) {
+        // Enqueuing close can itself hit backpressure and start a reconnect.
+        return;
+      }
+    }
     if (op == "selectTab" || op == "newTab") {
       page_->StopPreview();
     } else {
@@ -987,6 +1032,9 @@ void Picker::Close(std::u16string_view message) {
 }
 
 void Picker::ClearWork() {
+  tools_.reset();
+  retired_ticket_ = 0;
+  inspect_->SetEnabled(false);
   permission_->SetVisible(false);
   ClearFile();
   video_layer_ = 0;
@@ -1026,6 +1074,13 @@ void Picker::ShowState(BrowserState state) {
   }
   bool changed = state_.view != state.view;
   bool authority_changed = changed || state.claim != state_.claim;
+  if (state.ticket == retired_ticket_) {
+    state.ticket = 0;
+  }
+  if (authority_changed || state.ticket != state_.ticket) {
+    tools_.reset();
+  }
+  inspect_->SetEnabled(state.ticket > 0);
   if (authority_changed || state.url != state_.url) {
     ClearFile();
   }
@@ -1264,6 +1319,12 @@ void Picker::Present(Update update) {
   }
   if (auto* state = std::get_if<BrowserState>(&update)) {
     ShowState(std::move(*state));
+  } else if (auto* inspection = std::get_if<Inspection>(&update)) {
+    if (tools_ && tools_->open() && inspection->view == state_.view &&
+        inspection->claim == state_.claim &&
+        inspection->ticket == state_.ticket) {
+      tools_->Show(std::move(*inspection));
+    }
   } else if (auto* clipboard = std::get_if<ClipboardText>(&update)) {
     page_->ClipboardReply(*clipboard);
   } else {

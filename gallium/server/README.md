@@ -111,6 +111,35 @@ in-flight packet and a stop slot per renderer. The attachment mailbox replaces
 PCM, never queues behind an image credit. See [wire limits](../protocol/README.md)
 and the fixture for playback, teardown and residual limitations.
 
+## Read-only DevTools policy
+
+An explicit [controller request](../protocol/README.md#read-only-inspection)
+starts inspection only for a live, stamped, nonopaque primary HTTP(S)
+document. The fixed isolated-world traversal uses the first embedder world;
+extensions start one higher. It reads only light-DOM element names, IDs and
+classes, with depth/count/field limits before serialization. It never enters
+an iframe, evaluates client-provided code or requests a screenshot.
+
+For console messages, Gallium uses content's default null DevTools manager
+delegate instead of Headless's trusted-only command handlers. The internal
+untrusted page client denies worker, WebUI, local file, unsafe and other frame
+attachment. Its sole fixed command is `Runtime.enable`. It accepts only string
+arguments of log/info/debug/warning/error calls in the exact main frame's
+default execution context after the enable acknowledgement. It drops replay,
+objects, locations, stack traces, child and isolated contexts. The session
+closes on events over 32 KiB, more than 256 events in a one-second window,
+or more than 4 MiB total internal protocol traffic. These are post-delivery
+limits; they don't prevent Chromium from constructing an expensive event.
+There is no listening port, debugger switch, command tunnel or remote REPL.
+
+On a **disposable** server serve `gallium/fixtures` at `127.0.0.1:38762`
+(with `localhost` also reaching that listener). Run
+`python3 gallium/server/devtools_test.py HOST BUILD_ID` from the client.
+For the native check open `http://127.0.0.1:38762/devtools/`, press F12,
+select `section#initial.sample`, click **Mutate and log**, refresh, then
+select `section#changed.sample`. Filter for `Yellow` to leave just the
+warning. Reload or take control from another client to dismiss the inspector.
+
 ## Browser permission policy
 
 The only interactive permission is **Window management** (`getScreenDetails()`),
@@ -328,7 +357,7 @@ gallium/provision.sh --out "$out" --server me@browser --client workstation \
   `--restart` **loses all live sessions**. Only runtime files are replaced;
   profile, cache, existing unit and drop-ins stay in place. A missing unit
   is installed, not enabled. The server is started even on first install.
-  The script verifies service state, socket ownership/modes and a `gallium/12`
+  The script verifies service state, socket ownership/modes and a `gallium/13`
   hello from the client host. No session is selected or created.
 - `--launch` requests the native picker through the client's existing
   Wayland systemd user environment. It neither injects display credentials

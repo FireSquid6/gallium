@@ -41,6 +41,7 @@
 #include "chrome/common/extensions/chrome_extensions_client.h"
 #include "content/public/app/content_main.h"
 #include "content/public/browser/browser_thread.h"
+#include "content/public/browser/devtools_manager_delegate.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/site_isolation_policy.h"
@@ -361,6 +362,13 @@ void Stream(int socket, SessionServer& server) {
         (!next.file.empty() && !server.SendSnapshot(next.file))) {
       break;
     }
+    // A takeover/reset may have revoked this reply during an earlier write.
+    if (!next.inspection.empty() && !client->closed &&
+        Directory().Current(client->reconnect_id, client->generation) &&
+        client->inspection_ticket == next.ticket &&
+        !server.SendSnapshot(next.inspection)) {
+      break;
+    }
     if (next.destroyed) {
       break;
     }
@@ -441,6 +449,13 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
  public:
   explicit BrowserClient(headless::HeadlessBrowserImpl* browser)
       : HeadlessContentBrowserClient(browser) {}
+
+  // Headless adds privileged command handlers and requires trusted clients.
+  // Use content's default: no embedder domains, no headless session.
+  std::unique_ptr<content::DevToolsManagerDelegate>
+  CreateDevToolsManagerDelegate() override {
+    return nullptr;
+  }
 
   void AppendExtraCommandLineSwitches(base::CommandLine* command,
                                       int id) override {

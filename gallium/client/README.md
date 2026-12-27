@@ -40,6 +40,24 @@ reset. Unsupported content clears the page but keeps reading, while invalid
 data and connection loss clear the page and terminate the stream.
 See the [M4 fixture](../fixtures/m4/README.md) for browsing checks.
 
+### Native DevTools
+
+On a controlled, rendered HTTP(S) tab, click **DevTools** or press **F12**.
+A nonmodal Views widget opens without resizing the page. Scroll the indented
+main-document element list and select a row to see its snapshot position,
+tag, ID and classes. Click **Refresh DOM and console** after changing the
+page; this replaces the snapshot and clears selection. Console capture starts
+at open, not page load. Filter locally by level or substring (ASCII
+case-insensitive). Close the window to stop capture. Navigation, reset,
+control loss, disconnection or an inspection budget overrun can close it;
+reopen explicitly. Console strings and DOM labels are untrusted page data
+and may contain sensitive information.
+
+This is a read-only snapshot viewer, not Chromium's full frontend, a console
+REPL, raw CDP access or automation. It doesn't inspect frames, shadow DOM,
+form values, text nodes, arbitrary attributes, workers or extension worlds.
+See the [wire limits](../protocol/README.md#read-only-inspection).
+
 ### Controller scroll preview
 
 For a [certified root picture](../protocol/README.md) the reader also paints

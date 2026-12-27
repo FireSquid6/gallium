@@ -138,6 +138,8 @@ executable("gallium_server") {
     "files.h",
     "input.cc",
     "input.h",
+    "inspector.cc",
+    "inspector.h",
     "server_main.cc",
     "tabs.cc",
     "tabs.h",

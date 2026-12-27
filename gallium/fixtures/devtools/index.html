@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Inspect ready</title>
+<style>body {margin:0;font:20px sans-serif} button {width:260px;height:64px;font:inherit} iframe {width:160px;height:60px}</style>
+<button id="mutate">Mutate and log</button>
+<button id="oversize" onclick="console.log('x'.repeat(40000))">Oversize message</button>
+<section id="initial" class="sample">Main document</section>
+<form><input name="parentElement" type="password" value="FORM_SECRET"><input name="getAttribute"></form>
+<iframe src="child.html"></iframe>
+<iframe src="http://localhost:38762/devtools/child.html"></iframe>
+<script>
+console.log('REPLAY_SECRET');
+const section = document.querySelector('section');
+let replies = 0;
+window.onmessage = event => {
+  if (event.data === 'logged' && ++replies === 2) {
+    console.log('main message');
+    console.warn('yellow warning');
+    console.error('red error', {secret: 'OBJECT_SECRET'});
+    document.title = 'Mutation complete';
+  }
+};
+document.querySelector('button').onclick = () => {
+  replies = 0;
+  section.id = 'changed';
+  section.textContent = 'Updated';
+  for (const frame of document.querySelectorAll('iframe')) frame.contentWindow.postMessage('log', '*');
+};
+</script>

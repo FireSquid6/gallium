@@ -37,6 +37,8 @@ struct Outbox {
   std::string state;
   std::string clipboard;
   std::string file;
+  int ticket = 0;
+  std::string inspection;
   int video_layer = 0;
   std::string audio;
   int64_t audio_ticks = 0;
@@ -59,6 +61,7 @@ struct Attachment {
   const base::ScopedFD event;
   std::atomic<bool> closed{false};
   std::atomic<int> queued{0};
+  std::atomic<int> inspection_ticket{0};
   base::Lock lock;
   Outbox pending GUARDED_BY(lock);
 

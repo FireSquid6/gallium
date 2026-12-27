@@ -47,7 +47,7 @@ whitespace. At most 128 names; the complete list fits in one frame.
 
 | Request (tab-separated fields) | Reply |
 | --- | --- |
-| `hello`, `gallium/12`, build ID | `ready`, `gallium/12`, same ID; or `incompatible` then close |
+| `hello`, `gallium/13`, build ID | `ready`, `gallium/13`, same ID; or `incompatible` then close |
 | `list` | `names` followed by zero or more name fields |
 | `create`, name | `created`, `exists` or `full` |
 | `select`, name | `selected`, reconnect ID; or `missing` or `full` |
@@ -142,6 +142,26 @@ request per tab. The only response is `op: "permission"` with current `view`,
 `claim`, `token` and `action` (`allow`, `deny`, `dismiss`). The browser
 rechecks ownership, document and deadline before accepting a decision. No
 client-supplied origin, permission type or persistent grant is accepted.
+
+### Read-only inspection
+
+Protocol 13 adds an optional positive `ticket` to controller state for an
+eligible current view. A command consists of exactly `op: "inspect"`, `view`,
+`claim`, `ticket`, and `action` (`open`, `refresh`, or `close`). The ticket is
+a correlation tag, not a credential. The server checks the live attachment,
+reconnect generation, controller, claim, selected tab, primary document and
+stamped root capture. Open and refresh share a 200 ms minimum interval, with
+one delayed request and one DOM read outstanding at most. Close, navigation,
+root invalidation, reset, tab change, renderer loss, disconnect and takeover
+invalidate the inspection. Both worker and client check queued replies against
+the current ticket. An old ticket never reopens a new document.
+
+The reply is exactly `kind: "inspection"`, `view`, `claim`, `ticket`, `dom`
+and `console` (256 KiB total). Both lists contain plain UTF-8 strings. DOM is
+preorder, at most 128 elements through depth 16, 768 bytes per row. Console is
+at most 64 recent lines of 512 bytes each. No extra stream, arbitrary method,
+object ID, script, selector or remote node handle is accepted. Selection and
+filtering are local. Replies use a single replaceable mailbox slot.
 
 ### Small-file exchange
 

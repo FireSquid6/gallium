@@ -37,11 +37,12 @@
 #include "content/public/browser/render_widget_host_observer.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
+#include "extensions/browser/extensions_browser_client.h"
 #include "gallium/protocol/session.h"
 #include "gallium/server/compose.h"
 #include "gallium/server/files.h"
 #include "gallium/server/input.h"
-#include "extensions/browser/extensions_browser_client.h"
+#include "gallium/server/inspector.h"
 #include "headless/lib/browser/headless_browser_context_impl.h"
 #include "headless/lib/browser/headless_permission_manager.h"
 #include "headless/lib/browser/headless_web_contents_impl.h"
@@ -69,6 +70,7 @@ headless::HeadlessBrowserContext* g_context = nullptr;
 int g_next_view = 0;
 int g_sequence = 0;
 int g_epoch = 0;
+int g_ticket = 0;
 uint64_t g_fence = 0;
 struct Session;
 
@@ -145,7 +147,10 @@ class Tab final : public content::WebContentsObserver,
     }
   }
 
-  ~Tab() override { StopObserving(); }
+  ~Tab() override {
+    StopInspection();
+    StopObserving();
+  }
 
   std::string Title() const {
     std::string title;
@@ -176,7 +181,10 @@ class Tab final : public content::WebContentsObserver,
   void RequestPermission(Host* frame, PermissionReply reply);
   void AnswerPermission(const base::DictValue& command);
   void ResetPermission();
+  void Inspect(const Client& client, const base::DictValue& command);
+  void StopInspection();
   void CancelPrompts() {
+    StopInspection();
     files.Cancel();
     ResetPermission();
   }
@@ -187,6 +195,16 @@ class Tab final : public content::WebContentsObserver,
   int claim = 0;
 
  private:
+  bool Inspectable(const Client& client);
+  bool UpdateTicket(const Client& client);
+  void EndInspection(const Client& client);
+  void Inspected(base::ListValue rows, base::ListValue lines);
+  int ticket_ = 0;
+  viz::SurfaceId inspection_root_;
+  std::set<int64_t> navigating_;
+  std::unique_ptr<Inspector> inspector_;
+  base::TimeTicks last_inspection_;
+  base::OneShotTimer inspection_timer_;
   Host* Live(const viz::SurfaceId& surface);
   void Dispatch();
   void Query(const viz::SurfaceId& surface, gfx::PointF point);
@@ -223,6 +241,13 @@ class Tab final : public content::WebContentsObserver,
   void DidStartLoading() override;
   void DidStopLoading() override;
   void DidStartNavigation(content::NavigationHandle* navigation) override {
+    if (navigation->IsInPrimaryMainFrame()) {
+      navigating_.insert(navigation->GetNavigationId());
+      StopInspection();
+      if (auto client = controller.lock(); client && client->view == view) {
+        State(client);
+      }
+    }
     if (grant_ && navigation->IsSameDocument() && !fence_.tag) {
       // A history change during a press does not release the button.
       const bool resume = RetireLease();
@@ -516,6 +541,125 @@ void Destroyed(const Client& client) {
   client->Wake();
 }
 
+bool Tab::Inspectable(const Client& client) {
+  if (!client || client->closed || client->selecting || client->view != view ||
+      !claim || controller.lock() != client || !navigating_.empty() ||
+      !Directory().Current(client->reconnect_id, client->generation)) {
+    return false;
+  }
+  auto* main = web_contents()->GetPrimaryMainFrame();
+  auto capture = captures_.find(main->GetGlobalId());
+  return !main->GetWebUI() &&
+         main->GetLastCommittedURL().spec().size() <= kMaxUrl &&
+         main->GetLastCommittedURL().SchemeIsHTTPOrHTTPS() &&
+         !main->GetLastCommittedOrigin().opaque() &&
+         main->GetLastCommittedURL() == web_contents()->GetVisibleURL() &&
+         Live(root_) == main && capture != captures_.end() &&
+         capture->second.surface == root_ && capture->second.paint &&
+         capture->second.document == main->GetDocumentToken() &&
+         uncertain_document_ != capture->second.document;
+}
+
+void Tab::StopInspection() {
+  if (auto client = controller.lock(); client && ticket_) {
+    int expected = ticket_;
+    client->inspection_ticket.compare_exchange_strong(expected, 0);
+    base::AutoLock lock(client->lock);
+    if (client->pending.ticket == ticket_) {
+      client->pending.inspection.clear();
+    }
+  }
+  ticket_ = 0;
+  inspection_timer_.Stop();
+  inspector_.reset();
+}
+
+bool Tab::UpdateTicket(const Client& client) {
+  if (controller.lock() != client) {
+    return false;
+  }
+  int previous = ticket_;
+  if (!Inspectable(client)) {
+    StopInspection();
+  } else if (!ticket_ || root_ != inspection_root_) {
+    StopInspection();
+    if (Issue(g_ticket)) {
+      inspection_root_ = root_;
+      client->inspection_ticket = ticket_ = g_ticket;
+    }
+  }
+  return previous != ticket_;
+}
+
+void Tab::EndInspection(const Client& client) {
+  StopInspection();
+  if (!client->closed && client->view == view && controller.lock() == client) {
+    State(client);
+  }
+}
+
+void Tab::Inspect(const Client& client, const base::DictValue& command) {
+  auto* action = command.FindString("action");
+  if (!action || command.size() != 5 || !ticket_ ||
+      command.FindInt("ticket") != ticket_ || !Inspectable(client) ||
+      root_ != inspection_root_) {
+    return;
+  }
+  if (*action == "close") {
+    EndInspection(client);
+    return;
+  }
+  if (*action != (inspector_ ? "refresh" : "open")) {
+    return;
+  }
+  auto now = base::TimeTicks::Now();
+  auto delay = last_inspection_ + base::Milliseconds(200) - now;
+  if (delay.is_positive()) {
+    if (!inspection_timer_.IsRunning()) {
+      inspection_timer_.Start(
+          FROM_HERE, delay,
+          base::BindOnce(&Tab::Inspect, base::Unretained(this), client,
+                         command.Clone()));
+    }
+    return;
+  }
+  inspection_timer_.Stop();
+  last_inspection_ = now;
+  if (!inspector_) {
+    inspector_ = std::make_unique<Inspector>(
+        *web_contents()->GetPrimaryMainFrame(),
+        base::BindRepeating(&Tab::Inspectable, base::Unretained(this), client),
+        base::BindOnce(&Tab::EndInspection, base::Unretained(this), client));
+    if (!inspector_->Start()) {
+      EndInspection(client);
+      return;
+    }
+  }
+  inspector_->Snapshot(base::BindOnce(&Tab::Inspected, base::Unretained(this)));
+}
+
+void Tab::Inspected(base::ListValue rows, base::ListValue lines) {
+  auto client = controller.lock();
+  if (!ticket_ || !Inspectable(client) || inspection_root_ != root_) {
+    return;
+  }
+  auto json = base::WriteJson(base::DictValue()
+                                  .Set("kind", "inspection")
+                                  .Set("view", view)
+                                  .Set("claim", claim)
+                                  .Set("ticket", ticket_)
+                                  .Set("dom", std::move(rows))
+                                  .Set("console", std::move(lines)));
+  if (!json || json->size() > 256 * 1024) {
+    return;
+  }
+  base::AutoLock lock(client->lock);
+  client->pending.view = view;
+  client->pending.ticket = ticket_;
+  client->pending.inspection = std::move(*json);
+  client->Wake();
+}
+
 void Tab::State(const Client& client) {
   auto& contents = *web_contents();
   auto& history = contents.GetController();
@@ -531,6 +675,10 @@ void Tab::State(const Client& client) {
                     .Set("loading", contents.IsLoading())
                     .Set("control", controller.lock() == client)
                     .Set("claim", controller.lock() == client ? claim : 0);
+  UpdateTicket(client);
+  if (ticket_ && controller.lock() == client) {
+    fields.Set("ticket", ticket_);
+  }
   if (permission_reply_ && controller.lock() == client) {
     fields.Set("windowManagement",
                base::DictValue()
@@ -569,6 +717,13 @@ void Tab::CloseAttachments() {
 void Tab::Render(const Client& client, bool reset) {
   if (client->selecting) {
     return;
+  }
+  const int previous_ticket = ticket_;
+  if (reset && controller.lock() == client) {
+    StopInspection();
+  }
+  if (UpdateTicket(client) || previous_ticket != ticket_) {
+    State(client);
   }
   if (reset && !Issue(g_sequence)) {
     CloseAttachments();
@@ -1174,6 +1329,10 @@ void Tab::DidStopLoading() {
   session_->Notify();
 }
 void Tab::DidFinishNavigation(content::NavigationHandle* navigation) {
+  navigating_.erase(navigation->GetNavigationId());
+  if (navigation->IsInPrimaryMainFrame()) {
+    StopInspection();
+  }
   if (navigation->HasCommitted() && !navigation->IsSameDocument() &&
       navigation->GetRenderFrameHost()->IsActive()) {
     generation_ = 0;
@@ -1200,6 +1359,8 @@ void Tab::TitleWasSet(content::NavigationEntry*) {
   session_->Notify();
 }
 void Tab::PrimaryMainFrameRenderProcessGone(base::TerminationStatus) {
+  StopInspection();
+  session_->Notify();
   ResetPermission();
   files.NewDocument();
   intent_ = 0;
@@ -1487,6 +1648,10 @@ void Dispatch(Client client, base::DictValue command) {
     return;
   }
   if (owner != client || command.FindInt("claim") != tab.claim) {
+    return;
+  }
+  if (*op == "inspect") {
+    tab.Inspect(client, command);
     return;
   }
   if (*op == "permission") {

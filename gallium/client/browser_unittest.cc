@@ -31,6 +31,32 @@ std::string State(std::string_view view,
                        {"view":2,"title":"B","claimed":true}]})"});
 }
 
+TEST(BrowserTest, InspectorRequiresCurrentTicketAndBoundedPlainRows) {
+  BrowserStream stream;
+  auto state = State("1");
+  state.pop_back();
+  auto packet = [](std::string_view rows) {
+    return base::StrCat(
+        {R"({"kind":"inspection","view":1,"claim":13,"ticket":7,"dom":)", rows,
+         R"(,"console":["log: hi"]})"});
+  };
+  auto invalid = [&](std::string_view rows) {
+    EXPECT_EQ(std::get<PageResult>(stream.Apply(packet(rows))).error(),
+              PageError::kInvalid);
+  };
+  stream.Apply(State("1"));
+  invalid("[]");
+  stream.Apply(state + R"(,"ticket":7})");
+  EXPECT_EQ(
+      std::get<Inspection>(stream.Apply(packet(R"(["html"])"))).dom.front(),
+      "html");
+  invalid(R"([{"objectId":"x"}])");
+  invalid(R"(["x\ny"])");
+  invalid("[\"" + std::string(769, 'x') + "\"]");
+  stream.Apply(state + R"(,"ticket":8})");
+  invalid("[]");
+}
+
 TEST(BrowserTest, ScrollRequiresMatchingControllerViewAndClaim) {
   constexpr std::string_view frame =
       R"({"view":1,"commit":1,"base":0,"width":40,"height":30,

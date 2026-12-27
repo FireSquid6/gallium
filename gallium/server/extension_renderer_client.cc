@@ -21,7 +21,8 @@ class RendererExtensions final : public extensions::ExtensionsRendererClient {
  public:
   bool IsIncognitoProcess() const override { return false; }
   int GetLowestIsolatedWorldId() const override {
-    return content::ISOLATED_WORLD_ID_CONTENT_END + 1;
+    // The first embedder world is reserved for Gallium's DOM inspector.
+    return content::ISOLATED_WORLD_ID_CONTENT_END + 2;
   }
 };
 

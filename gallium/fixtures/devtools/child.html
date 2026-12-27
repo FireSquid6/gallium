@@ -1,0 +1,11 @@
+<!doctype html>
+<div id="CHILD_SECRET">Child frame</div>
+<script>
+if (location.hostname === 'localhost') document.body.style.background = '#ffCCee';
+window.onmessage = event => {
+  if (event.source === parent && event.data === 'log') {
+    console.log('CHILD_SECRET ' + location.host);
+    parent.postMessage('logged', '*');
+  }
+};
+</script>

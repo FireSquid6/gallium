@@ -43,6 +43,12 @@ std::optional<BrowserState> ParseState(const base::DictValue& root, int view) {
   }
   BrowserState state{view,     *url,  *title, *back, *forward,
                      *loading, claim, {},     {},    {}};
+  if (root.contains("ticket")) {
+    state.ticket = root.FindInt("ticket").value_or(0);
+    if (!claim || state.ticket <= 0 || !GURL(*url).SchemeIsHTTPOrHTTPS()) {
+      return std::nullopt;
+    }
+  }
   if (root.contains("windowManagement")) {
     auto* prompt = root.FindDict("windowManagement");
     if (!prompt || prompt->size() != 2 || !*control) {
@@ -254,6 +260,34 @@ Update BrowserStream::Decode(std::string_view json, WheelStamp started) {
     }
     return ImageProgress{std::move(page)};
   }
+  if (kind && *kind == "inspection") {
+    int ticket = root->FindInt("ticket").value_or(0);
+    if (json.size() > 256 * 1024 || root->size() != 6 || view != view_ ||
+        !claim_ || root->FindInt("claim") != claim_ || ticket <= 0 ||
+        ticket != ticket_) {
+      return invalid;
+    }
+    Inspection result{view, claim_, ticket, {}, {}};
+    auto read = [](const base::ListValue* rows, size_t count, size_t bytes,
+                   std::vector<std::string>& output) {
+      if (!rows || rows->size() > count) {
+        return false;
+      }
+      for (const auto& row : *rows) {
+        if (!ValidText(row.GetIfString(), bytes) ||
+            row.GetString().find_first_of("\r\n") != std::string::npos) {
+          return false;
+        }
+        output.push_back(row.GetString());
+      }
+      return true;
+    };
+    if (!read(root->FindList("dom"), 128, 768, result.dom) ||
+        !read(root->FindList("console"), 64, 512, result.console)) {
+      return invalid;
+    }
+    return result;
+  }
   if (kind && *kind == "file") {
     int id = root->FindInt("id").value_or(0);
     auto* action = root->FindString("action");
@@ -308,6 +342,7 @@ Update BrowserStream::Decode(std::string_view json, WheelStamp started) {
     download_size_ = 0;
   }
   claim_ = state->claim;
+  ticket_ = state->ticket;
   if (view != view_) {
     view_ = view;
     resetting_ = false;
