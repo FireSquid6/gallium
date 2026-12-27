@@ -325,17 +325,17 @@ TEST(ExportTest, RedactsOnlySafeStaticNonGeneratorDraws) {
   EXPECT_EQ(encode(image), json);
 }
 
-class SolidGenerator : public cc::PaintImageGenerator {
+class NoDecodeGenerator : public cc::PaintImageGenerator {
  public:
-  explicit SolidGenerator(int size, bool decodable = true)
-      : PaintImageGenerator(SkImageInfo::MakeN32Premul(size, size), {}),
-        decodable_(decodable) {}
+  explicit NoDecodeGenerator(int size)
+      : PaintImageGenerator(SkImageInfo::MakeN32Premul(size, size), {}) {}
   sk_sp<const SkData> GetEncodedData() const override { return nullptr; }
   bool GetPixels(SkPixmap pixels,
                  size_t,
                  cc::PaintImage::GeneratorClientId,
                  uint64_t) override {
-    return decodable_ && pixels.erase(SkColors::kGreen);
+    ADD_FAILURE() << "Restricted image decoded";
+    return false;
   }
   bool QueryYUVA(const SkYUVAPixmapInfo::SupportedDataTypes&,
                  SkYUVAPixmapInfo*) const override {
@@ -353,27 +353,26 @@ class SolidGenerator : public cc::PaintImageGenerator {
   }
 
  private:
-  const bool decodable_;
   const cc::ImageHeaderMetadata metadata_;
 };
 
-TEST(ExportTest, DisplaysRestrictedImageOnlyForItsDirectResourceDraw) {
+TEST(ExportTest, RedactsRestrictedGeneratorBeforeDecode) {
   base::TestDiscardableMemoryAllocator allocator;
   base::DiscardableMemoryAllocator::SetInstance(&allocator);
   using Builder = cc::PaintImageBuilder;
   using Image = cc::PaintImage;
-  auto make = [](int size, bool decodable = true) {
+  auto make = [](int size) {
     return Builder::WithDefault()
         .set_id(Image::GetNextId())
-        .set_paint_image_generator(sk_make_sp<SolidGenerator>(size, decodable))
+        .set_paint_image_generator(sk_make_sp<NoDecodeGenerator>(size))
         .set_is_read_back_disallowed(true)
         .TakePaintImage();
   };
   const auto image = make(32);
   ASSERT_TRUE(image.GetImageHeaderMetadata());
   enum class Group { kNone, kOpacity, kMask };
-  auto encode = [](const Image& source, bool direct,
-                   Group group = Group::kNone) {
+  auto encode = [](const Image& source, Group group = Group::kNone,
+                   bool crop = false) {
     return Encode([&](cc::DisplayItemList& display) {
       cc::PaintFlags flags;
       flags.setColor(SK_ColorRED);
@@ -385,9 +384,10 @@ TEST(ExportTest, DisplaysRestrictedImageOnlyForItsDirectResourceDraw) {
         display.push<cc::SaveLayerOp>(flags);
         flags.setBlendMode(SkBlendMode::kSrcOver);
       }
-      flags.setDirectResourceImage(direct);
       display.push<cc::DrawImageRectOp>(
-          source, SkRect::MakeIWH(source.width(), source.height()),
+          source,
+          crop ? SkRect::MakeXYWH(8, 0, 16, 32)
+               : SkRect::MakeIWH(source.width(), source.height()),
           SkRect::MakeXYWH(32, 0, 32, 32), SkSamplingOptions(), &flags,
           SkCanvas::kStrict_SrcRectConstraint);
       if (group != Group::kNone) {
@@ -396,52 +396,43 @@ TEST(ExportTest, DisplaysRestrictedImageOnlyForItsDirectResourceDraw) {
     });
   };
   constexpr std::string_view no_assets = R"("assets":{})";
-  auto expect_shown = [&](const std::string& json) {
-    auto page = Replay(json);
-    ASSERT_TRUE(page.has_value()) << json;
-    EXPECT_FALSE(page->protected_images);
-    EXPECT_EQ(page->bitmap.getColor(40, 15), SK_ColorGREEN);
-    EXPECT_EQ(page->bitmap.getColor(31, 15), SK_ColorRED);
-  };
-  auto expect_redacted = [&](const std::string& json) {
+  auto expect_redacted = [&](const std::string& json, bool opacity = false) {
     EXPECT_NE(json.find(no_assets), std::string::npos) << json;
     auto page = Replay(json);
     ASSERT_TRUE(page.has_value()) << json;
     EXPECT_TRUE(page->protected_images);
-    EXPECT_NE(page->bitmap.getColor(40, 15), SK_ColorGREEN);
+    EXPECT_EQ(page->bitmap.getColor(31, 15), SK_ColorRED);
+    if (!opacity) {
+      EXPECT_EQ(page->bitmap.getColor(40, 15), SK_ColorLTGRAY);
+    }
   };
 
-  expect_shown(encode(image, true));
-  EXPECT_TRUE(image.is_read_back_disallowed());
-  expect_redacted(encode(image, false));
+  const auto full = encode(image);
+  expect_redacted(full);
+  EXPECT_EQ(encode(image, Group::kNone, /*crop=*/true), full);
+  expect_redacted(encode(image, Group::kOpacity), /*opacity=*/true);
   expect_redacted(
       encode(Builder::WithCopy(image)
                  .set_completion_state(Image::CompletionState::kPartiallyDone)
-                 .TakePaintImage(),
-             true));
-  expect_redacted(encode(make(32, /*decodable=*/false), true));
+                 .TakePaintImage()));
 
   constexpr auto* unsupported = R"({"error":"unsupported"})";
-  EXPECT_EQ(encode(image, true, Group::kMask), unsupported);
+  EXPECT_EQ(encode(image, Group::kMask), unsupported);
   EXPECT_EQ(
-      encode(Builder::WithCopy(image).set_is_multipart(true).TakePaintImage(),
-             true),
+      encode(Builder::WithCopy(image).set_is_multipart(true).TakePaintImage()),
       unsupported);
   EXPECT_EQ(encode(Builder::WithCopy(image)
                        .set_animation_type(Image::AnimationType::kAnimated)
-                       .TakePaintImage(),
-                   true),
+                       .TakePaintImage()),
             unsupported);
 
-  const auto large = make(513);
-  expect_shown(encode(large, true));
-  expect_redacted(encode(large, false));
+  expect_redacted(encode(make(513)));
   base::DiscardableMemoryAllocator::SetInstance(nullptr);
 }
 
-class SplitGenerator : public SolidGenerator {
+class SplitGenerator : public NoDecodeGenerator {
  public:
-  SplitGenerator() : SolidGenerator(1024) {}
+  SplitGenerator() : NoDecodeGenerator(1024) {}
   bool GetPixels(SkPixmap pixels,
                  size_t,
                  cc::PaintImage::GeneratorClientId,

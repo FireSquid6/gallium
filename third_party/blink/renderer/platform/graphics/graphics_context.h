@@ -366,8 +366,7 @@ class PLATFORM_EXPORT GraphicsContext {
                  RespectImageOrientationEnum = kRespectImageOrientation,
                  Image::ImageClampingMode clamping_mode =
                      Image::ImageClampingMode::kClampImageToSourceRect,
-                 const ImageNodeAnimationInfo* = nullptr,
-                 bool is_direct_resource_image = false);
+                 const ImageNodeAnimationInfo* = nullptr);
   void DrawImageRRect(Image&,
                       Image::ImageDecodingMode,
                       const ImageAutoDarkMode& auto_dark_mode,

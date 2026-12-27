@@ -22,7 +22,8 @@ sys.path.insert(0, str(Path(__file__).parents[1] / 'fixtures/opaque-image'))
 from server import COLORS, PORT, SIZE  # noqa: E402
 
 ORIGIN = f'http://127.0.0.1:{PORT}/'
-IDS = {}
+# Chromium's 14x16 broken-image icon for the denied and truncated requests.
+IDS = {'cd40fe5635bd49d1030b908134993e03748f2a69f46c4b6ebeb5cb0eb06f07f3': 'broken'}
 for color_name, rgb in COLORS.items():
     pixels = base64.b64encode((rgb + b'\xff') * SIZE * SIZE).decode()
     body = json.dumps(['static', SIZE, SIZE, pixels], separators=(',', ':'))
@@ -40,7 +41,8 @@ class Page:
         self.state = state
         self.layers = {}
         self.order = []
-        self.assets = set()
+        self.allowed = set()
+        self.chunks = set()
         self.commit = 0
         self.errors = []
 
@@ -49,6 +51,13 @@ class Page:
         if event.get('kind') == 'state':
             self.state = event
         elif event.get('kind') == 'images':
+            for key, chunk in event['chunks'].items():
+                assert IDS.get(key) in self.allowed, key
+                name = IDS[key]
+                width, height = (14, 16) if name == 'broken' else (SIZE, SIZE)
+                body = json.dumps(['static', width, height, chunk], separators=(',', ':'))
+                assert hashlib.sha256(body.encode()).hexdigest() == key
+                self.chunks.add(name)
             self.peer.command('imageAck', self.view)
         elif 'error' in event:
             self.errors.append(event['error'])
@@ -56,11 +65,12 @@ class Page:
         elif 'commit' in event:
             if not event['base']:
                 self.layers = {}
-                self.assets = set()
             else:
                 assert event['base'] == self.commit
             self.commit = event['commit']
-            self.assets |= event['assets'].keys()
+            for key, asset in event['assets'].items():
+                if asset[0] in ('pending', 'image', 'static', 'video-zlib'):
+                    assert IDS.get(key) in self.allowed, key
             self.order = event.get('order', self.order)
             for layer in event['layers']:
                 if 'ops' in layer:
@@ -78,7 +88,7 @@ class Page:
                 if op[0] == name]
 
     def shown(self):
-        return sorted(IDS[op[5]] for op in self.ops('image') if op[5] in IDS)
+        return sorted(IDS[op[5]] for op in self.ops('image') if IDS.get(op[5]) in COLORS)
 
     def navigate(self, path):
         self.errors = []
@@ -90,37 +100,45 @@ def check(host, build, kill=None):
         page = Page(stack, host, build)
         peer = page.peer
 
-        direct = ['before', 'granted', 'plain', 'plain', 'plain']
+        page.navigate('direct')
+        page.wait(lambda: page.state['title'] == 'Direct' and
+                  not page.state['loading'] and len(page.ops('protected-image')) == 2)
+        assert page.ops('protected-image') == [
+            ['protected-image', 0, 0, 64, 64], ['protected-image', 0, 64, 32, 64]]
+        assert not page.ops('image') and not page.chunks
+        assert 'unsupported' not in page.errors, page.errors
+        print('PASS full and cropped opaque draws: placeholders, no image bytes')
+
+        page.allowed = {'before', 'granted', 'broken'}
         page.navigate('page')
         page.wait(lambda: page.state['title'].startswith('canvas ') and
-                  page.shown() == direct and
-                  [op[2] for op in page.ops('protected-image')] == [192])
+                  page.shown() == ['before', 'granted'] and
+                  page.chunks >= {'before', 'granted'} and
+                  sorted(op[2] for op in page.ops('protected-image')) == [0, 64, 128, 192])
         assert page.state['title'] == 'canvas SecurityError', page.state['title']
-        assert {IDS.get(key) for key in page.assets} >= {'before', 'granted', 'plain'}
         assert 'unsupported' not in page.errors, page.errors
-        print('PASS direct opaque images shown, canvas still tainted')
+        print('PASS same-origin and CORS images, canvas still tainted')
 
+        page.allowed.add('after')
         for action in ('down', 'up'):
             peer.command('mouse', page.view, claim=page.claim, x=10, y=10,
                          type=action, button=1, clicks=1, mods=0,
                          presented=page.commit)
-        page.wait(lambda: 'after' in page.shown())
-        assert 'before' not in page.shown()
-        leaked = {'background', 'canvas', 'denied'} & {
-            IDS.get(key) for key in page.assets}
-        assert not leaked, leaked
-        print('PASS replacement shown; background, canvas and denied withheld')
+        page.wait(lambda: page.shown() == ['after', 'granted'] and 'after' in page.chunks)
+        print('PASS click replacement; background, canvas and denied withheld')
 
+        page.allowed.clear()
         page.navigate('masked')
         page.wait(lambda: page.state['title'] == 'Masked' and
-                  page.shown() == ['masked'])
+                  ('unsupported' in page.errors or
+                   (not page.state['loading'] and len(page.ops('protected-image')) == 1)))
+        assert not page.shown(), page.shown()
         page.navigate('tainted')
         page.wait(lambda: page.state['title'] == 'Tainted canvas painted' and
                   ('unsupported' in page.errors or
                    any(op[5] == 'FF00FF00' for op in page.ops('rect'))))
         assert not page.shown(), page.shown()
-        assert not {IDS.get(key) for key in page.assets} - {None}
-        print('PASS masked image shown, painted canvas pixels withheld:',
+        print('PASS masked image and painted canvas pixels withheld:',
               page.errors, [op[0] for op in page.ops('protected-image')])
 
         page.navigate('old')

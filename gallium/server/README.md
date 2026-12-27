@@ -279,16 +279,11 @@ isolated root pictures. A readback-denied static image with no generator
 header can be marked without decoding only with a complete non-lazy,
 non-texture backing, never a record or multipart source.
 
-An ordinary cross-origin `<img>` is also readback-denied, although every
-browser displays it. `ImagePainter` therefore marks that one draw
-(`PaintFlags::setDirectResourceImage`) when an HTML image element paints the
-bitmap its own fetch produced. The exporter shows a denied image only for a
-marked draw of a complete, static, non-multipart generator, never as a mask
-source, and otherwise keeps the placeholder. The mark belongs to the draw, not to the
-`PaintImage`; it is cleared on paint-op deserialization and never changes
-`is_read_back_disallowed`, canvas tainting or CORS. Page scripts gain nothing:
-pixels go only to the authenticated viewer. CSS backgrounds, canvas, video,
-animated cross-origin images and cross-origin mask sources remain denied. See the
+`is_read_back_disallowed` also covers ordinary no-CORS cross-origin `<img>`
+draws. The exporter never decodes these for display, even for a crop: a static
+asset would transfer the backing, not just the visible pixels. Safe draws get
+only a gray `protected-image` rectangle; unsafe draws fail closed. Same-origin
+and CORS-authorized images retain the normal bounded asset path. See the
 [two-origin check](../fixtures/opaque-image/README.md). Other compositor
 masks or surfaces, unsupported paint/shaders, GPU-backed images and generic
 video paint fail visibly, not via a readback. An

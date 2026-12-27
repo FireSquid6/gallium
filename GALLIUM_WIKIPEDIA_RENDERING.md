@@ -1,5 +1,7 @@
 # Wikipedia rendering
 
+**Historical W1–W3 report.** The direct `<img>` exception described below was removed. Readback-denied draws now produce gray placeholders when safe, otherwise refusal. The linked opaque-image probe has been updated accordingly.
+
 - [Fixes and verification](#fixes-and-verification) (W2, W3)
 - [W1 diagnosis](#w1-diagnosis), kept as written; its "no persistent article refusal" finding was incomplete.
 

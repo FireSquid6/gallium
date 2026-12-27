@@ -32,6 +32,11 @@ def png(color, truncated=False):
             chunk(b'IEND', b''))
 
 
+DIRECT = f'''<!doctype html><title>Direct</title>
+<style>body{{margin:0}}img{{display:block;height:64px;object-fit:cover}}</style>
+<img width=64 src="http://localhost:{PORT}/plain.png">
+<img width=32 src="http://localhost:{PORT}/plain.png">'''
+
 PAGE = '''<!doctype html><title>Loading fixture</title>
 <style>body{margin:0;font:16px sans-serif} img,div{display:block;width:64px;height:64px}
 .crop{width:32px;object-fit:cover} .bg{background:url(OTHER/background.png) 0/cover no-repeat}
@@ -39,7 +44,7 @@ PAGE = '''<!doctype html><title>Loading fixture</title>
 <img src="OTHER/plain.png"><img class="crop" src="OTHER/plain.png">
 <img class="half" src="OTHER/plain.png"><div class="bg"></div>
 <img crossorigin src="OTHER/granted.png"><img crossorigin src="OTHER/denied.png">
-<img src="OTHER/truncated.png"><img id="swap" src="OTHER/before.png">
+<img src="OTHER/truncated.png"><img id="swap" src="/before.png">
 <script>
 const source = new Image();
 source.onload = () => {
@@ -52,7 +57,7 @@ source.onload = () => {
   document.title = 'canvas ' + result;
 };
 source.src = 'OTHER/canvas.png';
-onclick = () => { swap.src = 'OTHER/after.png'; };
+onclick = () => { swap.src = '/after.png'; };
 </script>'''.replace('OTHER', f'http://localhost:{PORT}')
 
 MASKED = f'''<!doctype html><title>Masked</title>
@@ -82,7 +87,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         name = self.path[1:].removesuffix('.png')
-        if self.path == '/page':
+        if self.path == '/direct':
+            self.reply(DIRECT.encode())
+        elif self.path == '/page':
             self.reply(PAGE.encode())
         elif self.path == '/masked':
             self.reply(MASKED.encode())

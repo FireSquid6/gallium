@@ -767,8 +767,7 @@ class Encoder {
     // Without a generator header a lazy image could be a paint record.
     // Only a complete static backing needs no decoder metadata to redact.
     const bool generator = image.GetImageHeaderMetadata() != nullptr;
-    const bool restricted = image.is_read_back_disallowed();
-    auto redact = [&] {
+    if (image.is_read_back_disallowed()) {
       VLOG(1) << "gallium protected image generator=" << generator
               << " size=" << image.width() << "x" << image.height();
       return is_static && !image.is_multipart() &&
@@ -776,12 +775,6 @@ class Encoder {
                             image.completion_state() ==
                                 cc::PaintImage::CompletionState::kDone)) &&
              Placeholder("protected-image", dst, alpha, /*allow_opacity=*/true);
-    };
-    if (restricted &&
-        (!draw.flags.isDirectResourceImage() || !generator || !is_static ||
-         image.is_multipart() || mask_depth_ ||
-         image.completion_state() != cc::PaintImage::CompletionState::kDone)) {
-      return redact();
     }
     if (!generator) {
       return false;
@@ -825,9 +818,6 @@ class Encoder {
         info.computeMinByteSize() > limit - used) {
       LOG(INFO) << "gallium image byte budget used=" << used
                 << " size=" << image.width() << "x" << image.height();
-      if (restricted && layer_depth_) {
-        return redact();
-      }
       return is_static && Placeholder("budget-image", dst, alpha);
     }
     used += info.computeMinByteSize();
@@ -835,9 +825,6 @@ class Encoder {
     SkPixmap pixmap(source, pixels.data(), source.minRowBytes());
     if (!image.Decode(pixmap, frame, cc::AuxImage::kDefault,
                       cc::PaintImage::kDefaultGeneratorClientId)) {
-      if (restricted) {
-        return redact();
-      }
       LOG(ERROR) << "gallium unsupported image decode";
       return false;
     }

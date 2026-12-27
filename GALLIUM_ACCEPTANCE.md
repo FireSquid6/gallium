@@ -1,5 +1,7 @@
 # Integrated browsing acceptance — protocol 13
 
+**Historical results.** This run predates removal of the direct `<img>` readback exception. Its image counts and screenshots do not describe current behavior: qualifying readback-denied images now appear gray and send no pixels.
+
 **Passed the representative Linux checks at `030bd4eec80032e86e822d815169981c397a3728`.** English Wikipedia rendered to the footer and back twice. The final pair also passed the fixture probes below. The latency result is a renderer-stage improvement, **not** an end-to-end speedup. This is not a deployment or a general web-compatibility claim.
 
 ## Pair and provenance

@@ -29,7 +29,6 @@
 #include "third_party/blink/renderer/core/paint/timing/paint_timing_detector.h"
 #include "third_party/blink/renderer/platform/geometry/path.h"
 #include "third_party/blink/renderer/platform/geometry/path_builder.h"
-#include "third_party/blink/renderer/platform/graphics/bitmap_image.h"
 #include "third_party/blink/renderer/platform/graphics/color.h"
 #include "third_party/blink/renderer/platform/graphics/graphics_context.h"
 #include "third_party/blink/renderer/platform/graphics/image_node_animation_info.h"
@@ -297,16 +296,13 @@ void ImagePainter::PaintIntoRect(GraphicsContext& context,
   ImageNodeAnimationInfo image_animation =
       CSSImageAnimations::CreateImageNodeAnimationInfo(
           node, image_content, layout_image_.Style().ImageAnimation());
-  const bool is_direct_resource_image =
-      cc::GetLayerTreeExport() && image_element && image_content &&
-      image_content->GetImage() == image && IsA<BitmapImage>(*image);
   context.DrawImage(
       *image, decode_mode, image_auto_dark_mode,
       ComputeReportPaintTiming(layout_image_, *image, image_content, context,
                                pixel_snapped_dest_rect),
       gfx::RectF(pixel_snapped_dest_rect), &src_rect, SkBlendMode::kSrcOver,
       respect_orientation, Image::ImageClampingMode::kClampImageToSourceRect,
-      &image_animation, is_direct_resource_image);
+      &image_animation);
 }
 
 }  // namespace blink
