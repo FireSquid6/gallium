@@ -1495,6 +1495,9 @@ Resource* ResourceFetcher::RequestResource(FetchParameters& params,
 
   WebScopedVirtualTimePauser pauser;
 
+  const String retry_url = params.Options().gallium_image_retry
+                               ? params.Url().GetString()
+                               : String();
   ResourcePrepareHelper prepare_helper(*this, params, factory);
   std::optional<ResourceRequestBlockedReason> blocked_reason =
       prepare_helper.PrepareRequestForCacheAccess(pauser);
@@ -1513,11 +1516,18 @@ Resource* ResourceFetcher::RequestResource(FetchParameters& params,
 
   auto preloads_list_iterator = preloads_.end();
   bool is_preloaded_response_candidate_present = false;
-  bool is_stale_revalidation = params.IsStaleRevalidation();
+  // Even a no-store request could otherwise evict the page's image on reload.
+  if (params.Options().gallium_image_retry &&
+      (archive_ || ShouldDeferImageLoad(params.Url()))) {
+    return ResourceForBlockedRequest(
+        params, factory, ResourceRequestBlockedReason::kOther, client);
+  }
+  const bool skip_cache =
+      params.IsStaleRevalidation() || params.Options().gallium_image_retry;
 
   if (RuntimeEnabledFeatures::PreloadLinkRelDataUrlsEnabled()) {
     resource_request.SetCanChangeUrl(false);
-    if (!is_stale_revalidation && !archive_) {
+    if (!skip_cache && !archive_) {
       preloads_list_iterator =
           preloads_.find(PreloadKey(params.Url(), resource_type));
       is_preloaded_response_candidate_present =
@@ -1535,7 +1545,7 @@ Resource* ResourceFetcher::RequestResource(FetchParameters& params,
   // urls can also load immediately, except in cases when they should be
   // deferred.
 
-  if (!is_stale_revalidation &&
+  if (!skip_cache &&
       (archive_ || (is_data_url && defer_policy != DeferPolicy::kDefer))) {
     if (!(is_data_url && is_preloaded_response_candidate_present)) {
       prepare_helper.UpgradeForLoaderIfNecessary(pauser);
@@ -1557,7 +1567,7 @@ Resource* ResourceFetcher::RequestResource(FetchParameters& params,
   bool in_cached_resources_map = cached_resources_map_.Contains(
       MemoryCache::RemoveFragmentIdentifierIfNeeded(params.Url()));
 
-  if (!is_stale_revalidation && !resource) {
+  if (!skip_cache && !resource) {
     if (!prepare_helper.WasUpgradeForLoaderCalled() &&
         (is_preloaded_response_candidate_present ||
          (!RuntimeEnabledFeatures::PreloadLinkRelDataUrlsEnabled() &&
@@ -1589,6 +1599,26 @@ Resource* ResourceFetcher::RequestResource(FetchParameters& params,
   if (!prepare_helper.WasUpgradeForLoaderCalled() &&
       policy != RevalidationPolicy::kUse) {
     prepare_helper.UpgradeForLoaderIfNecessary(pauser);
+  }
+
+  // Recheck the final prepared request before handing it to the loader.
+  if (params.Options().gallium_image_retry &&
+      (params.Url().GetString() != retry_url ||
+       resource_request.GetWebBundleTokenParams() ||
+       resource_request.GetMode() != network::mojom::RequestMode::kCors ||
+       resource_request.GetCredentialsMode() !=
+           network::mojom::CredentialsMode::kOmit ||
+       resource_request.GetRedirectMode() !=
+           network::mojom::RedirectMode::kError ||
+       resource_request.GetCacheMode() !=
+           mojom::blink::FetchCacheMode::kNoStore ||
+       !resource_request.GetSkipServiceWorker() ||
+       !resource_request.ReferrerString().empty() ||
+       !resource_request.HttpHeaderField(http_names::kAuthorization).empty() ||
+       !resource_request.HttpHeaderField(AtomicString("Cookie")).empty() ||
+       !resource_request.HttpHeaderField(AtomicString("Referer")).empty())) {
+    return ResourceForBlockedRequest(
+        params, factory, ResourceRequestBlockedReason::kOther, client);
   }
 
   UpdateMemoryCacheStats(MapToPolicyForMetrics(policy, resource, defer_policy),
@@ -1654,7 +1684,7 @@ Resource* ResourceFetcher::RequestResource(FetchParameters& params,
     // Loaded from MemoryCache.
     DidLoadResourceFromMemoryCache(resource, params, is_static_data);
   }
-  if (!is_stale_revalidation) {
+  if (!skip_cache) {
     String resource_url =
         MemoryCache::RemoveFragmentIdentifierIfNeeded(params.Url());
     cached_resources_map_.Set(resource_url, resource);
@@ -1878,6 +1908,7 @@ Resource* ResourceFetcher::CreateResourceForLoading(
       GetCacheIdentifier(factory.GetType(), params.GetResourceRequest().Url(),
                          params.GetResourceRequest().GetSkipServiceWorker());
   DCHECK(!IsMainThread() || params.IsStaleRevalidation() ||
+         params.Options().gallium_image_retry ||
          !MemoryCache::Get()->ResourceForURL(params.GetResourceRequest().Url(),
                                              cache_identifier));
 

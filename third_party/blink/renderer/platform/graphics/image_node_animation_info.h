@@ -41,6 +41,7 @@ struct ImageNodeAnimationInfo {
   ImageAnimationEnum image_animation;
   ElementImageAnimationData* animation_data = nullptr;
   ImageResourceContent* image = nullptr;
+  scoped_refptr<cc::GalliumImageHint> gallium_hint;
 };
 
 }  // namespace blink

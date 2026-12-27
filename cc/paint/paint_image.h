@@ -13,7 +13,9 @@
 #include <vector>
 
 #include "base/gtest_prod_util.h"
+#include "base/memory/ref_counted.h"
 #include "base/memory/scoped_refptr.h"
+#include "base/synchronization/atomic_flag.h"
 #include "cc/paint/deferred_paint_record.h"
 #include "cc/paint/image_animation_count.h"
 #include "cc/paint/paint_export.h"
@@ -311,6 +313,9 @@ class CC_PAINT_EXPORT PaintImage {
   // Returns true if pixel readback of this image is disallowed (e.g., cross-
   // origin images without CORS access).
   bool is_read_back_disallowed() const { return is_read_back_disallowed_; }
+
+  // Renderer-local metadata on one draw, never serialized or used by raster.
+  scoped_refptr<class GalliumImageHint> gallium_hint;
   int repetition_count() const { return repetition_count_; }
   bool ShouldAnimate() const;
   AnimationSequenceId reset_animation_sequence_id() const {
@@ -513,6 +518,17 @@ class CC_PAINT_EXPORT PaintImage {
 
   // The input parameters that are needed to execute the JS paint callback.
   scoped_refptr<DeferredPaintRecord> deferred_paint_record_;
+};
+
+class CC_PAINT_EXPORT GalliumImageHint : public base::RefCountedThreadSafe<GalliumImageHint> {
+ public:
+  explicit GalliumImageHint(PaintImage authorized);
+  const PaintImage image;
+  base::AtomicFlag revoked;
+
+ private:
+  friend class base::RefCountedThreadSafe<GalliumImageHint>;
+  ~GalliumImageHint();
 };
 
 // Lookup table to get the animation frame to be used for rasterization.

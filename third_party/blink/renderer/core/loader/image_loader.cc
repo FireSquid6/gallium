@@ -62,6 +62,7 @@
 #include "third_party/blink/renderer/core/layout/layout_video.h"
 #include "third_party/blink/renderer/core/layout/svg/layout_svg_image.h"
 #include "third_party/blink/renderer/core/loader/fetch_priority_attribute.h"
+#include "third_party/blink/renderer/core/loader/gallium_image_retry.h"
 #include "third_party/blink/renderer/core/loader/lazy_image_helper.h"
 #include "third_party/blink/renderer/core/probe/async_task_context.h"
 #include "third_party/blink/renderer/core/probe/core_probes.h"
@@ -341,6 +342,7 @@ bool ImageLoader::ImageIsPotentiallyAvailable() const {
 }
 
 void ImageLoader::ClearImage() {
+  CancelGalliumImageRetry(*element_);
   SetImageWithoutConsideringPendingLoadEvent(nullptr);
   DispatchDecodeRequestsIfComplete();
 }
@@ -664,6 +666,7 @@ void ImageLoader::DoUpdateFromElement(const DOMWrapperWorld* world,
 
 void ImageLoader::UpdateFromElement(UpdateFromElementBehavior update_behavior,
                                     bool force_blocking) {
+  CancelGalliumImageRetry(*element_);
   if (!element_->GetDocument().IsActive()) {
     return;
   }

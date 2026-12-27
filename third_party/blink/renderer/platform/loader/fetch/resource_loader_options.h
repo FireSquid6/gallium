@@ -184,6 +184,7 @@ struct PLATFORM_EXPORT ResourceLoaderOptions final {
   // If true, this fetch is excluded from Resource Timing (e.g., requests whose
   // spec client is null, such as CSP frame-ancestors violation reports).
   bool exclude_from_resource_timing = false;
+  bool gallium_image_retry = false;
 
   // If not null, this URLLoaderFactory should be used to load this resource
   // rather than whatever factory the system might otherwise use.

@@ -356,6 +356,17 @@ class NoDecodeGenerator : public cc::PaintImageGenerator {
   const cc::ImageHeaderMetadata metadata_;
 };
 
+class AuthorizedGenerator final : public NoDecodeGenerator {
+ public:
+  explicit AuthorizedGenerator(int size) : NoDecodeGenerator(size) {}
+  bool GetPixels(SkPixmap pixels,
+                 size_t,
+                 cc::PaintImage::GeneratorClientId,
+                 uint64_t) override {
+    return pixels.erase(SkColors::kGreen);
+  }
+};
+
 TEST(ExportTest, RedactsRestrictedGeneratorBeforeDecode) {
   base::TestDiscardableMemoryAllocator allocator;
   base::DiscardableMemoryAllocator::SetInstance(&allocator);
@@ -426,6 +437,27 @@ TEST(ExportTest, RedactsRestrictedGeneratorBeforeDecode) {
                        .TakePaintImage()),
             unsupported);
 
+  auto hinted = image;
+  auto authorize = [&](int size) {
+    hinted.gallium_hint = base::MakeRefCounted<cc::GalliumImageHint>(
+        Builder::WithDefault()
+            .set_id(Image::GetNextId())
+            .set_paint_image_generator(sk_make_sp<AuthorizedGenerator>(size))
+            .TakePaintImage());
+  };
+  hinted.gallium_hint = base::MakeRefCounted<cc::GalliumImageHint>(image);
+  expect_redacted(encode(hinted));
+  authorize(16);
+  expect_redacted(encode(hinted));
+  authorize(32);
+  auto page = Replay(encode(hinted, Group::kNone, /*crop=*/true));
+  ASSERT_TRUE(page);
+  EXPECT_EQ(page->bitmap.getColor(31, 15), SK_ColorRED);
+  EXPECT_EQ(page->bitmap.getColor(40, 15), SK_ColorGREEN);
+  EXPECT_TRUE(hinted.is_read_back_disallowed());
+  expect_redacted(encode(image));
+  hinted.gallium_hint->revoked.Set();
+  expect_redacted(encode(hinted));
   expect_redacted(encode(make(513)));
   base::DiscardableMemoryAllocator::SetInstance(nullptr);
 }

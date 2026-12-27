@@ -64,6 +64,10 @@ AnimatedImageFrameIndexMap::AnimatedImageFrameIndexMap(
 AnimatedImageFrameIndexMap::~AnimatedImageFrameIndexMap() = default;
 
 PaintImage::PaintImage() = default;
+GalliumImageHint::GalliumImageHint(PaintImage authorized)
+    : image(std::move(authorized)) {}
+GalliumImageHint::~GalliumImageHint() = default;
+
 PaintImage::PaintImage(const PaintImage& other) = default;
 PaintImage::PaintImage(PaintImage&& other) = default;
 PaintImage::~PaintImage() = default;

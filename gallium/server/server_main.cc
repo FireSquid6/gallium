@@ -460,6 +460,8 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
   void AppendExtraCommandLineSwitches(base::CommandLine* command,
                                       int id) override {
     HeadlessContentBrowserClient::AppendExtraCommandLineSwitches(command, id);
+    command->CopySwitchesFrom(*base::CommandLine::ForCurrentProcess(),
+                              {"gallium-image-retry"});
     if (base::CommandLine::ForCurrentProcess()->HasSwitch(
             kDevelopmentExtension)) {
       command->AppendSwitch(kDevelopmentExtension);

@@ -767,7 +767,26 @@ class Encoder {
     // Without a generator header a lazy image could be a paint record.
     // Only a complete static backing needs no decoder metadata to redact.
     const bool generator = image.GetImageHeaderMetadata() != nullptr;
+    const auto* source_image = &image;
     if (image.is_read_back_disallowed()) {
+      const auto& hint = image.gallium_hint;
+      if (hint && !hint->revoked.IsSet() && generator && is_static &&
+          !mask_depth_ && !image.is_multipart() &&
+          image.completion_state() == cc::PaintImage::CompletionState::kDone &&
+          !hint->image.is_read_back_disallowed() &&
+          !hint->image.IsTextureBacked() &&
+          !hint->image.IsDeferredPaintRecord() && !hint->image.is_multipart() &&
+          hint->image.GetImageHeaderMetadata() &&
+          hint->image.animation_type() ==
+              cc::PaintImage::AnimationType::kStatic &&
+          hint->image.completion_state() ==
+              cc::PaintImage::CompletionState::kDone &&
+          hint->image.width() == image.width() &&
+          hint->image.height() == image.height()) {
+        source_image = &hint->image;
+      }
+    }
+    if (source_image->is_read_back_disallowed()) {
       VLOG(1) << "gallium protected image generator=" << generator
               << " size=" << image.width() << "x" << image.height();
       return is_static && !image.is_multipart() &&
@@ -823,8 +842,12 @@ class Encoder {
     used += info.computeMinByteSize();
     std::vector<uint8_t> pixels(source.computeMinByteSize());
     SkPixmap pixmap(source, pixels.data(), source.minRowBytes());
-    if (!image.Decode(pixmap, frame, cc::AuxImage::kDefault,
-                      cc::PaintImage::kDefaultGeneratorClientId)) {
+    if (!source_image->Decode(pixmap, frame, cc::AuxImage::kDefault,
+                              cc::PaintImage::kDefaultGeneratorClientId)) {
+      if (source_image != &image) {
+        return Placeholder("protected-image", dst, alpha,
+                           /*allow_opacity=*/true);
+      }
       LOG(ERROR) << "gallium unsupported image decode";
       return false;
     }
@@ -855,6 +878,9 @@ class Encoder {
                      sampling.mipmap == SkMipmapMode::kLinear
                  ? 3
                  : 2;
+    }
+    if (source_image != &image && image.gallium_hint->revoked.IsSet()) {
+      return Placeholder("protected-image", dst, alpha, /*allow_opacity=*/true);
     }
     return ImageAsset(info, dst, pixels, deferred ? "static" : "image",
                       src.left(), src.top(), src.right(), src.bottom(), alpha,

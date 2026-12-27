@@ -44,6 +44,8 @@ blink_core_sources_loader = [
   "http_refresh_scheduler.h",
   "idleness_detector.cc",
   "idleness_detector.h",
+  "gallium_image_retry.cc",
+  "gallium_image_retry.h",
   "image_loader.cc",
   "image_loader.h",
   "fetch_priority_attribute.cc",

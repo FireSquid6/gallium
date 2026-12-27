@@ -333,6 +333,11 @@ void BitmapImage::Draw(cc::PaintCanvas* canvas,
                 .TakePaintImage();
   }
 
+  if (image.is_read_back_disallowed() &&
+      draw_options.image_node_animation_info) {
+    image.gallium_hint = draw_options.image_node_animation_info->gallium_hint;
+  }
+
   gfx::RectF adjusted_src_rect = src_rect;
   if (!density_corrected_size_.IsEmpty()) {
     adjusted_src_rect.Scale(

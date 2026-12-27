@@ -19,6 +19,7 @@
 #include "third_party/blink/renderer/core/layout/adjust_for_absolute_zoom.h"
 #include "third_party/blink/renderer/core/layout/layout_image.h"
 #include "third_party/blink/renderer/core/layout/layout_replaced.h"
+#include "third_party/blink/renderer/core/loader/gallium_image_retry.h"
 #include "third_party/blink/renderer/core/page/chrome_client.h"
 #include "third_party/blink/renderer/core/page/page.h"
 #include "third_party/blink/renderer/core/paint/box_painter.h"
@@ -296,6 +297,12 @@ void ImagePainter::PaintIntoRect(GraphicsContext& context,
   ImageNodeAnimationInfo image_animation =
       CSSImageAnimations::CreateImageNodeAnimationInfo(
           node, image_content, layout_image_.Style().ImageAnimation());
+  if (image_element && image_content &&
+      image_content->GetImage() == image.get() &&
+      image_element->GetLayoutObject() == &layout_image_) {
+    image_animation.gallium_hint = GalliumHintForDraw(
+        *image_element, *image_content, src_rect, pixel_snapped_dest_rect);
+  }
   context.DrawImage(
       *image, decode_mode, image_auto_dark_mode,
       ComputeReportPaintTiming(layout_image_, *image, image_content, context,

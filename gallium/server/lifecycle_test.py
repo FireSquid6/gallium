@@ -14,11 +14,13 @@ from contextlib import ExitStack
 
 class Peer:
     def __init__(self, stack, host, build):
-        bridge = stack.enter_context(subprocess.Popen([
+        command = host if isinstance(host, list) else [
             'ssh', '-T', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes',
             '-oClearAllForwardings=yes', '-oForwardAgent=no', '-oControlPath=none',
             '--', host, '~/gallium/gallium_bridge'
-        ], stdin=subprocess.PIPE, stdout=subprocess.PIPE))
+        ]
+        bridge = stack.enter_context(subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         self.reader = bridge.stdout
         self.writer = bridge.stdin
         identity = 'gallium/13\t' + build
