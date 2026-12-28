@@ -517,6 +517,88 @@ TEST_F(ComposeTest, DisplayRejectsInfluenceAfterDraw) {
   run(R"([["rect",0,0,1,1,"FF000000",true]])", true, false);
 }
 
+TEST_F(ComposeTest, ReflowChecksEveryLaterBannerDraw) {
+  auto run = [&](int height, int shift, const char* paint, bool visible) {
+    SCOPED_TRACE(paint);
+    Frame frame = Example();
+    frame.state.Set("width", 1584);
+    frame.state.Set("height", height);
+    auto& geometry = *frame.state.FindListByDottedPath("layers.1.geometry");
+    geometry[2] = base::Value(1584);
+    geometry[10] = base::Value(1584);
+    geometry[3] = base::Value(height);
+    geometry[11] = base::Value(4436);
+    auto* ops = frame.state.FindListByDottedPath("layers.1.ops");
+    const auto id = AddStatic(frame, main, 'a', 4);
+    auto& image = ops->front().GetList();
+    image[1] = base::Value(53);
+    image[2] = base::Value(324 + shift);
+    image[3] = base::Value(4);
+    image[4] = base::Value(4);
+    auto later = base::JSONReader::ReadList(paint, base::JSON_PARSE_RFC);
+    ASSERT_TRUE(later);
+    for (auto& item : *later) {
+      auto& op = item.GetList();
+      if (op[0] == "shadow" || op[0] == "shape") {
+        auto path = base::JSONReader::ReadList(
+            R"(["path",[["M",53,797],["L",57,797],["L",57,801],["Z"]]])",
+            base::JSON_PARSE_RFC);
+        op[1] = base::Value(AddAsset(frame, std::move(*path)));
+      }
+      ops->Append(std::move(item));
+    }
+    ASSERT_TRUE(ValidCapture(frame.state, 0));
+    std::vector<mojom::DisplayDrawPtr> draws;
+    draws.push_back(
+        mojom::DisplayDraw::New(0, 7, 123, 9, 6, 6, 0, 0, 6, 6, true));
+    bool approved = false;
+    ASSERT_TRUE(frame.AdmitDraws(draws, [&](int request, int bytes, bool webp) {
+      approved = request == 7 && bytes == 123 && webp;
+      return approved;
+    }));
+    EXPECT_TRUE(approved);
+    EXPECT_EQ(frame.images.contains(id), visible);
+    EXPECT_EQ(frame.state.FindDict("assets")->contains(id), visible);
+    EXPECT_EQ(ops->front().GetList()[0], visible ? "image" : "protected-image");
+  };
+  constexpr char banner[] = R"([
+    ["missing-glyph",1266.671875,310,20,19],
+    ["matrix",1,0,0,1,0,-473],
+    ["shape","","FF000000",1,3,0,0,4,3,true],
+    ["save"],["clip",430,603,28,28,true],["matrix",1.1,0,0,1.1,0,0],
+    ["linearOval",0,0,21,21,0,0,1,0,0,true,[[0,1,0,0,1],[1,0,0,1,1]],
+     1,true,false,[20,0,0,20,0,0]],["restore"],
+    ["shadow","","FF000000",1]])";
+  run(606, 0, "[]", true);
+  run(606, 473, banner, false);
+  run(1086, 473, banner, true);
+  run(1086, 473, R"([["missing-glyph",56.75,797,20,19]])", false);
+  run(1086, 473, R"([["missing-glyph",58.25,797,20,19]])", false);
+  run(1086, 473, R"([["matrix",1.1,0,0,1.1,0,0],
+      ["missing-glyph",1266.671875,310,20,19]])",
+      false);
+  run(1086, 473, R"([["shape","","FF000000",1,3,0,0,4,3,true]])", false);
+  run(1086, 473, R"([["matrix",1,0,0,1,16,0],
+      ["shape","","FF000000",1,3,0,0,4,3,true]])",
+      false);
+  run(1086, 473, R"([["matrix",1,0,0,1,100,0],
+      ["shape","","FF000000",1,3,0,0,5,3,true]])",
+      false);
+  run(1086, 473, R"([["shadow","","FF000000",1]])", false);
+  run(1086, 473, R"([["matrix",1,0,0,1,6,0],["shadow","","FF000000",1]])",
+      false);
+  run(1086, 473, R"([["matrix",1,0,0,1,100,0],["shadow","","FF000000",2]])",
+      false);
+  run(1086, 473, R"([["clip",56,797,28,28,true],
+      ["linearOval",53,797,4,4,0,0,1,0,0,true,[[0,1,0,0,1],[1,0,0,1,1]],
+       1,true,false,[20,0,0,20,0,0]]])",
+      false);
+  run(1086, 473, R"([["save"],["clip",0,0,28,28,true],["restore"],
+      ["linearOval",53,797,4,4,0,0,1,0,0,true,[[0,1,0,0,1],[1,0,0,1,1]],
+       1,true,false,[20,0,0,20,0,0]]])",
+      false);
+}
+
 TEST_F(ComposeTest, WebpRequiresFullAspectPreservingReduction) {
   auto run = [&](int width, int height, int crop, bool valid) {
     Frame frame = Example();

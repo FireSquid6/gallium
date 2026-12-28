@@ -460,12 +460,19 @@ bool DisjointPath(const Dict& state,
   if (text) {
     x += op[1].GetDouble();
     y += op[2].GetDouble();
+  } else if (op[0] == "shadow") {
+    if (op[3].GetDouble() != 1) {
+      return false;
+    }
+    // Translation-only CPU mask: small_blur radius <= 4, BlurRect pad 3.
+    footprint.Outset(4);
   } else if (op[3] != 0) {
-    if (op[3] != 1 || op[4].GetDouble() != 1 || op[5] != 0 || op[6] != 0 ||
+    const double width = op[4].GetDouble();
+    if (op[3] != 1 || (width != 1 && width != 3) || op[5] != 0 || op[6] != 0 ||
         op[7].GetDouble() != 4) {
       return false;
     }
-    footprint.Outset(4);  // One-pixel butt/miter stroke, miter limit four.
+    footprint.Outset(4 * static_cast<int>(width));  // Full width times miter.
   }
   bool left = true, right = true, above = true, below = true;
   for (const auto& item : path[1].GetList()) {
@@ -525,7 +532,8 @@ bool Visible(const Dict& state, uint32_t index) {
         continue;  // Difference and intersection can only narrow later draws.
       } else if (outside &&
                  (op[0] == "clip" || op[0] == "matrix" || op[0] == "shape" ||
-                  op[0] == "path" || op[0] == "linear" || op[0] == "rect")) {
+                  op[0] == "path" || op[0] == "linear" ||
+                  op[0] == "linearOval" || op[0] == "rect")) {
         continue;  // The hard device clip persists until restore.
       } else if (!later && (op[0] == "clipPath" || op[0] == "layer")) {
         // No candidate inside this state; only a restore can recover it.
@@ -533,13 +541,20 @@ bool Visible(const Dict& state, uint32_t index) {
           saved.push_back(current);
         }
         current.clip = gfx::Rect();
-      } else if (op[0] == "path" || op[0] == "shape") {
+      } else if (op[0] == "path" || op[0] == "shape" || op[0] == "shadow") {
         if (!footprint.IsEmpty() &&
             !DisjointPath(state, op, current.offset, footprint)) {
           return false;
         }
-      } else if (footprint.IsEmpty() && op[0] == "shadow") {
-        continue;
+      } else if (later && op[0] == "missing-glyph") {
+        // Replay draws a solid fractional rect. Include rounding and AA.
+        const double x = current.offset.x() + op[1].GetDouble();
+        const double y = current.offset.y() + op[2].GetDouble();
+        if (x <= footprint.right() + 2 && y <= footprint.bottom() + 2 &&
+            x + op[3].GetDouble() >= footprint.x() - 2 &&
+            y + op[4].GetDouble() >= footprint.y() - 2) {
+          return false;
+        }
       } else if (op[0] == "matrix" && Integral(op, 1, 7) &&
                  op[1].GetDouble() == 1 && !op[2].GetDouble() &&
                  !op[3].GetDouble() && op[4].GetDouble() == 1) {

@@ -83,15 +83,28 @@ Once an integral device clip is disjoint, nested transforms and clips cannot
 expand it; restore reinstates the saved proof. Otherwise require integer
 translations and separate the entire later path control hull, including text
 origin and positive-weight conics, from the footprint inflated by two pixels
-for rounding and AA. Only the one-pixel butt/miter stroke with limit four is
-supported, with four more pixels of margin.
+for rounding and AA. Butt/miter strokes of width one or three with limit
+four add four times the full width. A later missing-glyph placeholder is a
+solid fractional rect in `snapshot.cc`; separate it with the same two-pixel
+margin. A linear gradient oval requires an already disjoint device scissor,
+not a bound inferred from the gradient or its local matrix.
+
+The only admitted later shadow uses normal sigma **exactly one** under
+translation. CPU `SkCanvas::drawPath` on the replay bitmap uses the path
+control bounds outset by half a pixel and rounded out (`SkDraw.cpp`).
+`SkBlurMaskFilterImpl::filterMask` calls `SkBlurMask::BoxBlur`; at unit sigma
+`SkMaskBlurFilter::blur` takes `small_blur`, whose destination expands by
+at most four pixels per side. `BlurRect` uses `ceil(6*sigma)/2` = three;
+nine-patch stretching keeps the outer mask bounds. Add four pixels to the
+existing rounding/AA margin. This is a finite raster allocation bound, not
+a Gaussian tail estimate. Recheck it if Skia or the CPU replay path changes.
 
 A later SrcOver saveLayer starts transparent. Its draws must independently
 pass the same disjointness checks. DstIn can clear even outside its source,
 so it is allowed only **inside** such a later group: it can remove group
 pixels but cannot add any or reach the underlying destination. Restoring the
 outer SrcOver therefore leaves the selected pixels unchanged. Group state
-cannot cross a layer boundary. Later shadow, filter, unknown state or
+cannot cross a layer boundary. Other later shadows, filters, unknown state or
 unproved overlap denies the grant. Denial restores `protected-image` and removes
 unreferenced bodies before composition. Unsupported proofs fail closed.
 
