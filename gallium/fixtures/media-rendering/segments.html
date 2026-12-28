@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Segmented WebM</title>
+<link rel="icon" href="data:,">
+<style>
+  body { margin: 32px; font: bold 20px sans-serif; }
+  button { width: 104px; height: 36px; }
+</style>
+<video width="320" height="180"></video>
+<p><button disabled>Play</button> <button disabled>Seek 3.3 s</button> <button disabled>Stop</button></p>
+<output>Loading</output>
+<script>
+  let video = document.querySelector('video');
+  const [play, seek, stop] = document.querySelectorAll('button');
+  function report(message) {
+    document.title = document.querySelector('output').value = message;
+  }
+  function once(target, event) {
+    return new Promise((resolve, reject) => {
+      const failed = () => reject(new Error(`${event} failed`));
+      target.addEventListener('error', failed, { once: true });
+      target.addEventListener(event, () => {
+        target.removeEventListener('error', failed);
+        resolve();
+      }, { once: true });
+    });
+  }
+  function reset() {
+    play.disabled = seek.disabled = stop.disabled = true;
+    const old = video;
+    video = old.cloneNode(false);
+    video.removeAttribute('src');
+    old.pause();
+    old.removeAttribute('src');
+    old.load();
+    old.replaceWith(video);
+  }
+  async function select(time) {
+    if (time && (!video.buffered.length || video.buffered.end(video.buffered.length - 1) >= time)) {
+      throw new Error('Expected unbuffered target');
+    }
+    reset();
+    const current = video;
+    const source = new MediaSource();
+    const opened = once(source, 'sourceopen');
+    current.src = URL.createObjectURL(source);
+    await opened;
+    URL.revokeObjectURL(current.src);
+    const buffer = source.addSourceBuffer('video/webm; codecs="vp8,opus"');
+    // One second GOPs: include the preceding Cluster for Opus preroll on seek.
+    const first = Math.max(0, Math.floor(time) - 1);
+    const units = ['init', first, first + 1];
+    for (const unit of units) {
+      const response = await fetch(`https://localhost:${location.port}/segments/${unit}`,
+        { credentials: 'omit', cache: 'no-store', redirect: 'error' });
+      if (response.status !== 200 || response.type !== 'cors') throw new Error(`Denied ${unit}`);
+      const body = await response.arrayBuffer();
+      const updated = once(buffer, 'updateend');
+      buffer.appendBuffer(body);
+      await updated;
+    }
+    source.endOfStream();
+    if (time) {
+      const seeked = once(current, 'seeked');
+      current.currentTime = time;
+      await seeked;
+    }
+    if (current.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) await once(current, 'loadeddata');
+    if (current.buffered.length !== 1 || current.buffered.start(0) > time + 0.01 ||
+        current.buffered.end(0) <= time) throw new Error('Missing target');
+    const label = `${units.join('+')} at ${time} s`;
+    report(`Ready ${label}`);
+    current.onended = () => {
+      if (current === video) report(`Ended ${label}`);
+    };
+    function frame(now, metadata) {
+      if (current !== video) return;
+      report(`${label} frame ${metadata.mediaTime.toFixed(3)}`);
+      current.requestVideoFrameCallback(frame);
+    }
+    current.requestVideoFrameCallback(frame);
+    play.disabled = stop.disabled = false;
+    seek.disabled = !!time;
+  }
+  play.onclick = () => video.play().catch(error => report(String(error)));
+  seek.onclick = () => select(3.3).catch(error => report(String(error)));
+  stop.onclick = () => { reset(); report('Stopped'); };
+  select(0).catch(error => report(String(error)));
+</script>
+</html>

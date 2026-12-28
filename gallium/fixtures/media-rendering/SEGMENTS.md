@@ -1,87 +1,124 @@
-# Segmented playback checkpoint — 00eb55aff2
+# Segmented WebM — playback probe, export still blocked
 
-**Blocked.** No existing route combines player-selected media segments with
-independent authorization of the bytes consumed and the frames and PCM returned.
-Keep `MediaExport.DirectClearOnly` in `gallium/server/compose_unittest.cc`:
-even untainted, unredirected Chunk and Manifest inputs must fail. This is a
-source review, not a playback result or a change to the acceptance criterion.
+`segments.html` uses Chromium MSE, **not** a direct URL or a Range seek. It
+plays a finite two-Cluster batch, then the Seek button selects another pair
+by timestamp. It refuses a target already in the first buffered range. The
+old element is paused, unloaded and replaced; a new `MediaSource` receives
+its own init and media units and seeks to 3.3 s. Only `endOfStream()` batches
+are used. This is not an adaptive player. All three original responses per
+batch are anonymous CORS GETs, not a second export fetch. Page status shows
+`requestVideoFrameCallback` times, not authority to export.
 
-## Which player would actually run?
+## Reproduce
 
-* **Direct URL.** Blink `platform/media/web_media_player_impl.cc:995` creates
-  a `MultiBufferDataSource` for an ordinary HTTP(S) URL. `serve-video.ts`
-  can answer 206, but the admitted FFmpeg path sees one seekable byte stream.
-  `media/filters/ffmpeg_glue.cc:88–141` uses custom AVIO and allows Matroska,
-  not DASH or HLS. Neither fetch restarts, a seek into another WebM Cluster,
-  nor a server concatenating files gives this player a segment selection
-  policy. Even authenticated ranges would establish only byte coverage.
-* **Native playlist.** `media/filters/demuxer_manager.cc:300,454,533` routes
-  `.m3u8` or HLS fallback to `ManifestDemuxer` when compiled. Blink skips the
-  initial progressive fetch for a recognized playlist; `GetHlsDataSourceProvider`
-  supplies a `MultiBufferDataSource::Factory`. `HlsRenditionImpl` actually
-  requests media segments and `ManifestDemuxer::AppendAndParseData` feeds
-  `ChunkDemuxer`. But `media/media_options.gni:124,187–192` requires proprietary
-  codecs and the TS parser; `CheckBitstreamForContainerMagic` in
-  `media/filters/hls_manifest_demuxer_engine.cc` has no WebM route. Even a
-  supported container would still use renderer-controlled input and output.
-  `content/renderer/media/media_factory.cc:469` offers `OverrideDemuxerForUrl`,
-  not a trusted player; Gallium/headless supplies no such override. `file:`
-  itself fails the HTTP(S) gate. Serving files over HTTPS doesn't fix lineage.
-* **MSE.** Blink `modules/mediasource/source_buffer.cc:592,600,1966,2101`
-  passes a JS byte span, stages it, then schedules parsing. `WebSourceBufferImpl`
-  passes an ID and bytes to `ChunkDemuxer::AppendToParseBuffer`, not a response
-  handle. One append can split or combine segments. In
-  `media/formats/webm/webm_stream_parser.cc:204–224,314–334`, Cues are skipped,
-  Cluster starts a media segment, and buffers can be delivered **before** its
-  end callback. Neither `updateend` nor a parser callback proves a complete
-  authorized network unit. Even comparing an append to an approved body would
-  not bind renderer-returned output to that append.
+Use the isolated HTTPS, private trust and null sink in [CLEAR.md](CLEAR.md).
+Copy `segments.html` and `serve-video.ts` alongside the **existing** authorized
+nonmusical `clear.webm` in the disposable fixture directory. The unit route
+requires SHA-256 `7c4f3ceaf408ecc88640d190c0ace227cb74a70c51e805a20ad43833948ddfaf`;
+this pins the test mux layout, not product permission. Start the fixture with
+`TEST_TLS=1 bun serve-video.ts` from its private certificate directory. Open
+`https://clear.gallium.test:38787/segments.html`. Wait for Ready, Play across
+1 s, Seek 3.3 s, Play, Stop. Expect `localhost:38787/segments/{init,0,1}`
+then `{init,2,3}`; no `/clear.webm`, 206, or progressive fallback. Stock
+Chromium should show a moving white marker on blue then red, and play noise
+only through the isolated sink. Gallium must currently show gray and silence
+while the page clock advances.
 
-`WebMediaPlayerImpl::CanExportMedia` and `media/base/clear_media_export.h`
-require a direct nonstreaming same-origin URL, unredirected data source and
-FFmpeg among other vetoes. `DemuxerManager::IsStreaming()` being false is
-not sufficient. `gallium/server/export.mojom` still accepts snapshot JSON and
-sample arrays from the renderer. A valid load A and unrelated output B could
-carry the same player and layer. Neither a browser fetch receipt nor moving
-only a decoder behind Mojo resolves [that split](DIRECT-CORS.md).
+The 34,187-byte file has init `[0,686)`, Cluster boundaries 686, 9554,
+17774, 25834, 34110, and trailing Cues excluded from MSE. FFmpeg decodes
+the original Clusters but MSE rejected the first: an audio block at 381 ms
+precedes video at 375 ms. `WebMClusterParser::OnBlock` rejects decreasing
+block times. The fixture stable-sorts intact SimpleBlocks by signed relative
+time within each pinned Cluster. No changes to timestamps, elementary packets,
+initialization, or final Opus BlockGroup with DiscardPadding.
 
-## Smallest meaningful next experiment (not implemented)
+## Evidence at dc04abbce8 plus fixture only
 
-First test **segment suitability**, without export, using only the existing
-[authorized clear.webm](DIRECT-CORS.md#evidence-limits). In a sandbox, check
-whether it admits one initialization section and at least two complete,
-independently addressable WebM Clusters with distinct times. Require stable
-clear VP8/Opus configuration, bounded extents and a real video random-access
-start: decode the second from fresh state with initialization but no preceding
-video packets, and compare to sequential playback at that timestamp. Account
-for Opus preroll separately; video success does not qualify PCM. Reject a
-truncated unit, a non-keyframe start and inconsistent timing. If the file
-cannot satisfy this, stop. No cluster count or seekability is inferred here.
-This would establish fixture suitability only, not segmented playback.
+Private desktop evidence: `/data/gallium/segments.3i6PN9bz/`. `src.sha`,
+`bin.sha`, `client.verify`, `argsb`, `evidence.sha` identify the inputs and
+results. Reused the verified [direct build](DIRECT-CORS.md); no C++/GN changes
+or rebuild. This is prerequisite and denial evidence, not an export pass.
 
-The narrow candidate beyond that test is a finite single-rendition indexed
-WebM presentation, **not adaptive bitrate**. It needs the following coupled
-path, not a parallel validation player:
+* `compare.py`, `compare.log`, `*.unit`: isolated FFmpeg, identical multiset
+  of encoded blocks per Cluster. Fresh init + each Cluster decoded exactly
+  the corresponding eight sequential VP8 frames (691,200 bytes I420). All
+  units together decoded identical 48 kHz mono PCM. **80 ms is not a
+  bit-exact reset guarantee**: decoding from Cluster 2 through 3 differed
+  from sequential PCM for up to 442 ms, but agreed at 3.3 s and thereafter.
+  Chromium seeks back by the configured Opus preroll within the range
+  (`SourceBufferStream::Seek`), not necessarily to the beginning of Cluster
+  2. The monitor proves audible output, not sample equality after that seek.
+* Stock Chromium 159.0.8154.112, desktop `adm` `s-t8A93G`, private bwrap,
+  disposable NSS and Pulse `clear.monitor`: `stockgrid.png` shows 0.125 →
+  1.125 s and replacement 3.250 s. `silent`, `play.sink`, `seek.sink`,
+  `stopped`: 96,000 signed stereo values per observation, peaks 0, 4892,
+  5119, 0. `fixture.log` includes the initial failed unsorted experiment
+  and local unit inspection (null Origin), then the two-origin requests.
+* Matched Gallium client on minibox-one `adm` `s-CGLdTi`, strict SSH to
+  private desktop bwrap server/runtime, isolated Pulse monitor. `ggrid.png`,
+  `clocks.png`, `redclock.png`: 0.250 → 1.000 and 3.375 → 3.875, gray, then
+  Stop. `server.log`: all 146 export records had `images=0`. `denial.sink`:
+  five observations of 96,000 values each, all zero. `pair.log`, `cleanup`:
+  server stopped, both workspaces destroyed, private profiles, TLS keys,
+  runtime and remote staging removed. No protected playback or real device.
 
-1. Bind the original element load to a browser-owned document/player/load
-   endpoint before `DoLoad` starts progressive reads. Preserve web fetch
-   policy. Accept only the fixed same-origin presentation and bounded indexed
-   units; no renderer-specified proxy targets, redirects, SW substitutions,
-   unproven cache reuse or second fetch for export. For ranges, require exact
-   completed extents, consistent total and strong representation identity.
-2. The actual sandboxed player must select units by timeline, fetch through
-   that endpoint and consume only its immutable completed bodies. Parse and
-   decode there, never in the browser. Reject encrypted configs or packets,
-   CDM paths, reconfiguration and protected output. Keep renderer bytes out
-   of the decode path. Drive the element from this player's clock, buffering,
-   seek and end state; `media/base/renderer.h` describes playback controls,
-   but its caller-supplied `MediaResource` is not the trusted input channel.
-3. Send bounded owned frames and PCM directly to the browser from that same
-   session, using the renderer for placement only. Flush on seek/replacement
-   and reject stale epochs, wrong players and renderer-supplied substitutes.
-   Retain [controller, observer, mute and backpressure checks](CLEAR.md).
+## What still prevents export
 
-Require a trace of actual segment selection and matching decoded output across
-an ordinary boundary and a seek, plus denial on a failed later unit or changed
-representation. A 206 log, a parser test or a standalone service cannot pass
-that check. No GN, build, media inspection, SSH or runtime work was performed.
+Native Chromium input, decode and draw attestations are trusted against
+hostile JS, **not** a compromised renderer. The browser still owns permission.
+Keep `MediaExport.DirectClearOnly`. Native HLS is not a WebM shortcut:
+`media/filters/BUILD.gn` gates even `ManifestDemuxer` on `enable_hls_demuxer`;
+`AddRole` uses `RelaxedParserSupportedType` (MP2T, MP4, AAC). Direct FFmpeg
+AVIO over one seekable byte stream does not select timeline units.
+
+A pristine, closed, fully approved batch can avoid assigning each retimed
+sample to exactly one Cluster: every possible dependency must belong to the
+same approved set. **Fresh player alone does not establish this.** Three
+independent contracts are missing:
+
+1. **Original body to actual append.** `gallium/server/image_load.cc` observes
+   `video` Range loads, not these `empty`-destination Fetch responses. Record
+   each eligible original CORS 200, omit credentials, no redirect, SW, cache,
+   encoding or partial body, same-pipe successful completion and exact counts.
+   Join document-scoped original request IDs to the native, untouched
+   `FetchManager::Loader` response stream and `BodyArrayBufferConsumer`
+   before resolving JS. Keep one bounded weak identity + digest, not a
+   JS token, raw address, or retained body. Consume once at `SourceBuffer`:
+   copy the entire original fixed buffer into private staging, compare that
+   snapshot's digest, and send only that snapshot down the normal parser path
+   for eligible appends. A miss must leave ordinary playback unchanged but
+   permanently disqualify this attachment. Reject cloned/tee/synthetic bodies,
+   views, copies, changes, transfers, split/merged appends and replay after
+   cancellation, trim, seek or replacement. Atomically pin **all** distinct
+   receipts to one live document/player/layer before any frame or PCM grant;
+   `Tab::CurrentVideo` currently checks only one. Bound receipts, staging,
+   unit sizes/count, parser work and lifetime even on failed attempts.
+2. **Seal a real presentation.** One window attachment, one segments-mode
+   buffer, pristine init then two complete ordered finite Clusters, clear
+   fixed VP8/Opus only. Validate actual parser consumption with no carry,
+   gaps, overlap, transforms, splices, eviction or hidden config changes.
+   `WebMClusterParser` infers RAP from container flags and can estimate final
+   durations. A later successful decode can depend on earlier references;
+   require a true initial VP8 keyframe per unit (`Vp8Parser::ParseFrame`,
+   `IsKeyframe`, dimensions and display check), verified track timing and
+   Opus delay/preroll coverage. Reject fake keys, truncation, reorder and
+   packet/config protection. `SourceBufferState::OnNewBuffers` can run before
+   segment end; `MediaSource::OpenIfInEndedState` can undo EOS. Test synchronous
+   permanent export poison **before** reopen, mutation, alternate `AppendChunks`
+   or unproven `AppendToParseBuffer`, without rejecting page playback.
+3. **Current presentation only.** Even a fresh player can prerender a frame
+   from the new batch before its initial seek. `OnPipelineSeeked` does not
+   clear `VideoFrameCompositor::current_frame_`; `UpdateVideoExport` samples
+   it. Require a verified first target-covering frame from the post-flush
+   decode generation, not a new callback for a held frame. Never rearm an
+   in-place seek. `WebAudioSourceProviderImpl` calls `Render` before locking
+   in `CopyExport`: capture an epoch before render, discard if changed after,
+   and prove the upstream decoder/algorithm queue crossed the start barrier.
+   Test with a held render, delayed frame, muted seek, unknown clock, failed
+   later unit and replacement under withheld credit. Fence pending browser
+   sends and stale snapshots through reset, recheck full visibility, current
+   role/scope, protection and playback on delivery, and repeat observer and
+   takeover tests. A tee epoch alone cannot identify stale queued samples.
+
+None of these authorizations follows from matching the fixture hash, URL,
+length, `updateend`, EOS, page clock, or an isolated successful decode.
