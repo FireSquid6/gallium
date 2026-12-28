@@ -122,7 +122,9 @@ excluding redirects, SW substitutions and opaque no-CORS responses. MSE
 `appendBuffer` supplies mutable JS bytes, not a network identity; a blob URL
 cannot certify the segments. Enforcing content provenance against a hostile
 renderer would require trusted input tracking and decode/output outside its
-control. Chunk, manifest and unknown demuxers stay denied.
+control. See the [direct CORS design checkpoint](../fixtures/media-rendering/DIRECT-CORS.md)
+for the loader and service boundaries. Chunk, manifest and unknown demuxers
+stay denied.
 
 The optional audio track is clear mono/stereo 48 kHz Opus on that main-frame
 video, normal speed only. Chromium drives the media clock through a fake
