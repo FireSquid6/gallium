@@ -42,6 +42,63 @@ TEST(SegmentIngress, ExactSnapshotOrPermanentPoison) {
   EXPECT_FALSE(stale.Record(&input, bytes));
 }
 
+TEST(SegmentIngress, AtomicDocumentPinAndWorkerRevocation) {
+  const auto first = base::UnguessableToken::Create();
+  const auto second = base::UnguessableToken::Create();
+  const auto now = base::TimeTicks();
+  std::shared_ptr<const SegmentReceipts::Pin> held;
+  {
+    SegmentReceipts receipts;
+    for (int ordinal = 1; ordinal <= 3; ++ordinal) {
+      // Request IDs are not append ordinals.
+      const int request = 10 - ordinal;
+      ASSERT_TRUE(receipts.Start(request));
+      receipts.Complete(request, 12, now + base::Seconds(ordinal));
+      ASSERT_TRUE(receipts.Observe(first, ordinal, request, 12,
+                                   now + base::Seconds(4)));
+      ASSERT_TRUE(receipts.Start(ordinal));
+      receipts.Complete(ordinal, 12, now);
+      ASSERT_TRUE(receipts.Observe(second, ordinal, ordinal, 12, now));
+      if (ordinal < 3) {
+        EXPECT_FALSE(receipts.Bind(first, 0, 1, now + base::Seconds(4)));
+      }
+    }
+    auto at = now + base::Seconds(4);
+    auto pin = receipts.Bind(first, 1, 2, at);
+    ASSERT_TRUE(pin);
+    EXPECT_EQ(pin, receipts.Bind(first, 1, 2, at));
+    EXPECT_FALSE(receipts.Bind(first, 1, 3, at));
+    EXPECT_FALSE(receipts.Bind(first, 2, 2, at));
+    EXPECT_FALSE(receipts.Bind(second, 1, 3, at));
+    EXPECT_FALSE(receipts.Bind(second, 2, 2, at));
+    EXPECT_EQ(pin->expires(), now + base::Seconds(61));
+    EXPECT_TRUE(pin->Current(now + base::Seconds(60)));
+    EXPECT_FALSE(pin->Current(now + base::Seconds(61)));
+    ASSERT_TRUE(receipts.InvalidateDuplicate(8));
+    EXPECT_FALSE(pin->Current(at));
+    EXPECT_FALSE(receipts.Bind(first, 1, 2, at));
+    held = receipts.Bind(second, 2, 3, at);
+    ASSERT_TRUE(held);
+    EXPECT_TRUE(held->Current(at));
+  }
+  EXPECT_FALSE(held->Current(now + base::Seconds(4)));
+}
+
+TEST(SegmentIngress, RevokedBatchCannotBeBoundByLateSnapshot) {
+  SegmentReceipts receipts;
+  const auto token = base::UnguessableToken::Create();
+  const auto now = base::TimeTicks();
+  for (int ordinal = 1; ordinal <= 3; ++ordinal) {
+    ASSERT_TRUE(receipts.Start(ordinal));
+    receipts.Complete(ordinal, 12, now);
+    ASSERT_TRUE(receipts.Observe(token, ordinal, ordinal, 12, now));
+  }
+  auto pin = receipts.Bind(token, 0, 1, now);
+  ASSERT_TRUE(pin);
+  pin->Revoke();
+  EXPECT_FALSE(receipts.Bind(token, 0, 1, now));
+}
+
 TEST(SegmentIngress, DistinctTerminalReceiptsOnly) {
   const auto token = base::UnguessableToken::Create();
   const auto now = base::TimeTicks();

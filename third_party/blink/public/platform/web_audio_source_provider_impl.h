@@ -95,7 +95,7 @@ class BLINK_PLATFORM_EXPORT WebAudioSourceProviderImpl
 
   // Independent of captureStream. A zero gain discards any pending samples.
   void SetExportGain(double gain);
-  std::vector<int16_t> TakeExportAudio();
+  std::vector<int16_t> TakeExportAudio(int64_t& captured_us);
 
   int RenderForTesting(media::AudioBus* audio_bus);
 

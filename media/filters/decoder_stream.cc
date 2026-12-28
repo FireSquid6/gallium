@@ -25,6 +25,7 @@
 #include "media/base/video_decoder.h"
 #include "media/base/video_frame.h"
 #include "media/filters/decrypting_demuxer_stream.h"
+#include "media/filters/segment_decode.h"
 #include "third_party/perfetto/include/perfetto/tracing/track.h"
 
 namespace media {
@@ -458,6 +459,17 @@ void DecoderStream<StreamType>::OnDecoderSelected(
 
   DCHECK(decoder_or_error.has_value());
   decoder_ = std::move(decoder_or_error).value();
+  if (auto* proof = original_stream->GetSegmentDecode()) {
+    const auto type = decoder_->GetDecoderType();
+    const bool local =
+        !decoder_->IsPlatformDecoder() && !decrypting_demuxer_stream_;
+    if constexpr (StreamType == DemuxerStream::VIDEO) {
+      proof->Selected(local && type == VideoDecoderType::kVpx);
+    } else {
+      proof->Selected(local && (type == AudioDecoderType::kOpus ||
+                                type == AudioDecoderType::kFFmpeg));
+    }
+  }
 
   // Send logs and statistics updates including the decoder name.
   traits_->SetIsPlatformDecoder(decoder_->IsPlatformDecoder());
@@ -560,6 +572,9 @@ void DecoderStream<StreamType>::DecodeInternal(
         GetDecodeTraceString<StreamType>(), *buffer);
   }
 
+  if (auto* proof = stream_->GetSegmentDecode()) {
+    proof->Input(buffer);
+  }
   traits_->OnDecode(*buffer);
 
   const bool is_eos = buffer->end_of_stream();
@@ -741,6 +756,11 @@ void DecoderStream<StreamType>::OnDecodeOutputReady(
   }
 
   // If the frame should be dropped, exit early and decode another frame.
+  if constexpr (StreamType == DemuxerStream::VIDEO) {
+    if (auto* proof = stream_->GetSegmentDecode()) {
+      proof->Output(*output);
+    }
+  }
   if (traits_->OnDecodeDone(output.get()) == PostDecodeAction::DROP)
     return;
 
@@ -1061,6 +1081,9 @@ void DecoderStream<StreamType>::ResetDecoder() {
 
 template <DemuxerStream::Type StreamType>
 void DecoderStream<StreamType>::OnDecoderReset() {
+  if (auto* proof = stream_->GetSegmentDecode()) {
+    proof->DecoderReset();
+  }
   FUNCTION_DVLOG(2);
   DCHECK(task_runner_->RunsTasksInCurrentSequence());
   DCHECK(state_ == State::kStateNormal ||

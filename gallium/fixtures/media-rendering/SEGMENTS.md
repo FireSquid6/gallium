@@ -1,4 +1,4 @@
-# Segmented WebM — playback probe, export still blocked
+# Segmented WebM — sealed clear batches
 
 `segments.html` uses Chromium MSE, **not** a direct URL or a Range seek. It
 plays a finite two-Cluster batch, then the Seek button selects another pair
@@ -20,9 +20,12 @@ this pins the test mux layout, not product permission. Start the fixture with
 `https://clear.gallium.test:38787/segments.html`. Wait for Ready, Play across
 1 s, Seek 3.3 s, Play, Stop. Expect `localhost:38787/segments/{init,0,1}`
 then `{init,2,3}`; no `/clear.webm`, 206, or progressive fallback. Stock
-Chromium should show a moving white marker on blue then red, and play noise
-only through the isolated sink. Gallium must currently show gray and silence
-while the page clock advances.
+Chromium and an authorized Gallium controller should show a moving white
+marker on blue then red, and play noise only through the isolated sink.
+Play toggles Pause. Mute carries across replacement. Observer and rejected
+media must remain gray and silent even when the page clock advances.
+Run `python3 -B gallium/server/segments_test.py HOST BUILD_ID URL` against
+the disposable server for observer, credit, takeover, reset and Stop checks.
 
 The 34,187-byte file has init `[0,686)`, Cluster boundaries 686, 9554,
 17774, 25834, 34110, and trailing Cues excluded from MSE. FFmpeg decodes
@@ -153,39 +156,76 @@ the proof. It does not replace or reject the normal MSE operation.
   EOS did not rearm it. The final untouched control sealed. `cleanup` and
   `pair.log` record removal of the disposable test resources.
 
-## What still prevents export
+## Live presentation and output
 
 Native Chromium input, decode and draw attestations are trusted against
-hostile JS, **not** a compromised renderer. The browser still owns permission.
-Keep `MediaExport.DirectClearOnly`. Native HLS is not a WebM shortcut:
-`media/filters/BUILD.gn` gates even `ManifestDemuxer` on `enable_hls_demuxer`;
-`AddRole` uses `RelaxedParserSupportedType` (MP2T, MP4, AAC). Direct FFmpeg
-AVIO over one seekable byte stream does not select timeline units.
+hostile JS, **not** a compromised renderer. Browser permission is separate.
+`MediaExport.DirectClearOnly` still rejects MSE through the direct URL path.
+The segmented path is limited to the closed set above; no HLS, adaptation,
+progressive fallback, second fetch, new decoder, or per-Cluster output tags.
 
-A pristine, closed, fully approved batch can avoid assigning each retimed
-sample to exactly one Cluster: every possible dependency must belong to the
-same approved set. **Fresh player alone does not establish this.** Two
-independent contracts remain:
+* Only the first player on a fresh element and first same-window attachment
+  qualify. A zero-origin seal requires a paused native start at zero. A
+  nonzero seal requires one paused initial seek after sealing with a full
+  preroll inside the range. The fixture proves the old range excludes 3.3 s;
+  the replacement gets no authority from that old element. Play before a
+  proven start, subsequent seeks, source changes, suspension, fallback and
+  mutation spend eligibility. Denial changes export, not page playback.
+* `media/filters/segment_decode.cc` follows the real local DecoderStream and
+  renderer. After a seek, both decoders must reset, both renderer queues must
+  flush, and both must start at the chosen target. The Opus input must actually
+  precede it by at least 80 ms. AudioRendererImpl resets its converter and
+  algorithm and trims PCM at the start. VP8 reset alone does not clear the
+  codec context: the first decoder input must be the **same retained buffer**
+  as the applicable parser-verified key. At most 512 consecutive decoded
+  frame IDs are recorded per start, not pixels. The first selected compositor
+  ID must belong to that start and its sealed half-open frame interval must
+  cover the target. A held frame, equal timestamp or late callback cannot
+  establish this. The live seal, selected frame and native clock are rechecked
+  at publication and PCM drain. Decoder or frame protection still vetoes both.
+* `PageExport.SegmentOutput` joins process, frame and stamped document to
+  the active tab. `SegmentReceipts::Bind` checks all three ordered original
+  receipts before pinning them together to one player and surface layer.
+  An approval reply is required before publishing the first image; PCM can
+  never establish the pin. `ParseCapture` requires fully visible 1:1 output,
+  no child slots and no possible later occlusion. Rendering and audio require
+  the current controller; the worker rechecks the live publication and
+  revocable pin. A duplicate or the earliest receipt expiry retires it.
+* Mutation posts revocation independently of paint. Reset, displacement and
+  retirement invalidate queued output without replenishing withheld credit.
+  The tee checks its gain generation on both sides of Render and timestamps
+  PCM at the oldest render start, not drain. Pause and mute disable the tap;
+  the client stops on layer change, reset and ownership loss. Already sent
+  data cannot be recalled. These are not bit-exact Opus reset guarantees.
 
-1. **Live permission.** The ingress observations above cannot authorize
-   output. Recheck poison and revoke on cancellation, trim, seek or
-   replacement. Atomically pin **all** distinct
-   receipts to one live document/player/layer before any frame or PCM grant;
-   `Tab::CurrentVideo` currently checks only one. Bound receipts, staging,
-   unit sizes/count, parser work and lifetime even on failed attempts.
-2. **Current presentation only.** Even a fresh player can prerender a frame
-   from the new batch before its initial seek. `OnPipelineSeeked` does not
-   clear `VideoFrameCompositor::current_frame_`; `UpdateVideoExport` samples
-   it. Require a verified first target-covering frame from the post-flush
-   decode generation, not a new callback for a held frame. Never rearm an
-   in-place seek. `WebAudioSourceProviderImpl` calls `Render` before locking
-   in `CopyExport`: capture an epoch before render, discard if changed after,
-   and prove the upstream decoder/algorithm queue crossed the start barrier.
-   Test with a held render, delayed frame, muted seek, unknown clock, failed
-   later unit and replacement under withheld credit. Fence pending browser
-   sends and stale snapshots through reset, recheck full visibility, current
-   role/scope, protection and playback on delivery, and repeat observer and
-   takeover tests. A tee epoch alone cannot identify stale queued samples.
+A fixture hash, URL, byte count, `updateend`, EOS, JS clock or isolated
+successful decode is never enough.
 
-None of these authorizations follows from matching the fixture hash, URL,
-length, `updateend`, EOS, page clock, or an isolated successful decode.
+## Matched output evidence
+
+`/data/gallium/present.YYBiclZl`, uncommitted changes on `67a5e9aa12`,
+build `67a5e9aa12-present.YYBiclZl-h`. `native.sha` matches the checkout
+and build workspace. `fixture-final.sha` records the separately synced HTML
+and Python probe. `artifactsh` SHA-256:
+
+* server `6b03a5bdc41da9b1c85bbf214466014d8bdcfca3fe82acd1840a8286af3fa8fa`
+* client `51127191eda64310a5eda4b16af665022a493360b265fda74702b4ae6da09960`
+
+`gncheckh`: eight dependency checks. `verify-h-tests`: server 87 (including
+real units), client 94, protocol 23, extension 2, focused Blink 30, bridge 5.
+Strict SSH from minibox-one to the desktop private bwrap server, disposable
+trust/profile, Wayland adm `s-oadh4W`, only `clear.monitor` on a null sink:
+
+* `motion-h.png`, `mse-h.log`: moving blue, player/layer 1/15 at zero,
+  retirement, moving red on 2/17 at 3.3 s (first frame 3.250), then Stop.
+  `controls-h.sink`: peaks 4724 and 5330. `controls-h.png`: identical paused
+  and held screenshots, resume peak 5269. Idle, paused, replacement-ready,
+  muted before and across replacement, and stopped windows all zero.
+* `segments-h.log` and concurrent `input-h.log`: observer redaction, withheld
+  credits, replacement, reset, takeover, Stop/destruction and embedded input.
+  `direct-h.log`: direct anonymous CORS regression passed.
+* `negative-h.log`: incomplete batch, copied final unit, cover, in-place
+  seek, reopen and reused element denied through reset. `negative-grid.png`
+  and `negative.sink`: in-place seek retired blue to gray, page reached
+  ended, no sink signal. `cleanup` records teardown. No physical output or
+  claim of sample-identical audio.

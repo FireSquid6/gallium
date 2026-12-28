@@ -267,6 +267,25 @@ void ObserveSegmentAppend(content::RenderFrameHost& host,
           << " index=" << index << " matched=" << matched;
 }
 
+std::shared_ptr<SegmentReceipts::Pin> BindSegmentReceipts(
+    content::RenderFrameHost& host,
+    const base::UnguessableToken& attachment,
+    int player,
+    int layer,
+    base::OnceClosure revoked) {
+  auto it =
+      Pages().find({host.GetFrameToken().value(), host.GetPageUkmSourceId()});
+  if (it == Pages().end() || !host.IsInPrimaryMainFrame() || !host.IsActive()) {
+    return nullptr;
+  }
+  auto loads = it->second.lock();
+  if (!loads || loads->origin != host.GetLastCommittedOrigin()) {
+    return nullptr;
+  }
+  return loads->segments.Bind(attachment, player, layer, base::TimeTicks::Now(),
+                              std::move(revoked));
+}
+
 bool ApprovedVideoLoad(content::RenderFrameHost& host,
                        int request,
                        int player) {

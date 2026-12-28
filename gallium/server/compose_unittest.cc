@@ -1035,8 +1035,18 @@ TEST_F(ComposeTest, DirectVideoRequiresVisibleNativeResolution) {
   root.state.FindList("order")->Append(2);
   Video selected{1, 3, 77};
   auto parse = [&] {
-    return ParseCapture(1, *base::WriteJson(root.state), 0, selected);
+    auto json = *base::WriteJson(root.state);
+    auto direct = ParseCapture(1, json, 0, selected);
+    Video batch{1, 3, mojom::kSegmentVideo};
+    auto segmented = ParseCapture(1, json, 0, batch);
+    EXPECT_TRUE(segmented);
+    if (segmented && direct) {
+      EXPECT_EQ(segmented->video, direct->video.layer ? batch : Video());
+      EXPECT_EQ(segmented->state, direct->state);
+    }
+    return direct;
   };
+  EXPECT_FALSE(ParseCapture(1, *base::WriteJson(root.state), 0, {1, 3, -2}));
   ASSERT_TRUE(parse());
   EXPECT_EQ(parse()->video, selected);
   auto& draw = layers->FindDict("2")->FindList("ops")->back().GetList();

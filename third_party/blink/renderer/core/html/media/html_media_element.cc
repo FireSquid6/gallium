@@ -1844,6 +1844,7 @@ void HTMLMediaElement::StartPlayerLoad() {
     source = WebMediaPlayerSource(WebURL(kurl));
   }
 
+  has_created_media_player_ = true;
   web_media_player_ =
       frame->Client()->CreateWebMediaPlayer(*this, source, this);
 

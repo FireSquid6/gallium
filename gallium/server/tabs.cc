@@ -21,6 +21,7 @@
 #include "base/posix/eintr_wrapper.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/task/bind_post_task.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "base/unguessable_token.h"
@@ -150,6 +151,9 @@ class Tab final : public content::WebContentsObserver,
   }
 
   ~Tab() override {
+    if (segment_pin_) {
+      segment_pin_->Revoke();
+    }
     StopInspection();
     StopObserving();
   }
@@ -174,6 +178,9 @@ class Tab final : public content::WebContentsObserver,
               InputSlots slots = {},
               const Capture* candidate = nullptr);
   void Receive(Host* host, Capture capture);
+  bool SegmentOutput(const base::UnguessableToken& attachment,
+                     Video video,
+                     bool start);
   std::optional<Video> AudioOwner(content::ChildProcessId process,
                                   int layer,
                                   int player,
@@ -243,6 +250,12 @@ class Tab final : public content::WebContentsObserver,
   uint64_t paint_ = 0;
   base::TimeTicks wheel_time_;
   MediaPlayers players_;
+  std::shared_ptr<SegmentReceipts::Pin> segment_pin_;
+  base::UnguessableToken segment_attachment_;
+  std::optional<blink::DocumentToken> segment_document_;
+  Video segment_video_;
+  base::OneShotTimer segment_expiry_;
+  void EndSegment(const base::UnguessableToken& attachment);
   bool CurrentVideo(bool pcm);
   void MediaMetadataChanged(const MediaPlayerInfo& info,
                             const content::MediaPlayerId& id) override;
@@ -258,6 +271,7 @@ class Tab final : public content::WebContentsObserver,
   void DidStartNavigation(content::NavigationHandle* navigation) override {
     if (navigation->IsInPrimaryMainFrame()) {
       navigating_.insert(navigation->GetNavigationId());
+      EndSegment(segment_attachment_);
       if (auto owner = controller.lock();
           owner && owner->view == view && latest_ && latest_->video.layer) {
         Render(owner, true);
@@ -319,6 +333,7 @@ class Tab final : public content::WebContentsObserver,
   base::OneShotTimer timeout_;
   int intent_ = 0;
   base::TimeTicks copy_deadline_;
+  base::WeakPtrFactory<Tab> segment_callbacks_{this};
   base::WeakPtrFactory<Tab> queries_{this};
   base::WeakPtrFactory<Tab> flush_callbacks_{this};
 };
@@ -769,6 +784,9 @@ void Tab::Render(const Client& client, bool reset) {
     pending.audio_stop = false;
   }
   pending.video_layer = layer;
+  client->segment = frame && frame->video.request == mojom::kSegmentVideo
+                        ? segment_pin_
+                        : nullptr;
   if (reset) {
     client->audio_since =
         base::TimeTicks::Now().since_origin().InMicroseconds();
@@ -1242,6 +1260,57 @@ void Tab::Update(std::shared_ptr<const Frame> frame,
   }
 }
 
+bool Tab::SegmentOutput(const base::UnguessableToken& attachment,
+                        Video video,
+                        bool start) {
+  auto* main = web_contents()->GetPrimaryMainFrame();
+  if (!start) {
+    if (video == segment_video_) {
+      EndSegment(attachment);
+    }
+    return false;
+  }
+  auto owner = controller.lock();
+  if (segment_pin_ || !owner || owner->closed || owner->view != view ||
+      !claim || !Directory().Current(owner->reconnect_id, owner->generation) ||
+      !navigating_.empty() || !main->IsActive() ||
+      !players_.Allows(video, false)) {
+    return false;
+  }
+  auto end = base::BindOnce(&Tab::EndSegment, segment_callbacks_.GetWeakPtr(),
+                            attachment);
+  segment_pin_ =
+      BindSegmentReceipts(*main, attachment, video.player, video.layer,
+                          base::BindPostTaskToCurrentDefault(std::move(end)));
+  if (!segment_pin_) {
+    return false;
+  }
+  segment_attachment_ = attachment;
+  segment_document_ = main->GetDocumentToken();
+  segment_video_ = video;
+  segment_expiry_.Start(
+      FROM_HERE, segment_pin_->expires() - base::TimeTicks::Now(),
+      base::BindOnce(&Tab::EndSegment, segment_callbacks_.GetWeakPtr(),
+                     attachment));
+  VLOG(1) << "gallium pinned batch " << attachment << " player=" << video.player
+          << " layer=" << video.layer;
+  return true;
+}
+
+void Tab::EndSegment(const base::UnguessableToken& attachment) {
+  if (!segment_pin_ || segment_attachment_ != attachment) {
+    return;
+  }
+  segment_pin_->Revoke();
+  segment_pin_.reset();
+  segment_expiry_.Stop();
+  VLOG(1) << "gallium retired batch " << attachment;
+  if (auto owner = controller.lock(); owner && owner->view == view && latest_ &&
+                                      latest_->video == segment_video_) {
+    Render(owner, true);
+  }
+}
+
 bool Tab::CurrentVideo(bool pcm) {
   auto* main = web_contents()->GetPrimaryMainFrame();
   auto root = captures_.find(main->GetGlobalId());
@@ -1251,8 +1320,12 @@ bool Tab::CurrentVideo(bool pcm) {
          root->second.frame->video == latest_->video &&
          players_.Allows(latest_->video, pcm) &&
          (latest_->video.request == -1 ||
-          ApprovedVideoLoad(*main, latest_->video.request,
-                            latest_->video.player));
+          (latest_->video.request == mojom::kSegmentVideo
+               ? segment_pin_ && segment_video_ == latest_->video &&
+                     segment_document_ == main->GetDocumentToken() &&
+                     segment_pin_->Current(base::TimeTicks::Now())
+               : ApprovedVideoLoad(*main, latest_->video.request,
+                                   latest_->video.player)));
 }
 
 std::optional<Video> Tab::AudioOwner(content::ChildProcessId process,
@@ -1278,6 +1351,11 @@ void Tab::MediaMetadataChanged(const MediaPlayerInfo& info,
   const bool allowed = CurrentVideo(false);
   const bool playing = CurrentVideo(true);
   players_.Metadata(id.player_id, info.has_video, info.has_audio);
+  if (segment_pin_ &&
+      (!players_.Allows(segment_video_, false) ||
+       (id.player_id == segment_video_.player && !info.has_audio))) {
+    EndSegment(segment_attachment_);
+  }
   auto owner = controller.lock();
   if (owner && owner->view == view &&
       (allowed != CurrentVideo(false) || playing != CurrentVideo(true))) {
@@ -1324,6 +1402,10 @@ void Tab::Receive(Host* host, Capture capture) {
       return;
     }
     high_water_ = capture.paint;
+    if (segment_pin_ && latest_ && latest_->video == segment_video_ &&
+        capture.frame->video != segment_video_) {
+      EndSegment(segment_attachment_);
+    }
   }
   auto prior = captures_.find(host->GetGlobalId());
   if (prior != captures_.end() && prior->second.surface == capture.surface &&
@@ -1600,6 +1682,7 @@ void Attachment::RevokeRender() {
   pending.audio.clear();
   pending.audio_stop = false;
   live.reset();
+  segment.reset();
   pending.render.reset();
   pending.reset = true;
 }
@@ -1834,6 +1917,16 @@ void Dispatch(Client client, base::DictValue command) {
   }
 }
 
+bool SetSegmentOutput(Host& host,
+                      const base::UnguessableToken& attachment,
+                      int player,
+                      int layer,
+                      bool start) {
+  auto* tab = PrimaryTab(&host);
+  return tab && tab->SegmentOutput(
+                    attachment, {layer, player, mojom::kSegmentVideo}, start);
+}
+
 int PublishAudio(content::ChildProcessId process,
                  int layer,
                  int player,
@@ -1894,6 +1987,11 @@ int PublishAudio(content::ChildProcessId process,
   }
   client->pending.view = owner->view;
   client->pending.video_layer = layer;
+  if (stop) {
+    // Cancel PCM already dequeued by the worker before publishing the stop.
+    ++client->audio_epoch;
+    client->audio_since = now;
+  }
   client->pending.audio = std::move(*json);
   client->pending.audio_ticks = ticks;
   client->pending.audio_epoch = client->audio_epoch;

@@ -7,9 +7,11 @@
 #include "base/functional/callback_helpers.h"
 #include "base/test/bind.h"
 #include "base/test/task_environment.h"
+#include "base/test/test_future.h"
 #include "media/base/media_log.h"
 #include "media/base/media_tracks.h"
 #include "media/filters/chunk_demuxer.h"
+#include "media/filters/segment_decode.h"
 #include "media/filters/segment_seal.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
@@ -97,6 +99,15 @@ TEST_F(SegmentPresentation, FirstPairAndReopen) {
   End(false);
 }
 
+TEST_F(SegmentPresentation, SealedBatchExpiresWithoutMutation) {
+  ASSERT_TRUE(Append(Unit("init.unit")));
+  ASSERT_TRUE(Append(Unit("0.unit")));
+  ASSERT_TRUE(Append(Unit("1.unit")));
+  End(true);
+  tasks_.FastForwardBy(base::Minutes(1));
+  EXPECT_FALSE(demuxer_.GetSealedPresentation());
+}
+
 TEST_F(SegmentPresentation, LaterPairAndTerminalPadding) {
   ASSERT_TRUE(Append(Unit("init.unit")));
   ASSERT_TRUE(Append(Unit("2.unit")));
@@ -107,6 +118,88 @@ TEST_F(SegmentPresentation, LaterPairAndTerminalPadding) {
   EXPECT_EQ(proof->start, base::Milliseconds(2001));
   EXPECT_EQ(proof->end, base::Seconds(4));
   EXPECT_EQ(proof->preroll, base::Milliseconds(80));
+}
+
+TEST_F(SegmentPresentation, SeekNeedsFreshRapFrameAndBothFlushes) {
+  ASSERT_TRUE(Append(Unit("init.unit")));
+  ASSERT_TRUE(Append(Unit("2.unit")));
+  ASSERT_TRUE(Append(Unit("3.unit")));
+  End(true);
+  const auto token = demuxer_.GetSealedPresentation()->attachment;
+  const auto target = base::Milliseconds(3300);
+  demuxer_.StartWaitingForSeek(target);
+  base::test::TestFuture<PipelineStatus> seek;
+  demuxer_.Seek(target, seek.GetCallback());
+  ASSERT_EQ(PIPELINE_OK, seek.Get());
+  SegmentDecode* video = nullptr;
+  for (const auto& stream : demuxer_.GetAllStreams()) {
+    auto* decode = stream->GetSegmentDecode();
+    ASSERT_TRUE(decode);
+    decode->Selected(true);
+    decode->Start({});
+    decode->DecoderReset();
+    decode->QueueFlushed();
+    decode->Start(target);
+    base::test::TestFuture<DemuxerStream::Status,
+                           DemuxerStream::DecoderBufferVector>
+        read;
+    stream->Read(1, read.GetCallback());
+    ASSERT_EQ(read.Get<0>(), DemuxerStream::kOk);
+    const auto& packet = read.Get<1>().front();
+    ASSERT_TRUE(packet->is_key_frame());
+    decode->Input(packet);
+    if (stream->type() == DemuxerStream::VIDEO) {
+      video = decode;
+      EXPECT_EQ(packet->timestamp(), base::Seconds(3));
+    } else {
+      EXPECT_LE(packet->timestamp(), target - base::Milliseconds(80));
+    }
+  }
+  ASSERT_TRUE(video);
+  auto frame = [](int ms) {
+    auto result = VideoFrame::CreateBlackFrame(gfx::Size(320, 180));
+    result->set_timestamp(base::Milliseconds(ms));
+    return result;
+  };
+  auto stale = frame(3250);
+  auto current = frame(3250);
+  video->Output(*frame(3000));
+  video->Output(*frame(3125));
+  EXPECT_FALSE(demuxer_.MatchesSegmentStart(token, target, *current, true));
+  video->Output(*current);
+  EXPECT_FALSE(demuxer_.MatchesSegmentStart(token, target, *stale, true));
+  EXPECT_TRUE(demuxer_.MatchesSegmentStart(token, target, *current, true));
+  auto later = frame(3375);
+  video->Output(*later);
+  EXPECT_FALSE(demuxer_.MatchesSegmentStart(token, target, *later, true));
+  EXPECT_TRUE(demuxer_.MatchesSegmentStart(token, target, *later, false));
+  video->DecoderReset();
+  video->QueueFlushed();
+  video->Start(target);
+  EXPECT_FALSE(demuxer_.MatchesSegmentStart(token, target, *later, false));
+}
+
+TEST(SegmentDecode, MissingAudioQueueFlushOrFallbackNeverQualifies) {
+  auto packet = DecoderBuffer::CopyFrom(base::byte_span_from_cstring("audio"));
+  packet->set_timestamp(base::Seconds(3));
+  packet->set_duration(base::Milliseconds(20));
+  packet->set_is_key_frame(true);
+  const auto target = base::Milliseconds(3300);
+  for (bool flush : {false, true}) {
+    SegmentDecode decode;
+    decode.Selected(true);
+    decode.Start({});
+    decode.DecoderReset();
+    if (flush) {
+      decode.QueueFlushed();
+    }
+    decode.Start(target);
+    decode.Input(packet);
+    EXPECT_EQ(flush, decode.AudioStarted(target, base::Milliseconds(80)));
+    EXPECT_FALSE(decode.AudioStarted(target, base::Milliseconds(301)));
+    decode.Selected(true);
+    EXPECT_FALSE(decode.AudioStarted(target, base::Milliseconds(80)));
+  }
 }
 
 TEST_F(SegmentPresentation, RetimedAfterProcessing) {

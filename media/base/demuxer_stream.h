@@ -16,6 +16,7 @@ namespace media {
 
 class AudioDecoderConfig;
 class DecoderBuffer;
+class SegmentDecode;
 class VideoDecoderConfig;
 
 enum class StreamLiveness {
@@ -112,6 +113,9 @@ class MEDIA_EXPORT DemuxerStream {
   // behavior for HLS specifically might require either significant changes to
   // the ChunkDemuxer itself, or perhaps using multiple ChunkDemuxer instances.
   virtual bool ManagesTrackSwitchesInternally() const;
+
+  // Optional local playback evidence. Never changes stream selection or reads.
+  virtual SegmentDecode* GetSegmentDecode();
 
  protected:
   // Only allow concrete implementations to get deleted.

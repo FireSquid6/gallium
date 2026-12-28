@@ -8,11 +8,11 @@
   button { width: 104px; height: 36px; }
 </style>
 <video width="320" height="180"></video>
-<p><button disabled>Play</button> <button disabled>Seek 3.3 s</button> <button disabled>Stop</button></p>
+<p><button disabled>Play</button> <button disabled>Seek 3.3 s</button> <button disabled>Stop</button> <button disabled>Mute</button></p>
 <output>Loading</output>
 <script>
   let video = document.querySelector('video');
-  const [play, seek, stop] = document.querySelectorAll('button');
+  const [play, seek, stop, mute] = document.querySelectorAll('button');
   function report(message) {
     document.title = document.querySelector('output').value = message;
   }
@@ -27,7 +27,9 @@
     });
   }
   function reset() {
-    play.disabled = seek.disabled = stop.disabled = true;
+    play.disabled = seek.disabled = stop.disabled = mute.disabled = true;
+    play.textContent = 'Play';
+    mute.textContent = 'Mute';
     const old = video;
     video = old.cloneNode(false);
     video.removeAttribute('src');
@@ -40,8 +42,11 @@
     if (time && (!video.buffered.length || video.buffered.end(video.buffered.length - 1) >= time)) {
       throw new Error('Expected unbuffered target');
     }
+    const wasMuted = video.muted;
     reset();
     const current = video;
+    current.muted = wasMuted;
+    mute.textContent = wasMuted ? 'Unmute' : 'Mute';
     const source = new MediaSource();
     const opened = once(source, 'sourceopen');
     current.src = URL.createObjectURL(source);
@@ -71,6 +76,8 @@
         current.buffered.end(0) <= time) throw new Error('Missing target');
     const label = `${units.join('+')} at ${time} s`;
     report(`Ready ${label}`);
+    current.onplay = () => { if (current === video) play.textContent = 'Pause'; };
+    current.onpause = () => { if (current === video) play.textContent = 'Play'; };
     current.onended = () => {
       if (current === video) report(`Ended ${label}`);
     };
@@ -80,10 +87,17 @@
       current.requestVideoFrameCallback(frame);
     }
     current.requestVideoFrameCallback(frame);
-    play.disabled = stop.disabled = false;
+    play.disabled = stop.disabled = mute.disabled = false;
     seek.disabled = !!time;
   }
-  play.onclick = () => video.play().catch(error => report(String(error)));
+  play.onclick = () => {
+    if (video.paused) video.play().catch(error => report(String(error)));
+    else video.pause();
+  };
+  mute.onclick = () => {
+    video.muted = !video.muted;
+    mute.textContent = video.muted ? 'Unmute' : 'Mute';
+  };
   seek.onclick = () => select(3.3).catch(error => report(String(error)));
   stop.onclick = () => { reset(); report('Stopped'); };
   select(0).catch(error => report(String(error)));

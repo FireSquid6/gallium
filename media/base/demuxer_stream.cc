@@ -45,6 +45,10 @@ const char* DemuxerStream::GetStatusName(Status status) {
 
 DemuxerStream::~DemuxerStream() = default;
 
+SegmentDecode* DemuxerStream::GetSegmentDecode() {
+  return nullptr;
+}
+
 // Most DemuxerStream implementations don't specify liveness. Returns unknown
 // liveness by default.
 StreamLiveness DemuxerStream::liveness() const {

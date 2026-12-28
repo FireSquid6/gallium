@@ -41,6 +41,9 @@ interface ExportControl {
         mojo_base.mojom.UnguessableToken document, uint64 fence);
 };
 
+// Internal surface marker; never a client identifier or a network receipt.
+const int32 kSegmentVideo = -3;
+
 interface PageExport {
   Register(pending_remote<ExportControl> control);
   // Browser receipt frees the single encoder slot; never waits for a client.
@@ -53,6 +56,10 @@ interface PageExport {
                 mojo_base.mojom.UnguessableToken document,
                 mojo_base.mojom.UnguessableToken attachment,
                 int32 index, int32 request, int32 bytes);
+  SegmentOutput(mojo_base.mojom.UnguessableToken frame,
+                mojo_base.mojom.UnguessableToken document,
+                mojo_base.mojom.UnguessableToken attachment,
+                int32 player, int32 layer, bool start) => (bool approved);
   Audio(int32 layer, int32 player, int32 claim, int64 ticks_us, array<int16> samples,
         bool stop) => (int32 current_claim);
 };

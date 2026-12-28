@@ -149,7 +149,8 @@ class WebAudioSourceProviderImplTest : public testing::Test,
   }
 
  protected:
-  base::test::TaskEnvironment task_environment_;
+  base::test::TaskEnvironment task_environment_{
+      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
 
   media::AudioParameters params_;
   media::FakeAudioRenderCallback fake_callback_;
@@ -198,6 +199,42 @@ TEST_F(WebAudioSourceProviderImplTest, SinkMethods) {
   // Removing the client should cause WASP to revert to the underlying sink.
   SetClient(nullptr);
   CallAllSinkMethodsAndVerify(false);
+}
+
+TEST_F(WebAudioSourceProviderImplTest, RenderCannotCrossExportGrant) {
+  struct Renderer : media::AudioRendererSink::RenderCallback {
+    MOCK_METHOD(int,
+                Render,
+                (base::TimeDelta,
+                 base::TimeTicks,
+                 const media::AudioGlitchInfo&,
+                 media::AudioBus*),
+                (override));
+    void OnRenderError() override {}
+  } renderer;
+  wasp_impl_->Initialize(params_, &renderer);
+  auto bus = media::AudioBus::Create(params_);
+  wasp_impl_->SetExportGain(1);
+  EXPECT_CALL(renderer, Render(_, _, _, _))
+      .WillOnce([&](auto, auto, const auto&, media::AudioBus* output) {
+        output->Zero();
+        wasp_impl_->SetExportGain(0);
+        wasp_impl_->SetExportGain(1);
+        return output->frames();
+      })
+      .WillOnce(testing::Return(bus->frames()));
+  EXPECT_EQ(Render(bus.get()), bus->frames());
+  int64_t captured = -1;
+  EXPECT_TRUE(wasp_impl_->TakeExportAudio(captured).empty());
+  EXPECT_EQ(captured, 0);
+  const auto before = base::TimeTicks::Now();
+  EXPECT_EQ(Render(bus.get()), bus->frames());
+  task_environment_.AdvanceClock(base::Milliseconds(50));
+  EXPECT_EQ(wasp_impl_->TakeExportAudio(captured).size(),
+            2u * static_cast<size_t>(bus->frames()));
+  EXPECT_EQ(captured, before.since_origin().InMicroseconds());
+  EXPECT_CALL(*mock_sink_, Stop());
+  wasp_impl_->Stop();
 }
 
 // Test tainting effects on Render().

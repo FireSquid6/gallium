@@ -8,6 +8,7 @@
 #include <array>
 
 #include "base/containers/heap_array.h"
+#include "base/functional/callback.h"
 #include "base/unguessable_token.h"
 #include "media/base/media_export.h"
 
@@ -22,7 +23,15 @@ struct SegmentInput {
 using SegmentObserver = void (*)(const SegmentInput&,
                                  const base::UnguessableToken& attachment,
                                  int index);
-MEDIA_EXPORT void SetSegmentObserver(SegmentObserver observer);
+// Internal surface marker, distinct from direct requests and same-origin -1.
+inline constexpr int kSegmentVideo = -3;
+class SegmentHistory;
+using SegmentOutput = void (*)(const SegmentHistory&,
+                               int player,
+                               int layer,
+                               base::OnceCallback<void(bool)> reply);
+MEDIA_EXPORT void SetSegmentObserver(SegmentObserver observer,
+                                     SegmentOutput output);
 
 // One per ChunkDemuxer. This records ingress only, never permission to export.
 class SegmentHistory {
@@ -33,7 +42,7 @@ class SegmentHistory {
         input->document.is_empty() || input->request < 0 ||
         input->snapshot.empty() || input->snapshot.size() > 4 * 1024 * 1024 ||
         count_ >= requests_.size() ||
-        (count_ && document_ != input->document)) {
+        (count_ && (document_ != input->document || frame_ != input->frame))) {
       return Poison();
     }
     for (size_t i = 0; i < count_; ++i) {
@@ -44,6 +53,7 @@ class SegmentHistory {
     if (!count_) {
       attachment_ = base::UnguessableToken::Create();
       document_ = input->document;
+      frame_ = input->frame;
     }
     requests_[count_++] = input->request;
     return true;
@@ -52,12 +62,15 @@ class SegmentHistory {
     poisoned_ = true;
     return false;
   }
+  const base::UnguessableToken& frame() const { return frame_; }
+  const base::UnguessableToken& document() const { return document_; }
   const base::UnguessableToken& attachment() const { return attachment_; }
   int count() const { return static_cast<int>(count_); }
 
  private:
   base::UnguessableToken attachment_;
   base::UnguessableToken document_;
+  base::UnguessableToken frame_;
   std::array<int, 3> requests_ = {};
   size_t count_ = 0;
   bool poisoned_ = false;

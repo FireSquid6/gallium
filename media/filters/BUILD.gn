@@ -102,6 +102,8 @@ source_set("filters") {
     "source_buffer_parse_warnings.h",
     "source_buffer_range.cc",
     "source_buffer_range.h",
+    "segment_decode.cc",
+    "segment_decode.h",
     "segment_seal.cc",
     "segment_seal.h",
     "source_buffer_state.cc",

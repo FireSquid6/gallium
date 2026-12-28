@@ -2188,6 +2188,7 @@ void EncodeLatest() {
 bool EnqueueAudio(int layer,
                   int player,
                   std::vector<int16_t> samples,
+                  int64_t captured_us,
                   bool stop) {
   // Main sequence only. One live player per renderer, one in-flight packet
   // and a separate stop slot. Browser rechecks the grant on every packet.
@@ -2210,8 +2211,12 @@ bool EnqueueAudio(int layer,
     samples.clear();
   }
   (stop ? stopping : sending) = true;
+  // A reset can occur between Render and this drain. Never date old PCM at
+  // send.
+  const auto ticks =
+      samples.empty() ? now.since_origin().InMicroseconds() : captured_us;
   Queue().sink->Audio(
-      layer, player, claim, now.since_origin().InMicroseconds(), samples, stop,
+      layer, player, claim, ticks, samples, stop,
       base::BindOnce(
           [](int layer, bool stop, base::TimeTicks sent, int current) {
             (stop ? stopping : sending) = false;
@@ -2321,16 +2326,28 @@ class Control final : public mojom::ExportControl {
 };
 
 void StartExport(mojo::PendingRemote<mojom::PageExport> remote) {
+  static_assert(mojom::kSegmentVideo == media::kSegmentVideo);
   Queue().sink.Bind(std::move(remote),
                     base::SequencedTaskRunner::GetCurrentDefault());
   static base::NoDestructor<Control> control;
   Queue().sink->Register(control->receiver.BindNewPipeAndPassRemote());
-  media::SetSegmentObserver([](const media::SegmentInput& input,
-                               const base::UnguessableToken& attachment,
-                               int index) {
-    Queue().sink->SegmentAppend(input.frame, input.document, attachment, index,
-                                input.request, static_cast<int>(input.snapshot.size()));
-  });
+  media::SetSegmentObserver(
+      [](const media::SegmentInput& input,
+         const base::UnguessableToken& attachment, int index) {
+        Queue().sink->SegmentAppend(input.frame, input.document, attachment,
+                                    index, input.request,
+                                    static_cast<int>(input.snapshot.size()));
+      },
+      [](const media::SegmentHistory& history, int player, int layer,
+         base::OnceCallback<void(bool)> reply) {
+        const bool start = !!reply;
+        if (!start) {
+          reply = base::BindOnce([](bool) {});
+        }
+        Queue().sink->SegmentOutput(history.frame(), history.document(),
+                                    history.attachment(), player, layer, start,
+                                    std::move(reply));
+      });
   cc::InstallLayerTreeExport(&Enqueue, &EnqueueAudio);
 }
 

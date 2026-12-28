@@ -1356,7 +1356,8 @@ void Picker::Present(Update update) {
     page_->ClipboardReply(*clipboard);
   } else {
     auto& result = std::get<PageResult>(update);
-    const int video = result.has_value() && !result->missing_content
+    const int video = result.has_value() && !result->missing_content &&
+                              !connection_->ResetPending(state_.view)
                           ? result->video_layer
                           : 0;
     if (video != video_layer_) {

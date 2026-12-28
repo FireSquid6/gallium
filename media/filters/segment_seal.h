@@ -33,8 +33,11 @@ class MEDIA_EXPORT SegmentSeal {
   bool complete() const {
     return phase_ == Phase::kDone && base::TimeTicks::Now() < deadline_;
   }
+  base::TimeTicks deadline() const { return deadline_; }
   base::TimeDelta start() const;
   base::TimeDelta end() const;
+  const auto& first_rap() const { return video_.front().buffer; }
+  const auto& second_rap() const { return video_[video_before_].buffer; }
   static constexpr auto kPreroll = base::Milliseconds(80);
 
  private:

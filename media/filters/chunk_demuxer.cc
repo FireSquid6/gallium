@@ -25,6 +25,7 @@
 #include "media/base/video_codecs.h"
 #include "media/base/video_decoder_config.h"
 #include "media/filters/frame_processor.h"
+#include "media/filters/segment_decode.h"
 #include "media/filters/segment_seal.h"
 #include "media/filters/source_buffer_stream.h"
 #include "media/filters/stream_parser_factory.h"
@@ -33,6 +34,7 @@
 namespace {
 
 media::SegmentObserver g_segment_observer = nullptr;
+media::SegmentOutput g_segment_output = nullptr;
 
 perfetto::NamedTrack GetTracingTrack(const media::ChunkDemuxer* demuxer) {
   return perfetto::NamedTrack::FromPointer("media::ChunkDemuxer", demuxer);
@@ -69,8 +71,9 @@ std::string ExpectedCodecs(const std::string& content_type,
 
 namespace media {
 
-void SetSegmentObserver(SegmentObserver observer) {
+void SetSegmentObserver(SegmentObserver observer, SegmentOutput output) {
   g_segment_observer = observer;
+  g_segment_output = output;
 }
 
 ChunkDemuxerStream::ChunkDemuxerStream(Type type, MediaTrack::Id media_track_id)
@@ -360,6 +363,10 @@ void ChunkDemuxerStream::ChangeState_Locked(State state) {
 }
 
 ChunkDemuxerStream::~ChunkDemuxerStream() = default;
+
+SegmentDecode* ChunkDemuxerStream::GetSegmentDecode() {
+  return segment_decode_.get();
+}
 
 void ChunkDemuxerStream::CompletePendingReadIfPossible_Locked() {
   lock_.AssertAcquired();
@@ -948,9 +955,54 @@ bool ChunkDemuxer::EvictCodedFrames(const std::string& id,
 }
 
 void ChunkDemuxer::PoisonPresentation() {
+  if (presentation_poisoned_) {
+    return;
+  }
   presentation_poisoned_ = true;
+  if (segment_layer_) {
+    g_segment_output(segment_history_, segment_player_, segment_layer_, {});
+  }
+  first_rap_.reset();
+  second_rap_.reset();
+  for (auto* streams : {&audio_streams_, &video_streams_}) {
+    for (const auto& stream : *streams) {
+      if (auto* proof = stream->GetSegmentDecode()) {
+        proof->Deny();
+      }
+    }
+  }
   candidate_.reset();
   presentation_.reset();
+  if (presentation_changed_) {
+    presentation_changed_.Run();
+    presentation_changed_.Reset();
+  }
+}
+
+void ChunkDemuxer::RequestSegmentOutput(int player,
+                                        int layer,
+                                        base::OnceCallback<void(bool)> reply) {
+  auto posted = base::BindPostTaskToCurrentDefault(std::move(reply));
+  base::AutoLock lock(lock_);
+  if (!g_segment_output || !presentation_ ||
+      base::TimeTicks::Now() >= presentation_->deadline || segment_layer_ ||
+      player < 0 || layer <= 0) {
+    std::move(posted).Run(false);
+    return;
+  }
+  segment_player_ = player;
+  segment_layer_ = layer;
+  g_segment_output(segment_history_, player, layer, std::move(posted));
+}
+
+void ChunkDemuxer::RevokeSegmentOutput() {
+  base::AutoLock lock(lock_);
+  PoisonPresentation();
+}
+
+void ChunkDemuxer::WatchPresentation(base::RepeatingClosure notify) {
+  base::AutoLock lock(lock_);
+  presentation_changed_ = base::BindPostTaskToCurrentDefault(std::move(notify));
 }
 
 void ChunkDemuxer::SetSegmentEligibility(bool first_window_attachment) {
@@ -965,7 +1017,33 @@ void ChunkDemuxer::SetSegmentEligibility(bool first_window_attachment) {
 
 std::optional<SealedPresentation> ChunkDemuxer::GetSealedPresentation() {
   base::AutoLock auto_lock(lock_);
+  if (presentation_ && base::TimeTicks::Now() >= presentation_->deadline) {
+    PoisonPresentation();
+  }
   return presentation_;
+}
+
+bool ChunkDemuxer::MatchesSegmentStart(const base::UnguessableToken& attachment,
+                                       base::TimeDelta target,
+                                       const VideoFrame& frame,
+                                       bool first) {
+  base::AutoLock lock(lock_);
+  if (!presentation_ || base::TimeTicks::Now() >= presentation_->deadline ||
+      presentation_->attachment != attachment || target >= presentation_->end ||
+      frame.timestamp() >= presentation_->end ||
+      (presentation_->start.is_zero()
+           ? !target.is_zero()
+           : target < presentation_->start + presentation_->preroll)) {
+    return false;
+  }
+  auto* audio = audio_streams_.front()->GetSegmentDecode();
+  auto* video = video_streams_.front()->GetSegmentDecode();
+  const auto& rap =
+      target < second_rap_->timestamp() ? first_rap_ : second_rap_;
+  return audio && video &&
+         audio->AudioStarted(target, presentation_->preroll) &&
+         video->VideoStarted(target, *rap, first_rap_->duration(), frame,
+                             first);
 }
 
 bool ChunkDemuxer::AppendToParseBuffer(const std::string& id,
@@ -1451,13 +1529,18 @@ void ChunkDemuxer::MarkEndOfStream(PipelineStatus status) {
     if (duration_ >= candidate_->end() &&
         candidate_->Retained(*audio_streams_.front(),
                              *video_streams_.front())) {
-      presentation_ =
-          SealedPresentation{segment_history_.attachment(), candidate_->start(),
-                             candidate_->end(), SegmentSeal::kPreroll};
+      first_rap_ = candidate_->first_rap();
+      second_rap_ = candidate_->second_rap();
+      presentation_ = SealedPresentation{
+          segment_history_.attachment(), candidate_->start(), candidate_->end(),
+          SegmentSeal::kPreroll, candidate_->deadline()};
       VLOG(1) << "Sealed WebM presentation " << presentation_->attachment
               << " [" << presentation_->start << ", " << presentation_->end
               << ")";
       candidate_.reset();
+      if (presentation_changed_) {
+        presentation_changed_.Run();
+      }
     } else {
       PoisonPresentation();
     }
@@ -1656,6 +1739,9 @@ ChunkDemuxerStream* ChunkDemuxer::CreateDemuxerStream(
 
   std::unique_ptr<ChunkDemuxerStream> stream =
       std::make_unique<ChunkDemuxerStream>(type, media_track_id);
+  if (candidate_) {
+    stream->segment_decode_ = std::make_unique<SegmentDecode>();
+  }
   DCHECK(track_id_to_demux_stream_map_.find(media_track_id) ==
          track_id_to_demux_stream_map_.end());
   track_id_to_demux_stream_map_[media_track_id] = stream.get();

@@ -166,6 +166,7 @@ class CORE_EXPORT HTMLMediaElement
   void Trace(Visitor*) const override;
 
   WebMediaPlayer* GetWebMediaPlayer() const { return web_media_player_.get(); }
+  bool HasCreatedMediaPlayer() const { return has_created_media_player_; }
 
   // Returns true if the loaded media has a video track.
   // Note that even an audio element can have video track in cases such as
@@ -938,6 +939,7 @@ class CORE_EXPORT HTMLMediaElement
   LazyMediaLoadState lazy_media_load_state_ = LazyMediaLoadState::kNone;
 
   std::unique_ptr<WebMediaPlayer> web_media_player_;
+  bool has_created_media_player_ = false;
   raw_ptr<cc::Layer, DanglingUntriaged> cc_layer_ = nullptr;
 
   // These two fields must be carefully set and reset: the actual derived type

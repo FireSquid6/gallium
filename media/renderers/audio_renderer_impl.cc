@@ -43,6 +43,7 @@
 #include "media/base/timestamp_constants.h"
 #include "media/filters/audio_clock.h"
 #include "media/filters/decrypting_demuxer_stream.h"
+#include "media/filters/segment_decode.h"
 #include "third_party/perfetto/include/perfetto/tracing/track.h"
 
 namespace media {
@@ -556,6 +557,9 @@ void AudioRendererImpl::ResetDecoderDone() {
     if (buffer_converter_)
       buffer_converter_->Reset();
     algorithm_->FlushBuffers();
+    if (auto* proof = demuxer_stream_->GetSegmentDecode()) {
+      proof->QueueFlushed();
+    }
   }
   FinishFlush();
 }
@@ -570,6 +574,9 @@ void AudioRendererImpl::StartPlaying() {
   DCHECK_EQ(buffering_state_, BUFFERING_HAVE_NOTHING);
   DCHECK(!pending_read_) << "Pending read must complete before seeking";
 
+  if (auto* proof = demuxer_stream_->GetSegmentDecode()) {
+    proof->Start(start_timestamp_);
+  }
   ChangeState_Locked(kPlaying);
   AttemptRead_Locked();
 }

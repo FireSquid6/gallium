@@ -21,7 +21,12 @@
 #include "content/public/common/child_process_id.h"
 #include "gallium/protocol/scroll.h"
 #include "gallium/server/export.mojom.h"
+#include "gallium/server/segment_receipts.h"
 #include "mojo/public/cpp/bindings/shared_remote.h"
+
+namespace content {
+class RenderFrameHost;
+}
 
 namespace headless {
 class HeadlessBrowserContext;
@@ -67,6 +72,7 @@ struct Attachment {
   base::Lock lock;
   Outbox pending GUARDED_BY(lock);
   std::shared_ptr<const ImagePublication> live GUARDED_BY(lock);
+  std::shared_ptr<const SegmentReceipts::Pin> segment GUARDED_BY(lock);
   void RevokeRender();
 
   // UI sequence only.
@@ -90,6 +96,11 @@ void Publish(content::ChildProcessId process,
              size_t bytes,
              mojom::PaintStampPtr stamp = nullptr,
              mojo::SharedRemote<mojom::ExportControl> control = {});
+bool SetSegmentOutput(content::RenderFrameHost& host,
+                      const base::UnguessableToken& attachment,
+                      int player,
+                      int layer,
+                      bool start);
 int PublishAudio(content::ChildProcessId process,
                  int layer,
                  int player,

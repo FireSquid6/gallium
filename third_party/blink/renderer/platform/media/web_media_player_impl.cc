@@ -1038,6 +1038,14 @@ void WebMediaPlayerImpl::Play() {
   DVLOG(1) << __func__;
   DCHECK(main_task_runner_->BelongsToCurrentThread());
 
+  if (load_type_ == kLoadTypeMediaSource && cc::GetLayerTreeExport() &&
+      !segment_layer_) {
+    UpdateVideoExport();
+    if (!segment_layer_) {
+      RevokeVideoExport();
+    }
+  }
+
   // User initiated play unlocks background video playback.
   if (has_transient_user_activation_cb_.Run()) {
     allow_background_video_playback_ = true;
@@ -1152,6 +1160,21 @@ void WebMediaPlayerImpl::DoSeek(base::TimeDelta time, bool time_updated) {
   DCHECK(main_task_runner_->BelongsToCurrentThread());
   TRACE_EVENT2("media", "WebMediaPlayerImpl::DoSeek", "target",
                time.InSecondsF(), "id", media_player_id_);
+
+  if (load_type_ == kLoadTypeMediaSource && cc::GetLayerTreeExport()) {
+    auto* demuxer = demuxer_manager_->GetChunkDemuxer();
+    auto seal = demuxer ? demuxer->GetSealedPresentation() : std::nullopt;
+    if (!paused_ || segment_layer_ || !segment_target_.is_zero() || !seal ||
+        seal->start.is_zero() || time < seal->start + seal->preroll ||
+        time >= seal->end) {
+      RevokeVideoExport();
+    } else {
+      segment_target_ = time;
+      segment_seeked_ = false;
+      video_export_callbacks_.InvalidateWeakPtrs();
+      compositor_->SetVideoExportCallback({});
+    }
+  }
 
   ReadyState old_state = ready_state_;
   if (ready_state_ > WebMediaPlayer::kReadyStateHaveMetadata)
@@ -1951,6 +1974,10 @@ void WebMediaPlayerImpl::OnPipelineSeeked(bool time_updated) {
   }
 
   attempting_suspended_start_ = false;
+  if (load_type_ == kLoadTypeMediaSource && cc::GetLayerTreeExport()) {
+    segment_seeked_ = pipeline_controller_->IsStable() && !seeking_;
+    UpdateVideoExport();
+  }
 }
 
 void WebMediaPlayerImpl::OnPipelineStarted(media::PipelineStatus status) {
@@ -1958,6 +1985,9 @@ void WebMediaPlayerImpl::OnPipelineStarted(media::PipelineStatus status) {
 }
 
 void WebMediaPlayerImpl::OnPipelineSuspended() {
+  if (load_type_ == kLoadTypeMediaSource) {
+    RevokeVideoExport();
+  }
   // Add a log event so the player shows up as "SUSPENDED" in media-internals.
   media_log_->AddEvent<MediaLogEvent::kSuspended>();
 
@@ -2039,10 +2069,17 @@ void WebMediaPlayerImpl::OnPipelineResumed() {
 
 void WebMediaPlayerImpl::OnChunkDemuxerOpened(media::ChunkDemuxer* demuxer) {
   DCHECK(main_task_runner_->BelongsToCurrentThread());
+  if (cc::GetLayerTreeExport() && load_type_ == kLoadTypeMediaSource) {
+    demuxer->WatchPresentation(blink::BindRepeating(
+        &WebMediaPlayerImpl::OnPresentationChanged, weak_this_));
+  }
   client_->MediaSourceOpened(std::make_unique<WebMediaSourceImpl>(demuxer));
 }
 
 void WebMediaPlayerImpl::OnFallback(media::PipelineStatus status) {
+  if (load_type_ == kLoadTypeMediaSource) {
+    RevokeVideoExport();
+  }
   media_metrics_provider_->OnFallback(std::move(status).AddHere());
 }
 
@@ -2252,6 +2289,13 @@ void WebMediaPlayerImpl::RevokeVideoExport(VideoExport state) {
   if (video_export_ == VideoExport::kRevoked || video_export_ == state) {
     return;
   }
+  if (segment_layer_) {
+    state = VideoExport::kRevoked;
+    segment_approved_ = false;
+    if (auto* demuxer = demuxer_manager_->GetChunkDemuxer()) {
+      demuxer->RevokeSegmentOutput();
+    }
+  }
   video_export_ = state;
   UpdateAudioExport();
   video_export_callbacks_.InvalidateWeakPtrs();
@@ -2286,19 +2330,11 @@ bool WebMediaPlayerImpl::CanExportMedia() {
     return false;
   }
   const auto& source = demuxer_manager_->LoadedUrl();
-  if (client_->IsAudioElement() || load_type_ != kLoadTypeURL ||
+  if (client_->IsAudioElement() ||
       frame_scheduler_->GetFrameType() !=
           FrameScheduler::FrameType::kMainFrame ||
-      frame_scheduler_->IsInEmbeddedFrameTree() ||
-      !source.SchemeIsHTTPOrHTTPS() ||
-      (!source.SchemeIs(url::kHttpsScheme) && !net::IsLocalhost(source)) ||
-      !media::DirectExportSource(GetDemuxerType(),
-                                 demuxer_manager_->HasUnredirectedDataSource(),
-                                 WouldTaintOrigin()) ||
-      GetSrcAfterRedirects() != source ||
-      (!security_origin_->ToUrlOrigin().IsSameOriginWith(source) &&
-       (direct_request_ < 0 || cors_mode_ != kCorsModeAnonymous)) ||
-      IsStreaming() || is_encrypted_ || cdm_config_ || cdm_context_ref_ ||
+      frame_scheduler_->IsInEmbeddedFrameTree() || IsStreaming() ||
+      is_encrypted_ || cdm_config_ || cdm_context_ref_ ||
       pending_cdm_context_ref_ || set_cdm_result_ || !HasVideo() ||
       !config.IsValidConfig() || config.is_encrypted() ||
       config.codec() != media::VideoCodec::kVP8 ||
@@ -2306,7 +2342,24 @@ bool WebMediaPlayerImpl::CanExportMedia() {
       config.color_space_info().IsHDR()) {
     return false;
   }
-  return true;
+  if (load_type_ == kLoadTypeMediaSource) {
+    return segment_approved_ && segment_layer_ && bridge_ &&
+           bridge_->GetSurfaceLayer() &&
+           bridge_->GetSurfaceLayer()->id() == segment_layer_ && HasAudio() &&
+           clear_audio_decoder_ && !WouldTaintOrigin() &&
+           renderer_type_ == media::RendererType::kRendererImpl && !seeking_ &&
+           pipeline_controller_->IsStable() && !IsPageHidden() &&
+           !IsFrameHidden() && !is_flinging_ && source.SchemeIsBlob() &&
+           security_origin_->ToUrlOrigin().IsSameOriginWith(source);
+  }
+  return load_type_ == kLoadTypeURL && source.SchemeIsHTTPOrHTTPS() &&
+         (source.SchemeIs(url::kHttpsScheme) || net::IsLocalhost(source)) &&
+         media::DirectExportSource(
+             GetDemuxerType(), demuxer_manager_->HasUnredirectedDataSource(),
+             WouldTaintOrigin()) &&
+         GetSrcAfterRedirects() == source &&
+         (security_origin_->ToUrlOrigin().IsSameOriginWith(source) ||
+          (direct_request_ >= 0 && cors_mode_ == kCorsModeAnonymous));
 }
 
 void WebMediaPlayerImpl::UpdateAudioExport() {
@@ -2331,12 +2384,19 @@ void WebMediaPlayerImpl::UpdateAudioExport() {
   } else {
     audio_export_timer_.Stop();
     export_authorized_ = false;
-    cc::GetAudioExport()(bridge_->GetSurfaceLayer()->id(), player_id_, {},
+    cc::GetAudioExport()(bridge_->GetSurfaceLayer()->id(), player_id_, {}, 0,
                          true);
   }
 }
 
 void WebMediaPlayerImpl::DrainAudioExport() {
+  if (load_type_ == kLoadTypeMediaSource) {
+    auto frame = compositor_->GetCurrentFrameOnAnyThread();
+    if (!frame || !CurrentSegmentFrame(*frame)) {
+      RevokeVideoExport();
+      return;
+    }
+  }
   if (!CanExportMedia()) {
     RevokeVideoExport();
     return;
@@ -2345,13 +2405,80 @@ void WebMediaPlayerImpl::DrainAudioExport() {
   if (!audio_export_timer_.IsRunning()) {
     return;
   }
+  int64_t captured_us;
+  auto samples = audio_source_provider_->TakeExportAudio(captured_us);
   const bool authorized =
       cc::GetAudioExport()(bridge_->GetSurfaceLayer()->id(), player_id_,
-                           audio_source_provider_->TakeExportAudio(), false);
+                           std::move(samples), captured_us, false);
   if (authorized != export_authorized_) {
     export_authorized_ = authorized;
     audio_source_provider_->SetExportGain(authorized ? export_gain_ : 0);
   }
+}
+
+void WebMediaPlayerImpl::OnPresentationChanged() {
+  auto* demuxer = demuxer_manager_->GetChunkDemuxer();
+  if (!demuxer || !demuxer->GetSealedPresentation()) {
+    RevokeVideoExport();
+    return;
+  }
+  UpdateVideoExport();
+}
+
+void WebMediaPlayerImpl::CheckSegmentStart() {
+  if (segment_layer_ || !segment_seeked_ || !paused_ || !clear_audio_decoder_ ||
+      seeking_ || !pipeline_controller_->IsStable() ||
+      renderer_type_ != media::RendererType::kRendererImpl) {
+    return;
+  }
+  auto* demuxer = demuxer_manager_->GetChunkDemuxer();
+  auto seal = demuxer ? demuxer->GetSealedPresentation() : std::nullopt;
+  if (!seal || segment_target_ < seal->start ||
+      pipeline_controller_->GetMediaTime() != segment_target_) {
+    return;
+  }
+  // A held pre-seek frame cannot satisfy the decoder's post-reset ID check.
+  compositor_->SetVideoExportCallback(base::BindPostTaskToCurrentDefault(
+      blink::BindOnce(&WebMediaPlayerImpl::UpdateVideoExport,
+                      video_export_callbacks_.GetWeakPtr())));
+  auto frame = compositor_->GetCurrentFrameOnAnyThread();
+  if (frame && demuxer->MatchesSegmentStart(seal->attachment, segment_target_,
+                                            *frame, true)) {
+    segment_layer_ = bridge_->GetSurfaceLayer()->id();
+    segment_attachment_ = seal->attachment;
+    compositor_->SetVideoExportCallback({});
+    demuxer->RequestSegmentOutput(
+        player_id_, segment_layer_,
+        blink::BindOnce(&WebMediaPlayerImpl::OnSegmentApproved,
+                        video_export_callbacks_.GetWeakPtr()));
+    VLOG(1) << "Verified WebM start " << seal->attachment
+            << " player=" << player_id_
+            << " layer=" << bridge_->GetSurfaceLayer()->id()
+            << " target=" << segment_target_ << " frame=" << frame->timestamp();
+  }
+}
+
+void WebMediaPlayerImpl::OnSegmentApproved(bool approved) {
+  if (!approved || video_export_ != VideoExport::kClear) {
+    RevokeVideoExport();
+    return;
+  }
+  segment_approved_ = true;
+  UpdateVideoExport();
+}
+
+bool WebMediaPlayerImpl::CurrentSegmentFrame(const media::VideoFrame& frame) {
+  auto* demuxer = demuxer_manager_->GetChunkDemuxer();
+  auto seal = demuxer ? demuxer->GetSealedPresentation() : std::nullopt;
+  if (!seal || !segment_approved_ || seeking_ ||
+      !pipeline_controller_->IsStable() ||
+      media::ExportFrameBlocked(frame.metadata())) {
+    return false;
+  }
+  const auto clock = pipeline_controller_->GetMediaTime();
+  return clock >= segment_target_ && clock < seal->end &&
+         demuxer->MatchesSegmentStart(segment_attachment_, segment_target_,
+                                      frame, !exported_frame_id_);
 }
 
 void WebMediaPlayerImpl::UpdateVideoExport() {
@@ -2359,6 +2486,10 @@ void WebMediaPlayerImpl::UpdateVideoExport() {
   if (direct_request_ == kPendingDirectLoad ||
       video_export_ != VideoExport::kClear || !cc::GetLayerTreeExport() ||
       !bridge_ || !bridge_->GetSurfaceLayer()) {
+    return;
+  }
+  if (load_type_ == kLoadTypeMediaSource && !segment_approved_) {
+    CheckSegmentStart();
     return;
   }
   const auto& config = pipeline_metadata_.video_decoder_config;
@@ -2380,6 +2511,11 @@ void WebMediaPlayerImpl::UpdateVideoExport() {
           CrossThreadBindOnce(&WebMediaPlayerImpl::UpdateVideoExport,
                               video_export_callbacks_.GetWeakPtr()))));
   auto frame = compositor_->GetCurrentFrameOnAnyThread();
+  if (load_type_ == kLoadTypeMediaSource &&
+      (!frame || !CurrentSegmentFrame(*frame))) {
+    RevokeVideoExport();
+    return;
+  }
   if (!frame) {
     bridge_->GetSurfaceLayer()->SetVideoExport(nullptr);
     exported_frame_id_.reset();
@@ -2415,7 +2551,7 @@ void WebMediaPlayerImpl::UpdateVideoExport() {
       /*disable_threading=*/true);
   bridge_->GetSurfaceLayer()->SetVideoExport(
       SkImages::RasterFromData(info, std::move(pixels), info.minRowBytes()),
-      player_id_, direct_request_);
+      player_id_, segment_approved_ ? media::kSegmentVideo : direct_request_);
   exported_frame_id_ = frame->unique_id();
   UpdateAudioExport();
 }
@@ -2845,6 +2981,9 @@ void WebMediaPlayerImpl::OnAudioPipelineInfoChange(
     }
     clear_audio_decoder_ =
         info.encryption_type == media::EncryptionType::kClear;
+    if (load_type_ == kLoadTypeMediaSource) {
+      UpdateVideoExport();
+    }
     UpdateAudioExport();
   }
   media_metrics_provider_->SetAudioPipelineInfo(info);
@@ -2897,6 +3036,9 @@ void WebMediaPlayerImpl::OnRendererSwitchRequired() {
 }
 
 void WebMediaPlayerImpl::OnPageHidden() {
+  if (segment_layer_) {
+    RevokeVideoExport();
+  }
   DCHECK(main_task_runner_->BelongsToCurrentThread());
 
   // Backgrounding a video requires a user gesture to resume playback.
@@ -3015,6 +3157,9 @@ void WebMediaPlayerImpl::OnFrameShown() {
 }
 
 void WebMediaPlayerImpl::OnFrameHidden() {
+  if (segment_layer_) {
+    RevokeVideoExport();
+  }
   DCHECK(main_task_runner_->BelongsToCurrentThread());
   is_frame_hidden_ = true;
 

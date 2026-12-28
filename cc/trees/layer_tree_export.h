@@ -69,6 +69,7 @@ using LayerTreeExport = void (*)(LayerTreeImpl&);
 using AudioExport = bool (*)(int layer,
                              int player,
                              std::vector<int16_t> stereo_48k,
+                             int64_t captured_us,
                              bool stop);
 CC_EXPORT void InstallLayerTreeExport(LayerTreeExport callback,
                                       AudioExport audio);

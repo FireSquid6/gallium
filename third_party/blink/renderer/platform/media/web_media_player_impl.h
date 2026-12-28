@@ -721,6 +721,10 @@ class PLATFORM_EXPORT WebMediaPlayerImpl
   enum class VideoExport { kWaitingForDecoder, kClear, kRevoked };
   void OnDirectLoad(int request);
   bool CanExportMedia();
+  void OnPresentationChanged();
+  void CheckSegmentStart();
+  void OnSegmentApproved(bool approved);
+  bool CurrentSegmentFrame(const media::VideoFrame& frame);
   void UpdateVideoExport();
   void UpdateAudioExport();
   void DrainAudioExport();
@@ -1018,6 +1022,11 @@ class PLATFORM_EXPORT WebMediaPlayerImpl
   VideoExport video_export_ = VideoExport::kWaitingForDecoder;
   static constexpr int kPendingDirectLoad = -2;
   int direct_request_ = -1;
+  base::TimeDelta segment_target_;
+  bool segment_seeked_ = false;
+  int segment_layer_ = 0;
+  base::UnguessableToken segment_attachment_;
+  bool segment_approved_ = false;
   std::optional<media::VideoFrame::ID> exported_frame_id_;
   bool clear_audio_decoder_ = false;
   bool export_authorized_ = false;

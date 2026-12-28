@@ -716,7 +716,8 @@ std::shared_ptr<Frame> ParseCapture(int source,
   }
   auto state = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC, 12);
   if (!state || !ValidCapture(*state, json.size()) || video.layer < 0 ||
-      video.layer == INT_MAX || video.request < -1 ||
+      video.layer == INT_MAX ||
+      (video.request < -1 && video.request != mojom::kSegmentVideo) ||
       (!video.layer && video.request != -1) ||
       (video.layer ? video.player < 0 : video.player != -1)) {
     return nullptr;
@@ -742,7 +743,7 @@ std::shared_ptr<Frame> ParseCapture(int source,
             (kind != "image" && kind != "video-zlib")) {
           return nullptr;
         }
-        if (video.request >= 0) {
+        if (video.request != -1) {
           const auto& asset =
               *state->FindDict("assets")->FindList(op[5].GetString());
           visible = !slots && op[3].GetDouble() == asset[1].GetInt() &&

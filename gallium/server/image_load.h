@@ -7,6 +7,8 @@
 
 #include <stdint.h>
 
+#include "gallium/server/segment_receipts.h"
+
 namespace base {
 class UnguessableToken;
 }
@@ -28,6 +30,12 @@ void ObserveImageLoads(content::RenderFrameHost& host,
 void ObserveSegmentAppend(content::RenderFrameHost& host,
                           const base::UnguessableToken& attachment,
                           int index, int request, int bytes);
+std::shared_ptr<SegmentReceipts::Pin> BindSegmentReceipts(
+    content::RenderFrameHost& host,
+    const base::UnguessableToken& attachment,
+    int player,
+    int layer,
+    base::OnceClosure revoked);
 bool ApprovedVideoLoad(content::RenderFrameHost& host, int request, int player);
 bool ApprovedImageLoad(content::RenderFrameHost& host,
                        int request,

@@ -34,6 +34,7 @@ namespace media {
 
 class SourceBufferStream;
 class SegmentSeal;
+class VideoFrame;
 
 // Parser/retention evidence only. Not a playback epoch or export grant.
 struct SealedPresentation {
@@ -41,6 +42,7 @@ struct SealedPresentation {
   base::TimeDelta start;
   base::TimeDelta end;
   base::TimeDelta preroll;
+  base::TimeTicks deadline;
 };
 
 class AudioDecoderConfig;
@@ -145,6 +147,7 @@ class MEDIA_EXPORT ChunkDemuxerStream : public DemuxerStream {
   // DemuxerStream methods.
   void Read(uint32_t count, ReadCB read_cb) override;
   Type type() const override;
+  SegmentDecode* GetSegmentDecode() override;
   StreamLiveness liveness() const override;
   AudioDecoderConfig audio_decoder_config() override;
   VideoDecoderConfig video_decoder_config() override;
@@ -195,7 +198,9 @@ class MEDIA_EXPORT ChunkDemuxerStream : public DemuxerStream {
 
   StreamLiveness liveness_ GUARDED_BY(lock_);
 
+  friend class ChunkDemuxer;
   friend class SegmentSeal;
+  std::unique_ptr<SegmentDecode> segment_decode_;
   std::unique_ptr<SourceBufferStream> stream_ GUARDED_BY(lock_);
 
   const MediaTrack::Id media_track_id_;
@@ -253,7 +258,16 @@ class MEDIA_EXPORT ChunkDemuxer : public Demuxer {
   std::vector<raw_ptr<DemuxerStream>> GetAllStreams() override;
 
   void SetSegmentEligibility(bool first_window_attachment);
+  void WatchPresentation(base::RepeatingClosure notify);
+  void RequestSegmentOutput(int player,
+                            int layer,
+                            base::OnceCallback<void(bool)> reply);
+  void RevokeSegmentOutput();
   std::optional<SealedPresentation> GetSealedPresentation();
+  bool MatchesSegmentStart(const base::UnguessableToken& attachment,
+                           base::TimeDelta target,
+                           const VideoFrame& frame,
+                           bool first);
   base::TimeDelta GetStartTime() const override;
   int64_t GetMemoryUsage() const override;
   std::optional<container_names::MediaContainerName> GetContainerForMetrics()
@@ -615,7 +629,12 @@ class MEDIA_EXPORT ChunkDemuxer : public Demuxer {
   void PoisonPresentation() EXCLUSIVE_LOCKS_REQUIRED(lock_);
   bool presentation_poisoned_ GUARDED_BY(lock_) = false;
   std::unique_ptr<SegmentSeal> candidate_ GUARDED_BY(lock_);
+  base::RepeatingClosure presentation_changed_ GUARDED_BY(lock_);
+  int segment_player_ GUARDED_BY(lock_) = -1;
+  int segment_layer_ GUARDED_BY(lock_) = 0;
   std::optional<SealedPresentation> presentation_ GUARDED_BY(lock_);
+  scoped_refptr<DecoderBuffer> first_rap_ GUARDED_BY(lock_);
+  scoped_refptr<DecoderBuffer> second_rap_ GUARDED_BY(lock_);
 
   std::map<std::string, std::vector<raw_ptr<ChunkDemuxerStream>>>
       id_to_streams_map_;

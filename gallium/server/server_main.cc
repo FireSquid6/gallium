@@ -279,6 +279,9 @@ void Stream(int socket, SessionServer& server, SocketStream& stream) {
       return nullptr;
     }
     base::AutoLock lock(client->lock);
+    if (client->segment && !client->segment->Current(base::TimeTicks::Now())) {
+      return nullptr;
+    }
     return client->live;
   };
   auto current = [&](const ImagePublication::Ptr& render) {
@@ -400,9 +403,11 @@ void Stream(int socket, SessionServer& server, SocketStream& stream) {
       const auto age = base::TimeTicks::Now().since_origin() -
                        base::Microseconds(next.audio_ticks);
       // Reserve the fifth slot for a stop even under PCM backpressure.
-      if (!previous || next.view != view || client->closed ||
+      auto publication = live();
+      if (!previous || next.view != view || !publication ||
+          publication->view != view ||
+          publication->frame->video != previous->video ||
           next.video_layer != video_layer ||
-          !Directory().Current(client->reconnect_id, client->generation) ||
           next.audio_epoch != client->audio_epoch ||
           (frame && frame->state.contains("error")) ||
           audio_views.size() >= (next.audio_stop ? 5u : 4u) ||
@@ -594,6 +599,20 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
     if (host && host->GetDocumentToken().value() == document) {
       ObserveSegmentAppend(*host, attachment, index, request, bytes);
     }
+  }
+
+  void SegmentOutput(const base::UnguessableToken& frame,
+                     const base::UnguessableToken& document,
+                     const base::UnguessableToken& attachment,
+                     int32_t player,
+                     int32_t layer,
+                     bool start,
+                     SegmentOutputCallback reply) override {
+    auto* host = content::RenderFrameHost::FromFrameToken(
+        {receivers_.current_context().process, blink::LocalFrameToken(frame)});
+    std::move(reply).Run(
+        host && host->GetDocumentToken().value() == document &&
+        SetSegmentOutput(*host, attachment, player, layer, start));
   }
 
   void Audio(int32_t layer,

@@ -1375,7 +1375,8 @@ MediaSourceTracer* MediaSource::StartAttachingToMediaElement(
       "media", "MediaSource::StartAttachingToMediaElement",
       perfetto::NamedTrack::FromPointer("blink::MediaSource", this));
   pristine_attachment_ =
-      !attached_before_ && GetExecutionContext() &&
+      !attached_before_ && !element->HasCreatedMediaPlayer() &&
+      GetExecutionContext() &&
       GetExecutionContext() == element->GetExecutionContext();
   attached_before_ = true;
   media_source_attachment_ = attachment;

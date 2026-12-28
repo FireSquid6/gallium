@@ -26,6 +26,7 @@
 #include "media/base/pipeline_status.h"
 #include "media/base/renderer_client.h"
 #include "media/base/video_frame.h"
+#include "media/filters/segment_decode.h"
 #include "third_party/perfetto/include/perfetto/tracing/track.h"
 
 namespace media {
@@ -156,6 +157,9 @@ void VideoRendererImpl::StartPlayingFrom(base::TimeDelta timestamp) {
 
   state_ = kPlaying;
   start_timestamp_ = timestamp;
+  if (auto* proof = demuxer_stream_->GetSegmentDecode()) {
+    proof->Start(timestamp);
+  }
   painted_first_frame_ = false;
   last_render_time_ = last_frame_ready_time_ = base::TimeTicks();
   video_decoder_stream_->SkipPrepareUntil(start_timestamp_);
@@ -848,6 +852,9 @@ void VideoRendererImpl::OnVideoDecoderStreamResetDone() {
   DCHECK(!rendered_end_of_stream_);
   DCHECK_EQ(buffering_state_, BUFFERING_HAVE_NOTHING);
 
+  if (auto* proof = demuxer_stream_->GetSegmentDecode()) {
+    proof->QueueFlushed();
+  }
   state_ = kFlushed;
   FinishFlush();
 }

@@ -57,6 +57,9 @@ class WebAudioSourceProviderImpl::TeeFilter
     DCHECK(initialized());
     DCHECK_EQ(audio_bus->channels(), channels_);
 
+    // A mute and regrant can both happen inside a single Render().
+    const uint64_t epoch = export_epoch_.load();
+    const auto started = epoch ? base::TimeTicks::Now() : base::TimeTicks();
     const int num_rendered_frames =
         renderer_->Render(delay, delay_timestamp, glitch_info, audio_bus);
 
@@ -72,8 +75,8 @@ class WebAudioSourceProviderImpl::TeeFilter
                                    audio_bus->frames() - num_rendered_frames);
     }
 
-    if (export_enabled_ && num_rendered_frames > 0) {
-      CopyExport(*audio_bus, num_rendered_frames);
+    if (epoch && num_rendered_frames > 0) {
+      CopyExport(*audio_bus, num_rendered_frames, epoch, started);
     }
 
     // Avoid taking the copy lock for the vast majority of cases.
@@ -123,16 +126,18 @@ class WebAudioSourceProviderImpl::TeeFilter
     if (gain > 0) {
       pending_.reserve(kMaxSamples);
     }
-    export_enabled_ = gain > 0;
+    export_epoch_ = gain > 0 ? ++next_epoch_ : 0;
   }
 
-  std::vector<int16_t> TakeExportAudio() {
+  std::vector<int16_t> TakeExportAudio(int64_t& captured_us) {
     base::AutoLock lock(export_lock_);
     std::vector<int16_t> result;
     if (!origin_tainted_.IsSet() &&
         base::TimeTicks::Now() - captured_ < base::Milliseconds(100)) {
       result.assign(pending_.begin(), pending_.end());
     }
+    captured_us =
+        result.empty() ? 0 : captured_.since_origin().InMicroseconds();
     pending_.resize(0);
     return result;
   }
@@ -143,17 +148,21 @@ class WebAudioSourceProviderImpl::TeeFilter
  private:
   // 100 ms of interleaved stereo. Never wait or allocate on the mixer thread.
   static constexpr size_t kMaxSamples = 9600;
-  std::atomic<bool> export_enabled_{false};
+  std::atomic<uint64_t> export_epoch_{0};
   base::Lock export_lock_;
+  uint64_t next_epoch_ GUARDED_BY(export_lock_) = 0;
   double gain_ GUARDED_BY(export_lock_) = 0;
   base::TimeTicks captured_ GUARDED_BY(export_lock_);
   Vector<int16_t> pending_ GUARDED_BY(export_lock_);
 
-  void CopyExport(const media::AudioBus& bus, int frames) {
+  void CopyExport(const media::AudioBus& bus,
+                  int frames,
+                  uint64_t epoch,
+                  base::TimeTicks started) {
     base::AutoTryLock lock(export_lock_);
-    if (!lock.is_acquired() || gain_ <= 0 || origin_tainted_.IsSet() ||
-        sample_rate_ != 48000 || channels_ < 1 || channels_ > 2 ||
-        frames > static_cast<int>(kMaxSamples / 2)) {
+    if (!lock.is_acquired() || epoch != export_epoch_ ||
+        origin_tainted_.IsSet() || sample_rate_ != 48000 || channels_ < 1 ||
+        channels_ > 2 || frames > static_cast<int>(kMaxSamples / 2)) {
       return;
     }
     const auto now = base::TimeTicks::Now();
@@ -162,7 +171,7 @@ class WebAudioSourceProviderImpl::TeeFilter
       pending_.resize(0);
     }
     if (pending_.empty()) {
-      captured_ = now;
+      captured_ = started;
     }
     const auto left = bus.channel(0);
     const auto right = bus.channel(channels_ - 1);
@@ -409,8 +418,9 @@ void WebAudioSourceProviderImpl::SetExportGain(double gain) {
   tee_filter_->SetExportGain(client_ || !sink_ ? 0 : gain);
 }
 
-std::vector<int16_t> WebAudioSourceProviderImpl::TakeExportAudio() {
-  return tee_filter_->TakeExportAudio();
+std::vector<int16_t> WebAudioSourceProviderImpl::TakeExportAudio(
+    int64_t& captured_us) {
+  return tee_filter_->TakeExportAudio(captured_us);
 }
 
 void WebAudioSourceProviderImpl::TaintOrigin() {

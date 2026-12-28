@@ -235,6 +235,12 @@ std::optional<double> DemuxerManager::GetDemuxerDuration() {
   return static_cast<ChunkDemuxer*>(demuxer_.get())->GetDuration();
 }
 
+ChunkDemuxer* DemuxerManager::GetChunkDemuxer() const {
+  return GetDemuxerType() == DemuxerType::kChunkDemuxer
+             ? static_cast<ChunkDemuxer*>(demuxer_.get())
+             : nullptr;
+}
+
 std::optional<DemuxerType> DemuxerManager::GetDemuxerType() const {
   if (!demuxer_) {
     return std::nullopt;
