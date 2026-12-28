@@ -238,7 +238,9 @@ connection.
   `4*w*h` unpremultiplied RGBA bytes (at most 1 MiB, 1024 per axis). The
   compressed bytes must be smaller. Charge the full image size as above.
 * The controller's optional `video:L` names the unique live player surface
-  (positive cc ID, wire layer `L+1`). Absence retires it. A separate
+  (positive cc ID, wire layer `L+1`). Absence retires it. Observers receive
+  a gray draw instead of the player image, not just an omitted `video` field.
+  Controller changes reset the baseline. A separate
   `{"kind":"audio","view":V,"claim":C,"layer":L,"ticks":T,"pcm":B}`
   uses strictly increasing server monotonic microseconds, not host wall time
   or a seekable file offset. `B` is Base64 interleaved signed 16-bit little-

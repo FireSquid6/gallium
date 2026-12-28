@@ -67,6 +67,7 @@ using LayerTreeExport = void (*)(LayerTreeImpl&);
 // Main sequence only. Empty PCM probes for a live controller before the
 // player enables its tap. A stop ends the current playback epoch.
 using AudioExport = bool (*)(int layer,
+                             int player,
                              std::vector<int16_t> stereo_48k,
                              bool stop);
 CC_EXPORT void InstallLayerTreeExport(LayerTreeExport callback,

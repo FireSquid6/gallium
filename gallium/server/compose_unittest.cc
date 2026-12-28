@@ -19,6 +19,7 @@
 #include "gallium/protocol/session.h"
 #include "gallium/server/command_turn.h"
 #include "gallium/server/image_grants.h"
+#include "media/base/clear_media_export.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace gallium {
@@ -801,6 +802,143 @@ TEST_F(ComposeTest, ReplacesOnlySlotPaintAndKeepsIndependentBackdrop) {
   EXPECT_TRUE(root.state.FindListByDottedPath("layers.1.ops")->empty());
 }
 
+TEST(MediaExport, DirectClearOnly) {
+  using enum media::DemuxerType;
+  EXPECT_TRUE(media::DirectExportSource(kFFmpegDemuxer, true, false));
+  EXPECT_FALSE(media::DirectExportSource(kFFmpegDemuxer, true, true));
+  EXPECT_FALSE(media::DirectExportSource(kFFmpegDemuxer, false, false));
+  EXPECT_FALSE(media::DirectExportSource(std::nullopt, true, false));
+  for (auto type : {kChunkDemuxer, kManifestDemuxer, kStreamProviderDemuxer}) {
+    EXPECT_FALSE(media::DirectExportSource(type, true, false));
+  }
+  media::VideoPipelineInfo video;
+  video.encryption_type = media::EncryptionType::kClear;
+  EXPECT_FALSE(media::ExportDecoderBlocked(video));
+  video.has_decrypting_demuxer_stream = true;
+  EXPECT_TRUE(media::ExportDecoderBlocked(video));
+  media::AudioPipelineInfo audio;
+  audio.encryption_type = media::EncryptionType::kClear;
+  audio.has_decrypting_demuxer_stream = true;
+  EXPECT_TRUE(media::ExportDecoderBlocked(audio));
+  video.has_decrypting_demuxer_stream = false;
+  video.encryption_type = media::EncryptionType::kEncryptedWithClearLead;
+  EXPECT_TRUE(media::ExportDecoderBlocked(video));
+  media::VideoFrameMetadata metadata;
+  EXPECT_FALSE(media::ExportFrameBlocked(metadata));
+  metadata.protected_video = true;
+  EXPECT_TRUE(media::ExportFrameBlocked(metadata));
+  metadata.protected_video = false;
+  metadata.hw_protected = true;
+  EXPECT_TRUE(media::ExportFrameBlocked(metadata));
+}
+
+TEST(MediaExport, CurrentPlayerOnly) {
+  MediaPlayers players;
+  Video initial{4, 0};
+  EXPECT_FALSE(players.Allows(initial, false));
+  players.Metadata(0, true, true);
+  EXPECT_TRUE(players.Allows(initial, false));  // Paused first frame.
+  EXPECT_FALSE(players.Allows(initial, true));
+  players.Playing(0, true);
+  EXPECT_TRUE(players.Allows(initial, true));
+  EXPECT_FALSE(players.Allows({5, 0}, true));
+  EXPECT_FALSE(players.Allows({5, 0}, false));
+  players.Metadata(1, true, true);
+  EXPECT_FALSE(players.Allows(initial, false));
+  EXPECT_FALSE(players.Allows({5, 1}, false));
+  players.Metadata(0, false, false);
+  EXPECT_FALSE(players.Allows(initial, false));
+  EXPECT_TRUE(players.Allows({5, 1}, false));
+  players.Playing(0, true);
+  EXPECT_FALSE(players.Allows({5, 1}, true));
+  players.Playing(1, true);
+  players.Playing(1, false);
+  EXPECT_FALSE(players.Allows({5, 1}, true));
+  players = {};
+  EXPECT_FALSE(players.Allows({5, 1}, false));
+}
+
+TEST_F(ComposeTest, ObserverRetiresVideoButKeepsIndependentRawDraw) {
+  auto* layers = root.state.FindDict("layers");
+  auto video = layers->FindDict("1")->Clone();
+  video.Set("id", 2);
+  const auto id = AddAsset(
+      root,
+      base::ListValue().Append("image").Append(1).Append(1).Append("AAD//w=="));
+  auto draw = base::ListValue()
+                  .Append("image")
+                  .Append(0)
+                  .Append(0)
+                  .Append(1)
+                  .Append(1)
+                  .Append(id);
+  video.FindList("ops")->Append(draw.Clone());
+  layers->Set("2", std::move(video));
+  root.state.FindList("order")->Append(2);
+  auto parse = [&](Video selected) {
+    return ParseCapture(1, *base::WriteJson(root.state), 0, selected);
+  };
+  EXPECT_FALSE(parse({1, -1}));
+  EXPECT_FALSE(parse({2, 0}));
+  auto frame = parse({1, 0});
+  ASSERT_TRUE(frame);
+  auto composed = Compose(main, *frame, {{1, surface}},
+                          {{surface, {main, &child, {}, 40, 30}}});
+  ASSERT_EQ(composed->video, frame->video);
+  auto observer = WithoutVideo(*composed);
+  EXPECT_EQ(observer->video, Video());
+  EXPECT_FALSE(base::WriteJson(observer->state)->contains(id));
+  EXPECT_TRUE(composed->state.FindDict("assets")->contains(id));
+  layers->FindDict("1")->FindList("ops")->Append(std::move(draw));
+  frame = parse({1, 0});
+  ASSERT_TRUE(frame);
+  observer = WithoutVideo(*frame);
+  EXPECT_TRUE(ValidCapture(observer->state, 0));
+  EXPECT_TRUE(observer->state.FindDict("assets")->contains(id));
+  EXPECT_FALSE(
+      base::WriteJson(*observer->state.FindDictByDottedPath("layers.2"))
+          ->contains(id));
+}
+
+TEST_F(ComposeTest, NoUnclaimedCompressedVideoOrStalePublication) {
+  auto* layers = root.state.FindDict("layers");
+  auto layer = layers->FindDict("1")->Clone();
+  layer.Set("id", 2);
+  const auto id = AddAsset(root, base::ListValue()
+                                     .Append("video-zlib")
+                                     .Append(4)
+                                     .Append(4)
+                                     .Append("eAH7z8Dw/z8FGAAMbB/h"));
+  layer.FindList("ops")->Append(base::ListValue()
+                                    .Append("image")
+                                    .Append(0)
+                                    .Append(0)
+                                    .Append(4)
+                                    .Append(4)
+                                    .Append(id));
+  layers->Set("2", std::move(layer));
+  root.state.FindList("order")->Append(2);
+  const auto json = *base::WriteJson(root.state);
+  EXPECT_FALSE(ParseCapture(1, json, 0, {}));
+  auto frame = ParseCapture(1, json, 0, {1, 3});
+  ASSERT_TRUE(frame);
+  auto controller = ImagePublication::Publish(frame, 1, 2, 3, nullptr);
+  auto observer =
+      ImagePublication::Publish(WithoutVideo(*frame), 1, 0, 4, nullptr);
+  EXPECT_FALSE(base::WriteJson(observer->frame->state)->contains(id));
+  ImageGrants grants;
+  auto current = [&](const ImagePublication::Ptr& candidate) {
+    return candidate == observer;
+  };
+  EXPECT_EQ(grants.Introduce(controller, true, json, current,
+                             [](std::string_view) {
+                               ADD_FAILURE();
+                               return false;
+                             },
+                             {}),
+            ImageGrants::Result::kCancelled);
+}
+
 TEST_F(ComposeTest, MissingMediaRequiresOneWholeRootLayer) {
   auto* ops = child.state.FindListByDottedPath("layers.1.ops");
   ops->Append(base::ListValue().Append("missing-media"));
@@ -952,14 +1090,14 @@ TEST_F(ComposeTest, RequiresExactBrowserEdgeAtEveryHop) {
 
 TEST_F(ComposeTest,
        UnsupportedLeafDiscardsPlayerAndRequiresLiveSizeOnRecovery) {
-  int video = 17;
+  Video video{17, 0};
   constexpr auto* error = R"({"error":"unsupported"})";
   EXPECT_FALSE(ParseCapture(1, error, 1, video));
   EXPECT_FALSE(ParseCapture(1, *base::WriteJson(Waiting()->state), 0, video));
   EXPECT_FALSE(ParseCapture(1, *base::WriteJson(child.state), 0, video));
   auto unavailable = ParseCapture(1, error, 0, video);
   ASSERT_TRUE(unavailable && unavailable->explicitly_unsupported);
-  EXPECT_EQ(video, 0);
+  EXPECT_EQ(unavailable->video, Video());
   ChildFrame edge{main, unavailable.get(), {}, 40, 30};
   InputSlots slots;
   auto compose = [&] {

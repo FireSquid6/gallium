@@ -131,8 +131,10 @@ void SurfaceLayer::SetHasPointerEventsNone(bool has_pointer_events_none) {
   SetNeedsCommit();
 }
 
-void SurfaceLayer::SetVideoExport(sk_sp<SkImage> image) {
-  if (video_export_.Read(*this) != image) {
+void SurfaceLayer::SetVideoExport(sk_sp<SkImage> image, int player) {
+  if (video_export_.Read(*this) != image ||
+      video_player_.Read(*this) != player) {
+    video_player_.Write(*this) = player;
     video_export_.Write(*this) = std::move(image);
     SetNeedsCommit();
   }
@@ -201,7 +203,8 @@ void SurfaceLayer::PushDirtyPropertiesTo(LayerImpl* layer,
     // Unless the client explicitly calls SetSurfaceId again after this
     // commit, don't block on |surface_range_| again.
     deadline_in_frames_.Write(*this) = 0u;
-    layer_impl->SetVideoExport(video_export_.Read(*this));
+    layer_impl->SetVideoExport(video_export_.Read(*this),
+                               video_player_.Read(*this));
     layer_impl->SetIsReflection(is_reflection_.Read(*this));
     layer_impl->SetOverrideChildPaintFlags(
         override_child_paint_flags_.Read(*this));

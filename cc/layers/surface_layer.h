@@ -62,7 +62,7 @@ class CC_EXPORT SurfaceLayer : public Layer {
   void SetIsReflection(bool is_reflection);
 
   // Only the owning player marks its video surface, even without pixels.
-  void SetVideoExport(sk_sp<SkImage> image);
+  void SetVideoExport(sk_sp<SkImage> image, int player = -1);
 
   void SetOverrideChildPaintFlags(bool override_child_paint_flags);
 
@@ -101,6 +101,7 @@ class CC_EXPORT SurfaceLayer : public Layer {
 
   ProtectedSequenceReadable<viz::SurfaceRange> surface_range_;
   ProtectedSequenceReadable<std::optional<sk_sp<SkImage>>> video_export_;
+  ProtectedSequenceReadable<int> video_player_{-1};
   ProtectedSequenceWritable<std::optional<uint32_t>> deadline_in_frames_;
 
   ProtectedSequenceReadable<bool> stretch_content_to_fill_bounds_;

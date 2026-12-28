@@ -30,6 +30,30 @@ using ImageChain = std::vector<ImageOrigin>;
 using ImageSources = std::vector<ImageChain>;
 using ImageRefs = std::map<std::string, ImageSources>;
 
+struct Video {
+  int layer = 0;
+  int player = -1;
+  bool operator==(const Video&) const = default;
+};
+
+// Browser-observed lifecycle, not proof of decoded bytes or network origin.
+struct MediaPlayers {
+  MediaPlayers();
+  ~MediaPlayers();
+  void Metadata(int player, bool video, bool audio);
+  void Playing(int player, bool playing);
+  bool Allows(Video video, bool pcm);
+
+ private:
+  struct Player {
+    bool audio;
+    bool playing = false;
+    int layer = 0;
+  };
+  std::map<int, Player> players_;
+  bool overflow_ = false;
+};
+
 struct Frame {
   int source;
   base::DictValue state;
@@ -37,6 +61,7 @@ struct Frame {
   bool explicitly_unsupported = false;
   ImageOrigin origin = {};
   ImageRefs images = {};
+  Video video = {};
   void PinImages(ImageOrigin source_frame);
 };
 
@@ -167,7 +192,8 @@ bool ValidCapture(const base::DictValue& state, size_t bytes);
 std::shared_ptr<Frame> ParseCapture(int source,
                                     std::string_view json,
                                     size_t slots,
-                                    int& video_layer);
+                                    Video video);
+std::shared_ptr<const Frame> WithoutVideo(const Frame& frame);
 std::shared_ptr<Frame> Unsupported();
 std::shared_ptr<const Frame> Waiting();
 std::shared_ptr<const Frame> Compose(

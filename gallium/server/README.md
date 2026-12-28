@@ -98,6 +98,32 @@ one independent fast zlib stream, never a page or cross-frame dictionary.
 Missing or revoked bridge images fail visibly, never as child-frame slots or
 Viz readback.
 
+The browser matches the stamped current main document, live surface and
+process with one `WebContentsObserver` video player. Its first accepted layer
+is pinned to that player. No subframe media, multiple candidates, unknown
+player or pending main navigation qualifies. More than 16 simultaneous video
+registrations disables export for that document. Destruction removes the
+registration; document replacement and renderer loss clear the table. A
+paused player can provide a still frame, but PCM additionally needs a native
+playing notification and audio track. Before wire deltas, the browser replaces
+an observer's player draw with gray and removes its body unless a separate
+ordinary draw references the same raw asset. Loss of control forces a fresh
+baseline. The worker rechecks the current publication before writing and the
+connection and audio epoch before PCM. Already handed-off bytes cannot be
+recalled.
+
+These are **lifetime checks**, not an independent attestation of media.
+Chromium's player metadata also originates in the renderer. A compromised
+renderer can fabricate metadata, relabel a draw or invent PCM. Do not grant
+new sources on those signals. The direct FFmpeg path still requires Blink's
+same-origin and taint checks. A CORS extension needs trusted binding of every
+response (including ranges and cache reuse) to that player and document,
+excluding redirects, SW substitutions and opaque no-CORS responses. MSE
+`appendBuffer` supplies mutable JS bytes, not a network identity; a blob URL
+cannot certify the segments. Enforcing content provenance against a hostile
+renderer would require trusted input tracking and decode/output outside its
+control. Chunk, manifest and unknown demuxers stay denied.
+
 The optional audio track is clear mono/stereo 48 kHz Opus on that main-frame
 video, normal speed only. Chromium drives the media clock through a fake
 server output device. Before enabling the individual player's pre-mixer tap,

@@ -103,6 +103,7 @@ test("gallium_server_unittests") {
     "//gallium/client:paint",
     "//gallium/protocol",
     "//gpu/command_buffer/common:mailbox",
+    "//media",
     "//skia",
     "//skia:skia_core_public_headers",
     "//testing/gtest",

@@ -423,28 +423,114 @@ void Frame::PinImages(ImageOrigin source_frame) {
   }
 }
 
+MediaPlayers::MediaPlayers() = default;
+MediaPlayers::~MediaPlayers() = default;
+
+void MediaPlayers::Metadata(int player, bool video, bool audio) {
+  if (!video) {
+    players_.erase(player);
+  } else if (players_.size() >= 16 && !players_.contains(player)) {
+    overflow_ = true;
+  } else {
+    players_[player].audio = audio;
+  }
+}
+
+void MediaPlayers::Playing(int player, bool playing) {
+  auto found = players_.find(player);
+  if (found != players_.end()) {
+    found->second.playing = playing;
+  }
+}
+
+bool MediaPlayers::Allows(Video video, bool pcm) {
+  if (overflow_ || players_.size() != 1 || video.layer <= 0 ||
+      video.player < 0 || players_.begin()->first != video.player) {
+    return false;
+  }
+  auto& player = players_.begin()->second;
+  // PCM cannot establish or move the layer binding.
+  if (!player.layer && !pcm) {
+    player.layer = video.layer;
+  }
+  return player.layer == video.layer &&
+         (!pcm || (player.audio && player.playing));
+}
+
+std::shared_ptr<const Frame> WithoutVideo(const Frame& frame) {
+  auto state = frame.state.Clone();
+  auto* layers = state.FindDict("layers");
+  auto* ops = layers->FindDict(base::NumberToString(frame.video.layer + 1))
+                  ->FindList("ops");
+  // ParseCapture validated a single image in this root layer. A raw fallback
+  // can share its content hash with an independently drawn canvas.
+  auto& draw = ops->back().GetList();
+  const std::string id = draw[5].GetString();
+  draw[0] = base::Value("rect");
+  draw[5] = base::Value("FFCCCCCC");
+  draw.Append(false);
+  bool shared = false;
+  for (auto [key, layer] : *layers) {
+    for (const auto& item : *layer.GetDict().FindList("ops")) {
+      const auto& op = item.GetList();
+      shared |= op[0] == "image" && op[5] == id;
+    }
+  }
+  if (!shared) {
+    state.FindDict("assets")->Remove(id);
+  }
+  return std::make_shared<Frame>(frame.source, std::move(state), false,
+                                 frame.origin, frame.images);
+}
+
 std::shared_ptr<Frame> ParseCapture(int source,
                                     std::string_view json,
                                     size_t slots,
-                                    int& video_layer) {
+                                    Video video) {
   if (source < 0 || json.empty() || json.size() > kCaptureLimit ||
       slots > 128) {
     return nullptr;
   }
   if (!slots && json == R"({"error":"unsupported"})") {
     // A later paint failure can invalidate a previously selected player.
-    video_layer = 0;
     return std::make_shared<Frame>(source, Dict().Set("error", "unsupported"),
                                    true);
   }
   auto state = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC, 12);
-  if (!state || !ValidCapture(*state, json.size()) ||
-      (video_layer > 0 && (video_layer == INT_MAX ||
-                           !state->FindDict("layers")->contains(
-                               base::NumberToString(video_layer + 1))))) {
+  if (!state || !ValidCapture(*state, json.size()) || video.layer < 0 ||
+      video.layer == INT_MAX ||
+      (video.layer ? video.player < 0 : video.player != -1)) {
     return nullptr;
   }
-  return std::make_shared<Frame>(source, std::move(*state));
+  int draws = 0;
+  for (auto [key, layer] : *state->FindDict("layers")) {
+    const bool selected =
+        video.layer && layer.GetDict().FindInt("id") == video.layer + 1;
+    const auto& ops = *layer.GetDict().FindList("ops");
+    for (const auto& item : ops) {
+      const auto& op = item.GetList();
+      if (op[0] != "image") {
+        continue;
+      }
+      const auto& kind =
+          (*state->FindDict("assets")->FindList(op[5].GetString()))[0];
+      if (selected) {
+        if (&item != &ops.back() || op.size() != 6 ||
+            (kind != "image" && kind != "video-zlib")) {
+          return nullptr;
+        }
+        ++draws;
+      } else if (kind == "video-zlib") {
+        return nullptr;
+      }
+    }
+  }
+  if (draws != (video.layer != 0)) {
+    return nullptr;
+  }
+  auto frame = std::make_shared<Frame>(source, std::move(*state));
+  frame->video = video;
+  return frame;
 }
 
 std::shared_ptr<Frame> Unsupported() {
@@ -492,7 +578,8 @@ std::shared_ptr<const Frame> Compose(
       *approved = std::move(composition.approved);
     }
     return std::make_shared<Frame>(root.source, std::move(state), false,
-                                   root.origin, std::move(composition.images));
+                                   root.origin, std::move(composition.images),
+                                   root.video);
   }
 }
 }  // namespace gallium

@@ -60,8 +60,10 @@ class CC_EXPORT SurfaceLayerImpl : public LayerImpl {
   bool has_pointer_events_none() const { return has_pointer_events_none_; }
 
   void SetIsReflection(bool is_reflection);
-  void SetVideoExport(const std::optional<sk_sp<SkImage>>& image) {
-    if (video_export_ != image) {
+  int video_player() const { return video_player_; }
+  void SetVideoExport(const std::optional<sk_sp<SkImage>>& image, int player) {
+    if (video_export_ != image || video_player_ != player) {
+      video_player_ = player;
       video_export_ = image;
       NoteLayerPropertyChanged();
     }
@@ -107,6 +109,7 @@ class CC_EXPORT SurfaceLayerImpl : public LayerImpl {
   std::optional<uint32_t> deadline_in_frames_;
 
   std::optional<sk_sp<SkImage>> video_export_;
+  int video_player_ = -1;
   bool stretch_content_to_fill_bounds_ = false;
   bool surface_hit_testable_ = false;
   bool has_pointer_events_none_ = false;

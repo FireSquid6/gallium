@@ -43,6 +43,7 @@ struct Outbox {
   int video_layer = 0;
   std::string audio;
   int64_t audio_ticks = 0;
+  uint64_t audio_epoch = 0;
   bool audio_stop = false;
   std::shared_ptr<const ImagePublication> render;
   std::optional<ScrollGrant> scroll;
@@ -62,6 +63,7 @@ struct Attachment {
   std::atomic<bool> closed{false};
   std::atomic<int> queued{0};
   std::atomic<int> inspection_ticket{0};
+  std::atomic<uint64_t> audio_epoch{0};
   base::Lock lock;
   Outbox pending GUARDED_BY(lock);
   std::shared_ptr<const ImagePublication> live GUARDED_BY(lock);
@@ -86,11 +88,11 @@ void Publish(content::ChildProcessId process,
              std::shared_ptr<Frame> frame,
              const base::flat_map<int, viz::SurfaceId>& slots,
              size_t bytes,
-             int video_layer = 0,
              mojom::PaintStampPtr stamp = nullptr,
              mojo::SharedRemote<mojom::ExportControl> control = {});
 int PublishAudio(content::ChildProcessId process,
                  int layer,
+                 int player,
                  int claim,
                  int64_t ticks,
                  const std::vector<int16_t>& samples,

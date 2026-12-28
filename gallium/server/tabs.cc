@@ -28,6 +28,7 @@
 #include "content/browser/renderer_host/render_widget_host_impl.h"  // nogncheck
 #include "content/browser/renderer_host/render_widget_host_view_base.h"  // nogncheck
 #include "content/public/browser/browser_thread.h"
+#include "content/public/browser/media_player_id.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/permission_request_description.h"
@@ -123,7 +124,6 @@ struct Capture {
   std::shared_ptr<const Frame> frame;
   base::flat_map<int, viz::SurfaceId> slots;
   size_t bytes;
-  int video_layer;
   std::optional<ScrollBand> band;
   uint64_t paint;
   uint64_t fence;
@@ -173,7 +173,7 @@ class Tab final : public content::WebContentsObserver,
               InputSlots slots = {},
               const Capture* candidate = nullptr);
   void Receive(Host* host, Capture capture);
-  bool OwnsAudio(content::ChildProcessId process, int layer);
+  bool OwnsAudio(content::ChildProcessId process, Video video, bool stop);
   void Refresh(Host* deleted = nullptr);
   void Copy(const Client& client, int intent, bool cut);
   void Release(const Client& client);
@@ -238,12 +238,26 @@ class Tab final : public content::WebContentsObserver,
   WheelFence fence_;
   uint64_t paint_ = 0;
   base::TimeTicks wheel_time_;
+  MediaPlayers players_;
+  bool CurrentVideo(bool pcm);
+  void MediaMetadataChanged(const MediaPlayerInfo& info,
+                            const content::MediaPlayerId& id) override;
+  void MediaStartedPlaying(const MediaPlayerInfo& info,
+                           const content::MediaPlayerId& id) override;
+  void MediaStoppedPlaying(const MediaPlayerInfo& info,
+                           const content::MediaPlayerId& id,
+                           MediaStoppedReason reason) override;
+  void MediaDestroyed(const content::MediaPlayerId& id) override;
   void RenderFrameDeleted(Host* host) override;
   void DidStartLoading() override;
   void DidStopLoading() override;
   void DidStartNavigation(content::NavigationHandle* navigation) override {
     if (navigation->IsInPrimaryMainFrame()) {
       navigating_.insert(navigation->GetNavigationId());
+      if (auto owner = controller.lock();
+          owner && owner->view == view && latest_ && latest_->video.layer) {
+        Render(owner, true);
+      }
       StopInspection();
       if (auto client = controller.lock(); client && client->view == view) {
         State(client);
@@ -732,19 +746,25 @@ void Tab::Render(const Client& client, bool reset) {
     CloseAttachments();
     return;
   }
+  auto frame = latest_;
+  if (frame && frame->video.layer &&
+      (controller.lock() != client || client->view != view || !claim ||
+       !CurrentVideo(false))) {
+    frame = WithoutVideo(*frame);
+  }
+  const int layer = frame ? frame->video.layer : 0;
   base::AutoLock lock(client->lock);
   auto& pending = client->pending;
   pending.view = view;
-  const auto root =
-      captures_.find(web_contents()->GetPrimaryMainFrame()->GetGlobalId());
-  const int layer =
-      root_.is_valid() && root != captures_.end() && controller.lock() == client
-          ? root->second.video_layer
-          : 0;
-  if (reset || layer <= 0 || pending.video_layer != layer) {
-    pending.audio.clear();
+  if (client->live && (!frame || client->live->frame->video != frame->video)) {
+    reset = true;
   }
-  pending.video_layer = std::max(layer, 0);
+  if (reset || !layer) {
+    ++client->audio_epoch;
+    pending.audio.clear();
+    pending.audio_stop = false;
+  }
+  pending.video_layer = layer;
   if (reset) {
     client->audio_since =
         base::TimeTicks::Now().since_origin().InMicroseconds();
@@ -752,11 +772,10 @@ void Tab::Render(const Client& client, bool reset) {
   pending.reset |= reset || (latest_ && latest_->state.contains("error"));
   pending.scroll = controller.lock() == client ? grant_ : std::nullopt;
   client->live =
-      latest_
-          ? ImagePublication::Publish(
-                latest_, view, controller.lock() == client ? claim : 0,
-                reset ? g_sequence : commit_, reset ? nullptr : client->live)
-          : nullptr;
+      frame ? ImagePublication::Publish(
+                  frame, view, controller.lock() == client ? claim : 0,
+                  reset ? g_sequence : commit_, reset ? nullptr : client->live)
+            : nullptr;
   pending.render = client->live;
   client->Wake();
 }
@@ -1151,8 +1170,8 @@ void Tab::Update(std::shared_ptr<const Frame> frame,
       Live(root_) == web_contents()->GetPrimaryMainFrame();
   const bool images_changed = latest_ && latest_->images != frame->images;
   const bool frame_changed =
-      !fence_.tag &&
-      (!latest_ || latest_->state != frame->state || images_changed);
+      !fence_.tag && (!latest_ || latest_->video != frame->video ||
+                      latest_->state != frame->state || images_changed);
   const bool compatible =
       eligible &&
       (!grant_ ||
@@ -1219,15 +1238,62 @@ void Tab::Update(std::shared_ptr<const Frame> frame,
   }
 }
 
-bool Tab::OwnsAudio(content::ChildProcessId process, int layer) {
+bool Tab::CurrentVideo(bool pcm) {
   auto* main = web_contents()->GetPrimaryMainFrame();
   auto root = captures_.find(main->GetGlobalId());
-  return root_.is_valid() && main->IsActive() &&
+  return latest_ && latest_->video.layer && navigating_.empty() &&
+         main->IsActive() && Live(root_) == main && root != captures_.end() &&
+         root->second.frame->video == latest_->video &&
+         players_.Allows(latest_->video, pcm);
+}
+
+bool Tab::OwnsAudio(content::ChildProcessId process, Video video, bool stop) {
+  return latest_ && latest_->video == video && CurrentVideo(!stop) &&
          !web_contents()->IsAudioMuted() &&
-         main->GetProcess()->GetID() == process && Current(main) == root_ &&
-         root != captures_.end() && root->second.surface == root_ &&
-         root->second.document == main->GetDocumentToken() &&
-         root->second.video_layer == layer;
+         web_contents()->GetPrimaryMainFrame()->GetProcess()->GetID() ==
+             process;
+}
+
+void Tab::MediaMetadataChanged(const MediaPlayerInfo& info,
+                               const content::MediaPlayerId& id) {
+  if (id.frame_routing_id !=
+      web_contents()->GetPrimaryMainFrame()->GetGlobalId()) {
+    return;
+  }
+  const bool allowed = CurrentVideo(false);
+  const bool playing = CurrentVideo(true);
+  players_.Metadata(id.player_id, info.has_video, info.has_audio);
+  auto owner = controller.lock();
+  if (owner && owner->view == view &&
+      (allowed != CurrentVideo(false) || playing != CurrentVideo(true))) {
+    Render(owner, true);
+  }
+}
+
+void Tab::MediaStartedPlaying(const MediaPlayerInfo& info,
+                              const content::MediaPlayerId& id) {
+  if (id.frame_routing_id ==
+      web_contents()->GetPrimaryMainFrame()->GetGlobalId()) {
+    players_.Playing(id.player_id, info.has_video && info.has_audio);
+  }
+}
+
+void Tab::MediaStoppedPlaying(const MediaPlayerInfo&,
+                              const content::MediaPlayerId& id,
+                              MediaStoppedReason) {
+  if (id.frame_routing_id ==
+      web_contents()->GetPrimaryMainFrame()->GetGlobalId()) {
+    players_.Playing(id.player_id, false);
+    if (auto owner = controller.lock(); owner && owner->view == view &&
+                                        latest_ &&
+                                        latest_->video.player == id.player_id) {
+      ++owner->audio_epoch;
+    }
+  }
+}
+
+void Tab::MediaDestroyed(const content::MediaPlayerId& id) {
+  MediaMetadataChanged({false, false}, id);
 }
 
 void Tab::Receive(Host* host, Capture capture) {
@@ -1366,11 +1432,16 @@ void Tab::DidFinishNavigation(content::NavigationHandle* navigation) {
     if (navigation->IsInPrimaryMainFrame()) {
       ResetPermission();
       files.NewDocument();
+      players_ = {};
       captures_.clear();
     } else {
       captures_.erase(navigation->GetRenderFrameHost()->GetGlobalId());
     }
     Refresh();
+  } else if (navigation->IsInPrimaryMainFrame() && CurrentVideo(false)) {
+    if (auto owner = controller.lock(); owner && owner->view == view) {
+      Render(owner, true);
+    }
   }
   session_->Notify();
 }
@@ -1383,6 +1454,7 @@ void Tab::PrimaryMainFrameRenderProcessGone(base::TerminationStatus) {
   ResetPermission();
   files.NewDocument();
   intent_ = 0;
+  players_ = {};
   captures_.clear();
   paint_failed_ = true;
   Update(Unsupported());
@@ -1509,6 +1581,9 @@ Attachment::Attachment(const SessionServer& server)
 Attachment::~Attachment() = default;
 void Attachment::RevokeRender() {
   base::AutoLock guard(lock);
+  ++audio_epoch;
+  pending.audio.clear();
+  pending.audio_stop = false;
   live.reset();
   pending.render.reset();
   pending.reset = true;
@@ -1746,6 +1821,7 @@ void Dispatch(Client client, base::DictValue command) {
 
 int PublishAudio(content::ChildProcessId process,
                  int layer,
+                 int player,
                  int claim,
                  int64_t ticks,
                  const std::vector<int16_t>& samples,
@@ -1759,7 +1835,7 @@ int PublishAudio(content::ChildProcessId process,
   Tab* owner = nullptr;
   for (auto& [name, session] : Sessions()) {
     for (auto& [id, tab] : session.tabs) {
-      if (tab->OwnsAudio(process, layer)) {
+      if (tab->OwnsAudio(process, {layer, player}, stop)) {
         if (owner) {
           return 0;
         }
@@ -1771,6 +1847,12 @@ int PublishAudio(content::ChildProcessId process,
   if (!client || client->closed || client->view != owner->view ||
       ticks <= client->audio_since ||
       !Directory().Current(client->reconnect_id, client->generation)) {
+    return 0;
+  }
+  base::AutoLock lock(client->lock);
+  if (!client->live || client->live->claim != owner->claim ||
+      client->live->view != owner->view ||
+      client->live->frame->video != Video{layer, player}) {
     return 0;
   }
   if (samples.empty() && !stop) {
@@ -1790,7 +1872,6 @@ int PublishAudio(content::ChildProcessId process,
   if (!json) {
     return 0;
   }
-  base::AutoLock lock(client->lock);
   if (client->pending.audio_stop) {
     return 0;
   }
@@ -1798,6 +1879,7 @@ int PublishAudio(content::ChildProcessId process,
   client->pending.video_layer = layer;
   client->pending.audio = std::move(*json);
   client->pending.audio_ticks = ticks;
+  client->pending.audio_epoch = client->audio_epoch;
   client->pending.audio_stop = stop;
   client->Wake();
   return stop ? 0 : claim;
@@ -1808,7 +1890,6 @@ void Publish(content::ChildProcessId process,
              std::shared_ptr<Frame> frame,
              const base::flat_map<int, viz::SurfaceId>& slots,
              size_t bytes,
-             int video_layer,
              mojom::PaintStampPtr stamp,
              mojo::SharedRemote<mojom::ExportControl> control) {
   Tab* owner = nullptr;
@@ -1850,9 +1931,13 @@ void Publish(content::ChildProcessId process,
           stamp->document)) {
     return;
   }
+  if (frame->video.layer && match != main) {
+    frame = Unsupported();
+  }
   std::optional<ScrollBand> band;
   if (stamp && stamp->generation && stamp->mover && match == main &&
-      slots.empty() && !video_layer && bytes <= kMaxSnapshotBytes - 512) {
+      slots.empty() && !frame->video.layer &&
+      bytes <= kMaxSnapshotBytes - 512) {
     ScrollBand proposed{stamp->y, stamp->maximum, stamp->lo, stamp->hi,
                         stamp->mover};
     if (ScrollPaint(frame->state, proposed)) {
@@ -1861,9 +1946,9 @@ void Publish(content::ChildProcessId process,
   }
   frame->PinImages({Current(match), match->GetFrameToken().value(),
                     match->GetDocumentToken().value()});
-  owner->Receive(
-      match, {match->GetDocumentToken(), Current(match), std::move(frame),
-              slots, bytes, video_layer, band, stamp ? stamp->generation : 0,
-              stamp ? stamp->fence : 0, std::move(control)});
+  owner->Receive(match,
+                 {match->GetDocumentToken(), Current(match), std::move(frame),
+                  slots, bytes, band, stamp ? stamp->generation : 0,
+                  stamp ? stamp->fence : 0, std::move(control)});
 }
 }  // namespace gallium

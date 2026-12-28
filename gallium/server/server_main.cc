@@ -401,6 +401,8 @@ void Stream(int socket, SessionServer& server, SocketStream& stream) {
       // Reserve the fifth slot for a stop even under PCM backpressure.
       if (!previous || next.view != view || client->closed ||
           next.video_layer != video_layer ||
+          !Directory().Current(client->reconnect_id, client->generation) ||
+          next.audio_epoch != client->audio_epoch ||
           (frame && frame->state.contains("error")) ||
           audio_views.size() >= (next.audio_stop ? 5u : 4u) ||
           (!next.audio_stop && age > base::Milliseconds(100))) {
@@ -561,13 +563,15 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
   }
 
   void Audio(int32_t layer,
+             int32_t player,
              int32_t claim,
              int64_t ticks,
              const std::vector<int16_t>& samples,
              bool stop,
              AudioCallback receipt) override {
     std::move(receipt).Run(PublishAudio(receivers_.current_context().process,
-                                        layer, claim, ticks, samples, stop));
+                                        layer, player, claim, ticks, samples,
+                                        stop));
   }
 
   void Snapshot(const viz::LocalSurfaceId& surface,
@@ -575,18 +579,20 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
                 const std::string& json,
                 const base::flat_map<int32_t, viz::SurfaceId>& slots,
                 int32_t video_layer,
+                int32_t player,
                 mojom::PaintStampPtr stamp,
                 SnapshotCallback receipt) override {
     base::ScopedClosureRunner received(std::move(receipt));
-    auto frame = ParseCapture(commit, json, slots.size(), video_layer);
+    auto frame =
+        ParseCapture(commit, json, slots.size(), {video_layer, player});
     if (!frame) {
       Publish(receivers_.current_context().process, surface, Unsupported(), {},
-              0, 0, std::move(stamp));
+              0, std::move(stamp));
       return;
     }
     auto& endpoint = receivers_.current_context();
     Publish(endpoint.process, surface, std::move(frame), slots, json.size(),
-            video_layer, std::move(stamp), endpoint.control);
+            std::move(stamp), endpoint.control);
   }
 
  private:

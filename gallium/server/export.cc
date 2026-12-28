@@ -234,6 +234,7 @@ struct Commit {
   bool supported = true;
   size_t canvas_bytes = 0;
   int video_layer = 0;
+  int player = -1;
   ImageFrames frames = {};
   base::flat_map<int, viz::SurfaceId> slots = {};
   cc::ExportPaint paint = {};
@@ -466,6 +467,7 @@ Commit Capture(cc::LayerTreeImpl& tree) {
       } else {
         commit.video_layer =
             commit.video_layer || !*item.media ? -1 : layer->id();
+        commit.player = surface->video_player();
       }
     } else if (layer->GetLayerType() != cc::mojom::LayerType::kSolidColor) {
       LOG(ERROR) << "gallium unsupported layer type="
@@ -500,6 +502,16 @@ Commit Capture(cc::LayerTreeImpl& tree) {
     } else {
       commit.layers.back().children.push_back(std::move(item));
     }
+  }
+  if (commit.video_layer < 0) {
+    // Never serialize an ambiguous selection as ordinary image assets.
+    for (auto& layer : commit.layers) {
+      if (layer.video) {
+        layer.media = nullptr;
+      }
+    }
+    commit.video_layer = 0;
+    commit.player = -1;
   }
   if (commit.supported && !commit.layers.empty() && commit.layers.size() <= 2 &&
       commit.layers.back().isolated_picture && commit.layers.back().display &&
@@ -2057,11 +2069,14 @@ void EncodeLatest() {
         band.max, band.lo, band.hi, band.mover);
   }
   queue.sink->Snapshot(commit.surface, commit.number, json, commit.slots,
-                       commit.video_layer, std::move(stamp),
+                       commit.video_layer, commit.player, std::move(stamp),
                        base::BindOnce(&EncodeLatest));
 }
 
-bool EnqueueAudio(int layer, std::vector<int16_t> samples, bool stop) {
+bool EnqueueAudio(int layer,
+                  int player,
+                  std::vector<int16_t> samples,
+                  bool stop) {
   // Main sequence only. One live player per renderer, one in-flight packet
   // and a separate stop slot. Browser rechecks the grant on every packet.
   static int active = 0;
@@ -2084,7 +2099,7 @@ bool EnqueueAudio(int layer, std::vector<int16_t> samples, bool stop) {
   }
   (stop ? stopping : sending) = true;
   Queue().sink->Audio(
-      layer, claim, now.since_origin().InMicroseconds(), samples, stop,
+      layer, player, claim, now.since_origin().InMicroseconds(), samples, stop,
       base::BindOnce(
           [](int layer, bool stop, base::TimeTicks sent, int current) {
             (stop ? stopping : sending) = false;
