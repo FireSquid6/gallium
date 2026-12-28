@@ -44,8 +44,12 @@ DrawingRecorder::~DrawingRecorder() {
 
   context_.SetInDrawingRecorder(false);
 
+  PaintRecord record = context_.EndRecording();
+  if (observer_) {
+    observer_->DidRecord(record);
+  }
   context_.GetPaintController().CreateAndAppend<DrawingDisplayItem>(
-      client_, type_, visual_rect_, context_.EndRecording(),
+      client_, type_, visual_rect_, std::move(record),
       client_.VisualRectOutsetForRasterEffects(),
       client_.GetPaintInvalidationReason());
 }

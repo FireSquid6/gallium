@@ -11,7 +11,12 @@
 namespace blink {
 class Element;
 class HTMLImageElement;
+class ImageResource;
 class ImageResourceContent;
+
+// Renderer-local resource identity only. Neither retry nor readback authority.
+ImageResource* CurrentGalliumImageResource(HTMLImageElement&,
+                                           ImageResourceContent&);
 
 scoped_refptr<cc::GalliumImageHint> GalliumHintForDraw(HTMLImageElement&,
                                                        ImageResourceContent&,

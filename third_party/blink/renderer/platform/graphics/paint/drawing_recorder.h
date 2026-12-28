@@ -73,12 +73,21 @@ class PLATFORM_EXPORT DrawingRecorder {
   DrawingRecorder& operator=(const DrawingRecorder&) = delete;
   ~DrawingRecorder();
 
+  class Observer {
+   public:
+    virtual void DidRecord(const PaintRecord&) = 0;
+  };
+  // Synchronous, before the new display item is appended. Never called on
+  // reuse.
+  void Observe(Observer& observer) { observer_ = &observer; }
+
   // Sometimes we don't the the exact visual rect when we create a
   // DrawingRecorder. This method allows visual rect to be added during
   // painting.
   void UniteVisualRect(const gfx::Rect& rect) { visual_rect_.Union(rect); }
 
  private:
+  Observer* observer_ = nullptr;
   GraphicsContext& context_;
   const DisplayItemClient& client_;
   const DisplayItem::Type type_;

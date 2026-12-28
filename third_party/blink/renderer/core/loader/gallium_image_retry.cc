@@ -91,7 +91,10 @@ bool OrdinaryResponse(const ResourceResponse& response, const KURL& url) {
           response.MimeType() == "image/webp");
 }
 
-bool Eligible(HTMLImageElement& element, ImageResourceContent& content) {
+}  // namespace
+
+ImageResource* CurrentGalliumImageResource(HTMLImageElement& element,
+                                           ImageResourceContent& content) {
   Document& document = element.GetDocument();
   const auto& response = content.GetResponse();
   if (!document.IsActive() || !document.IsInOutermostMainFrame() ||
@@ -102,10 +105,8 @@ bool Eligible(HTMLImageElement& element, ImageResourceContent& content) {
       content.ErrorOccurred() || !content.HasImage() ||
       content.IsAutomaticUpgrade() || content.IsCorsSameOrigin() ||
       response.GetType() != network::mojom::FetchResponseType::kOpaque ||
-      !OrdinaryResponse(response, content.Url()) ||
-      !AllowedURL(*document.GetExecutionContext()->GetSecurityOrigin(),
-                  content.Url(), response.AddressSpace())) {
-    return false;
+      !OrdinaryResponse(response, content.Url())) {
+    return nullptr;
   }
   auto* backing = DynamicTo<ImageResource>(
       document.Fetcher()->CachedResource(content.Url()));
@@ -114,7 +115,7 @@ bool Eligible(HTMLImageElement& element, ImageResourceContent& content) {
       response.CacheControlContainsNoStore() ||
       response.HttpHeaderField(http_names::kCacheControl)
           .ContainsIgnoringAsciiCase("private")) {
-    return false;
+    return nullptr;
   }
   const auto& request = backing->GetResourceRequest();
   if (request.GetMode() != network::mojom::RequestMode::kNoCors ||
@@ -126,6 +127,17 @@ bool Eligible(HTMLImageElement& element, ImageResourceContent& content) {
       !request.RequestorOrigin() ||
       !request.RequestorOrigin()->IsSameOriginWith(
           document.GetExecutionContext()->GetSecurityOrigin())) {
+    return nullptr;
+  }
+  return backing;
+}
+
+namespace {
+
+bool Eligible(HTMLImageElement& element, ImageResourceContent& content) {
+  if (!CurrentGalliumImageResource(element, content) ||
+      !AllowedURL(*element.GetExecutionContext()->GetSecurityOrigin(),
+                  content.Url(), content.GetResponse().AddressSpace())) {
     return false;
   }
   Image* image = content.GetImage();

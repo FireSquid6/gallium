@@ -4,6 +4,7 @@
 
 #include "third_party/blink/renderer/core/paint/image_painter.h"
 
+#include "cc/paint/paint_op.h"
 #include "cc/trees/layer_tree_export.h"
 #include "third_party/blink/renderer/core/animation/css/css_image_animations.h"
 #include "third_party/blink/renderer/core/css/properties/longhands.h"
@@ -19,17 +20,21 @@
 #include "third_party/blink/renderer/core/layout/adjust_for_absolute_zoom.h"
 #include "third_party/blink/renderer/core/layout/layout_image.h"
 #include "third_party/blink/renderer/core/layout/layout_replaced.h"
+#include "third_party/blink/renderer/core/layout/layout_view.h"
 #include "third_party/blink/renderer/core/loader/gallium_image_retry.h"
+#include "third_party/blink/renderer/core/loader/resource/image_resource.h"
 #include "third_party/blink/renderer/core/page/chrome_client.h"
 #include "third_party/blink/renderer/core/page/page.h"
 #include "third_party/blink/renderer/core/paint/box_painter.h"
 #include "third_party/blink/renderer/core/paint/outline_painter.h"
 #include "third_party/blink/renderer/core/paint/paint_auto_dark_mode.h"
 #include "third_party/blink/renderer/core/paint/paint_info.h"
+#include "third_party/blink/renderer/core/paint/paint_layer_scrollable_area.h"
 #include "third_party/blink/renderer/core/paint/scoped_paint_state.h"
 #include "third_party/blink/renderer/core/paint/timing/paint_timing_detector.h"
 #include "third_party/blink/renderer/platform/geometry/path.h"
 #include "third_party/blink/renderer/platform/geometry/path_builder.h"
+#include "third_party/blink/renderer/platform/graphics/bitmap_image.h"
 #include "third_party/blink/renderer/platform/graphics/color.h"
 #include "third_party/blink/renderer/platform/graphics/graphics_context.h"
 #include "third_party/blink/renderer/platform/graphics/image_node_animation_info.h"
@@ -37,6 +42,7 @@
 #include "third_party/blink/renderer/platform/graphics/paint/drawing_recorder.h"
 #include "third_party/blink/renderer/platform/graphics/scoped_image_rendering_settings.h"
 #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+#include "third_party/blink/renderer/platform/weborigin/security_origin.h"
 
 namespace blink {
 namespace {
@@ -58,7 +64,182 @@ ReportPaintTiming ComputeReportPaintTiming(
   return ReportPaintTiming::kReport;
 }
 
+bool SimpleImageProperties(const LayoutImage& layout,
+                           const PaintController& controller,
+                           const gfx::Rect& dst) {
+  const auto& fragment = layout.FirstFragment();
+  const auto& state = controller.CurrentPaintChunkProperties();
+  const auto& view = layout.GetDocument().GetLayoutView()->FirstFragment();
+  if (!view.HasLocalBorderBoxProperties()) {
+    return false;
+  }
+  const auto root = view.ContentsProperties();
+  if (layout.PhysicalFragmentCount() != 1 ||
+      layout.PhysicalContentBoxRect() + fragment.PaintOffset() !=
+          PhysicalRect(dst) ||
+      (fragment.HasLocalBorderBoxProperties() &&
+       state != fragment.ContentsProperties()) ||
+      &state.Effect() != &root.Effect() ||
+      &state.Transform() != &root.Transform()) {
+    return false;
+  }
+  if (&state.Clip() == &root.Clip()) {
+    return true;
+  }
+  // Replaced content can have its own overflow clip even at natural size.
+  const auto* properties = fragment.PaintProperties();
+  const auto* clip = properties ? properties->OverflowClip() : nullptr;
+  return clip && clip == &state.Clip() && clip->Parent() == &root.Clip() &&
+         &clip->LocalTransformSpace() == &root.Transform() &&
+         !clip->ClipPath() && !clip->PixelMovingFilter() &&
+         !clip->IsForCompositeClipPathAnimation() &&
+         !clip->PaintClipRect().IsRounded() &&
+         clip->PaintClipRect().Rect() == gfx::RectF(dst) &&
+         clip->PreciseLayoutClipRect().Rect() == gfx::RectF(dst);
+}
+
+bool SimpleImageDraw(const cc::DrawImageRectOp& draw, const gfx::Rect& dst) {
+  const auto& flags = draw.flags;
+  return draw.IsValid() &&
+         draw.src == SkRect::MakeWH(dst.width(), dst.height()) &&
+         draw.dst == gfx::RectFToSkRect(gfx::RectF(dst)) &&
+         draw.constraint == SkCanvas::kStrict_SrcRectConstraint &&
+         (draw.sampling == SkSamplingOptions(SkFilterMode::kNearest) ||
+          draw.sampling == SkSamplingOptions(SkFilterMode::kLinear) ||
+          draw.sampling == SkSamplingOptions(SkFilterMode::kLinear,
+                                             SkMipmapMode::kLinear)) &&
+         flags.getAlphaf() == 1 &&
+         flags.getBlendMode() == SkBlendMode::kSrcOver && !flags.getShader() &&
+         !flags.getLooper() && !flags.getImageFilter() &&
+         !flags.getColorFilter() && !flags.getPathEffect() &&
+         !flags.useDarkModeForImage();
+}
+
+const ImageResource* SelectedResource(HTMLImageElement& element,
+                                      ImageResourceContent& content) {
+  const auto* resource = CurrentGalliumImageResource(element, content);
+  if (!resource || !resource->IsLoaded() || resource->ErrorOccurred() ||
+      !resource->EncodedSize() || resource->EncodedSize() > 512 * 1024 ||
+      content.GetResponse().MimeType() != "image/jpeg") {
+    return nullptr;
+  }
+  const Document& document = element.GetDocument();
+  const auto* origin = document.GetExecutionContext()->GetSecurityOrigin();
+  const KURL& url = content.Url();
+  if (!document.Url().ProtocolIsInHttpFamily() ||
+      !url.ProtocolIsInHttpFamily() || origin->IsOpaque() ||
+      origin->CanRequest(url) || url.GetString().length() > 2048 ||
+      !url.User().empty() || !url.Pass().empty() ||
+      url.HasFragmentIdentifier() ||
+      document.CompleteURL(element.ImageSourceURL()) != url) {
+    return nullptr;
+  }
+  return resource;
+}
+
+bool MatchesCurrentFrame(BitmapImage& bitmap, const cc::PaintImage& image) {
+  if (!image || !image.is_read_back_disallowed() || image.gallium_hint ||
+      !image.IsLazyGenerated() || image.IsTextureBacked() ||
+      image.IsDeferredPaintRecord() || image.is_multipart() ||
+      image.HasGainmapInfo() || image.GetSkImageInfo().bytesPerPixel() != 4 ||
+      image.completion_state() != cc::PaintImage::CompletionState::kDone ||
+      image.animation_type() != cc::PaintImage::AnimationType::kStatic ||
+      !image.GetImageHeaderMetadata() ||
+      image.GetImageHeaderMetadata()->image_type != cc::ImageType::kJPEG ||
+      image.FrameCount() != 1 || image.stable_id() != bitmap.paint_image_id()) {
+    return false;
+  }
+  // DecodingImageGenerator owns the metadata. Compare the live generator too,
+  // not just the stable image id (which survives updates).
+  const auto current = bitmap.PaintImageForCurrentFrame();
+  return current &&
+         current.GetImageHeaderMetadata() == image.GetImageHeaderMetadata() &&
+         current.GetKeyForFrame(0) == image.GetKeyForFrame(0);
+}
+
 }  // namespace
+
+ImagePainter::StaticDraw::StaticDraw(const Document& document,
+                                     const LocalFrame& frame,
+                                     const HTMLImageElement& element,
+                                     const ImageResource& resource,
+                                     const cc::DrawImageRectOp& op)
+    : document(document),
+      frame(frame),
+      element(element),
+      resource(resource),
+      op(op) {}
+
+class ImagePainter::Observation final : public DrawingRecorder::Observer {
+  STACK_ALLOCATED();
+
+ public:
+  Observation(const LayoutImage& layout,
+              const PaintInfo& info,
+              const PhysicalRect& rect,
+              DrawVisitor visitor)
+      : layout_(layout), info_(info), rect_(rect), visitor_(visitor) {}
+
+  void DidRecord(const PaintRecord& record) override {
+    if (record.size() != 1 || record.is_read_back_disallowed() ||
+        !record.has_read_back_disallowed_content() ||
+        record.GetFirstOp().GetType() != cc::DrawImageRectOp::kType ||
+        layout_.IsGeneratedContent() ||
+        layout_.Style().Visibility() != EVisibility::kVisible ||
+        info_.phase != PaintPhase::kForeground ||
+        info_.GetPaintFlags() != PaintFlag::kNoFlag ||
+        info_.context.NeedsDOMNodeId()) {
+      return;
+    }
+    auto* element = DynamicTo<HTMLImageElement>(layout_.GetNode());
+    auto* content = layout_.CachedImage();
+    if (!element || !element->IsPrimaryContent() ||
+        element->GetLayoutObject() != &layout_ || !content) {
+      return;
+    }
+    Document& document = element->GetDocument();
+    LocalFrame* frame = document.GetFrame();
+    const auto& controller = info_.context.GetPaintController();
+    const gfx::Rect dst = ToPixelSnappedRect(rect_);
+    if (!frame || frame->GetDocument() != &document || document.Printing() ||
+        !document.IsInOutermostMainFrame() || !document.GetLayoutView() ||
+        !document.View() || !document.View()->LayoutViewport() ||
+        controller.IsSkippingCache() || controller.CurrentFragment() ||
+        controller.CurrentEffectivelyInvisible() ||
+        !SimpleImageProperties(layout_, controller, dst) || dst.IsEmpty() ||
+        dst.width() > 512 || dst.height() > 512 || PhysicalRect(dst) != rect_ ||
+        !info_.GetCullRect().Rect().Contains(dst) ||
+        !document.View()
+             ->LayoutViewport()
+             ->VisibleContentRect(kExcludeScrollbars)
+             .Contains(dst)) {
+      return;
+    }
+    const auto* resource = SelectedResource(*element, *content);
+    if (!resource) {
+      return;
+    }
+    auto* bitmap = DynamicTo<BitmapImage>(content->GetImage());
+    const auto& draw =
+        static_cast<const cc::DrawImageRectOp&>(record.GetFirstOp());
+    if (!bitmap || !bitmap->IsAllDataReceived() ||
+        !bitmap->FirstFrameIsComplete() || !bitmap->HasDefaultOrientation() ||
+        bitmap->Size() != dst.size() ||
+        bitmap->DensityCorrectedSize() != dst.size() ||
+        bitmap->MaybeAnimated() || bitmap->FrameCount() != 1 ||
+        !SimpleImageDraw(draw, dst) ||
+        !MatchesCurrentFrame(*bitmap, draw.image)) {
+      return;
+    }
+    visitor_(StaticDraw(document, *frame, *element, *resource, draw));
+  }
+
+ private:
+  const LayoutImage& layout_;
+  const PaintInfo& info_;
+  const PhysicalRect& rect_;
+  DrawVisitor visitor_;
+};
 
 void ImagePainter::Paint(const PaintInfo& paint_info) {
   layout_image_.LayoutReplaced::Paint(paint_info);
@@ -133,7 +314,8 @@ void ImagePainter::PaintAreaElementFocusRing(const PaintInfo& paint_info) {
 }
 
 void ImagePainter::PaintReplaced(const PaintInfo& paint_info,
-                                 const PhysicalOffset& paint_offset) {
+                                 const PhysicalOffset& paint_offset,
+                                 std::optional<DrawVisitor> visitor) {
   const PhysicalRect content_rect =
       layout_image_.PhysicalContentBoxRect() + paint_offset;
   bool has_image = layout_image_.ImageResource()->HasImage();
@@ -213,8 +395,13 @@ void ImagePainter::PaintReplaced(const PaintInfo& paint_info,
     return;
   }
 
+  std::optional<Observation> observation;
   DrawingRecorder recorder(context, layout_image_, paint_info.phase,
                            ToEnclosingRect(visual_rect));
+  if (visitor && paint_rect == content_rect) {
+    recorder.Observe(
+        observation.emplace(layout_image_, paint_info, paint_rect, *visitor));
+  }
   PaintIntoRect(context, paint_rect, visual_rect);
 }
 
