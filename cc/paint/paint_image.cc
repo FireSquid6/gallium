@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <utility>
@@ -13,7 +14,10 @@
 #include "base/atomic_sequence_num.h"
 #include "base/hash/hash.h"
 #include "base/logging.h"
+#include "base/no_destructor.h"
+#include "base/synchronization/lock.h"
 #include "base/types/optional_util.h"
+#include "cc/paint/gallium_draw.h"
 #include "cc/paint/paint_image_builder.h"
 #include "cc/paint/paint_image_generator.h"
 #include "cc/paint/paint_record.h"
@@ -66,7 +70,39 @@ AnimatedImageFrameIndexMap::~AnimatedImageFrameIndexMap() = default;
 PaintImage::PaintImage() = default;
 GalliumImageHint::GalliumImageHint(PaintImage authorized)
     : image(std::move(authorized)) {}
-GalliumImageHint::~GalliumImageHint() = default;
+namespace {
+struct DrawMarkers {
+  base::Lock lock;
+  std::map<const GalliumImageHint*, GalliumDraw> draws GUARDED_BY(lock);
+};
+DrawMarkers& Markers() {
+  static base::NoDestructor<DrawMarkers> markers;
+  return *markers;
+}
+}  // namespace
+
+GalliumImageHint::~GalliumImageHint() {
+  if (!image) {
+    auto& markers = Markers();
+    base::AutoLock guard(markers.lock);
+    markers.draws.erase(this);
+  }
+}
+
+void BindGalliumDraw(const GalliumImageHint& marker, GalliumDraw draw) {
+  auto& markers = Markers();
+  base::AutoLock guard(markers.lock);
+  if (!marker.image && markers.draws.size() < 4096) {
+    markers.draws.emplace(&marker, std::move(draw));
+  }
+}
+
+std::optional<GalliumDraw> FindGalliumDraw(const GalliumImageHint& marker) {
+  auto& markers = Markers();
+  base::AutoLock guard(markers.lock);
+  auto it = markers.draws.find(&marker);
+  return it == markers.draws.end() ? std::nullopt : std::optional(it->second);
+}
 
 PaintImage::PaintImage(const PaintImage& other) = default;
 PaintImage::PaintImage(PaintImage&& other) = default;

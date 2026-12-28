@@ -51,6 +51,7 @@
 #include "extensions/common/constants.h"
 #include "extensions/common/extensions_client.h"
 #include "gallium/server/extension_renderer_client.h"
+#include "gallium/server/image_load.h"
 #include "gallium/server/tabs.h"
 #include "headless/lib/headless_content_client.h"
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
@@ -474,6 +475,28 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
  public:
   explicit BrowserClient(headless::HeadlessBrowserImpl* browser)
       : HeadlessContentBrowserClient(browser) {}
+
+  void WillCreateURLLoaderFactory(
+      content::BrowserContext*,
+      content::RenderFrameHost* frame,
+      int,
+      URLLoaderFactoryType type,
+      const url::Origin& origin,
+      const net::IsolationInfo&,
+      std::optional<int64_t>,
+      ukm::SourceIdObj page,
+      network::URLLoaderFactoryBuilder& builder,
+      mojo::PendingRemote<network::mojom::TrustedURLLoaderHeaderClient>*,
+      bool*,
+      bool*,
+      network::mojom::URLLoaderFactoryOverridePtr*,
+      scoped_refptr<base::SequencedTaskRunner>,
+      bool network_service) override {
+    if (network_service && frame &&
+        type == URLLoaderFactoryType::kDocumentSubResource) {
+      ObserveImageLoads(*frame, page.ToInt64(), origin, builder);
+    }
+  }
 
   // Headless adds privileged command handlers and requires trusted clients.
   // Use content's default: no embedder domains, no headless session.

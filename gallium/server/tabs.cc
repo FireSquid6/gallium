@@ -43,6 +43,7 @@
 #include "gallium/server/compose.h"
 #include "gallium/server/files.h"
 #include "gallium/server/image_grants.h"
+#include "gallium/server/image_load.h"
 #include "gallium/server/input.h"
 #include "gallium/server/inspector.h"
 #include "headless/lib/browser/headless_browser_context_impl.h"
@@ -1946,6 +1947,14 @@ void Publish(content::ChildProcessId process,
   }
   frame->PinImages({Current(match), match->GetFrameToken().value(),
                     match->GetDocumentToken().value()});
+  if (!frame->AdmitDraws(stamp->draws, [&](int request, int length) {
+        return match == main && slots.empty() && !stamp->mover &&
+               !frame->video.layer &&
+               ApprovedImageLoad(*match, request, length);
+      })) {
+    frame = Unsupported();
+    band.reset();
+  }
   owner->Receive(match,
                  {match->GetDocumentToken(), Current(match), std::move(frame),
                   slots, bytes, band, stamp ? stamp->generation : 0,

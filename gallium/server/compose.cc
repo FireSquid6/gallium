@@ -423,6 +423,154 @@ void Frame::PinImages(ImageOrigin source_frame) {
   }
 }
 
+namespace {
+struct DisplayState {
+  gfx::Vector2d offset;
+  gfx::Rect clip;
+};
+
+bool Integral(const List& values, size_t first, size_t end) {
+  for (size_t i = first; i < end; ++i) {
+    const double value = values[i].GetDouble();
+    if (std::abs(value) > 65536 || value != std::trunc(value)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+gfx::Rect Bounds(const List& values, size_t i) {
+  return gfx::Rect(values[i].GetDouble(), values[i + 1].GetDouble(),
+                   values[i + 2].GetDouble(), values[i + 3].GetDouble());
+}
+
+// Walk validated paint in replay order. Unknown bounds invalidate the proof,
+// not ordinary paint. Later draws count even when translucent or clipped.
+bool Visible(const Dict& state, uint32_t index) {
+  const gfx::Rect viewport(*state.FindInt("width"), *state.FindInt("height"));
+  gfx::Rect footprint;
+  uint32_t ordinal = 0;
+  for (const auto& id : *state.FindList("order")) {
+    const auto& layer =
+        *state.FindDict("layers")->FindDict(base::NumberToString(id.GetInt()));
+    const auto& geometry = *layer.FindList("geometry");
+    if (!Integral(geometry, 0, 13) || geometry[4].GetDouble() != 1 ||
+        geometry[5].GetDouble() || geometry[6].GetDouble() ||
+        geometry[7].GetDouble() != 1 || geometry[12].GetDouble() != 1) {
+      return false;
+    }
+    DisplayState current{
+        gfx::Vector2d(geometry[8].GetDouble(), geometry[9].GetDouble()),
+        viewport};
+    current.clip.Intersect(Bounds(geometry, 0));
+    current.clip.Intersect(gfx::Rect(current.offset.x(), current.offset.y(),
+                                     geometry[10].GetDouble(),
+                                     geometry[11].GetDouble()));
+    std::vector<DisplayState> saved;
+    for (const auto& item : *layer.FindList("ops")) {
+      const auto& op = item.GetList();
+      const bool selected = ordinal++ == index;
+      if (op[0] == "save") {
+        saved.push_back(current);
+      } else if (op[0] == "restore" && !saved.empty()) {
+        current = saved.back();
+        saved.pop_back();
+      } else if (op[0] == "matrix" && Integral(op, 1, 7) &&
+                 op[1].GetDouble() == 1 && !op[2].GetDouble() &&
+                 !op[3].GetDouble() && op[4].GetDouble() == 1) {
+        current.offset += gfx::Vector2d(op[5].GetDouble(), op[6].GetDouble());
+        if (std::abs(current.offset.x()) > 65536 ||
+            std::abs(current.offset.y()) > 65536) {
+          return false;
+        }
+      } else if ((op[0] == "clip" || op[0] == "rect" || op[0] == "image" ||
+                  op[0] == "protected-image") &&
+                 Integral(op, 1, 5)) {
+        auto bounds = Bounds(op, 1) + current.offset;
+        if (op[0] == "clip") {
+          current.clip.Intersect(bounds);
+        } else if (selected) {
+          if (!current.clip.Contains(bounds)) {
+            return false;
+          }
+          footprint = bounds;
+        } else if (footprint.Intersects(bounds)) {
+          return false;
+        }
+      } else {
+        return false;
+      }
+    }
+  }
+  return !footprint.IsEmpty();
+}
+}  // namespace
+
+bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
+                       base::FunctionRef<bool(int, int)> approved) {
+  if (draws.empty()) {
+    return true;
+  }
+  if (draws.size() > 32 || state.contains("error")) {
+    return false;
+  }
+  auto* assets = state.FindDict("assets");
+  size_t next = 0;
+  uint32_t ordinal = 0;
+  std::set<std::string> removed, retained;
+  for (const auto& id : *state.FindList("order")) {
+    auto& layer =
+        *state.FindDict("layers")->FindDict(base::NumberToString(id.GetInt()));
+    for (auto& item : *layer.FindList("ops")) {
+      auto& op = item.GetList();
+      const auto index = ordinal++;
+      if (op[0] != "image") {
+        continue;
+      }
+      const auto& hash = op[5].GetString();
+      if (next == draws.size() || draws[next]->index != index) {
+        retained.insert(hash);
+        continue;
+      }
+      const auto& draw = *draws[next++];
+      const auto& asset = *assets->FindList(hash);
+      if (op.size() != 14 || asset[0] != "static" || draw.width > 512 ||
+          draw.height > 512 || draw.x < 0 || draw.y < 0 || draw.w <= 0 ||
+          draw.h <= 0 || draw.width < draw.w || draw.height < draw.h ||
+          draw.x > draw.width - draw.w || draw.y > draw.height - draw.h ||
+          !((asset[1].GetInt() == draw.w && asset[2].GetInt() == draw.h) ||
+            (2 * asset[1].GetInt() == draw.w &&
+             2 * asset[2].GetInt() == draw.h)) ||
+          op[3].GetDouble() != asset[1].GetInt() ||
+          op[4].GetDouble() != asset[2].GetInt() || op[6].GetDouble() ||
+          op[7].GetDouble() || op[8].GetDouble() != asset[1].GetInt() ||
+          op[9].GetDouble() != asset[2].GetInt() || op[10].GetDouble() != 1 ||
+          op[11] != 0 || !op[12].GetBool() || op[13].GetBool()) {
+        return false;
+      }
+      if (approved(draw.request, draw.bytes) && Visible(state, index)) {
+        auto grant = origin;
+        grant.request = draw.request;
+        grant.version = draw.version;
+        grant.crop = gfx::Rect(draw.x, draw.y, draw.w, draw.h);
+        images.at(hash).push_back({grant});
+        retained.insert(hash);
+      } else {
+        removed.insert(hash);
+        op[0] = base::Value("protected-image");
+        op.resize(5);
+      }
+    }
+  }
+  for (const auto& hash : removed) {
+    if (!retained.contains(hash)) {
+      assets->Remove(hash);
+      images.erase(hash);
+    }
+  }
+  return next == draws.size() && ValidCapture(state, 0);
+}
+
 MediaPlayers::MediaPlayers() = default;
 MediaPlayers::~MediaPlayers() = default;
 

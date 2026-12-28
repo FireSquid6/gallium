@@ -95,12 +95,18 @@ bool OrdinaryResponse(const ResourceResponse& response, const KURL& url) {
 
 ImageResource* CurrentGalliumImageResource(HTMLImageElement& element,
                                            ImageResourceContent& content) {
-  Document& document = element.GetDocument();
+  if (!element.isConnected() || !element.complete() ||
+      !element.GetLayoutObject() || element.CachedImage() != &content ||
+      element.FastHasAttribute(html_names::kCrossoriginAttr)) {
+    return nullptr;
+  }
+  return CurrentGalliumImageResource(element.GetDocument(), content);
+}
+
+ImageResource* CurrentGalliumImageResource(Document& document,
+                                           ImageResourceContent& content) {
   const auto& response = content.GetResponse();
   if (!document.IsActive() || !document.IsInOutermostMainFrame() ||
-      !element.isConnected() || !element.complete() ||
-      !element.GetLayoutObject() || element.CachedImage() != &content ||
-      element.FastHasAttribute(html_names::kCrossoriginAttr) ||
       !content.InspectorId() || !content.IsLoaded() ||
       content.ErrorOccurred() || !content.HasImage() ||
       content.IsAutomaticUpgrade() || content.IsCorsSameOrigin() ||

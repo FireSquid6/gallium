@@ -13,14 +13,21 @@
 
 namespace cc {
 class DrawImageRectOp;
+class GalliumImageHint;
 }
 
+namespace gfx {
+class RectF;
+}
 namespace blink {
 
 class Document;
 class GraphicsContext;
 class HTMLImageElement;
 class ImageResource;
+class Image;
+class Node;
+class StyleImage;
 class LocalFrame;
 class LayoutImage;
 struct PaintInfo;
@@ -34,7 +41,7 @@ class ImagePainter {
 
   void Paint(const PaintInfo&);
   // Borrowed only during the owning fresh draw. Not browser load or visibility
-  // proof; no consumer is installed until those checks exist.
+  // proof. Production binds only an immutable renderer-side observation.
   class StaticDraw {
     STACK_ALLOCATED();
 
@@ -56,6 +63,13 @@ class ImagePainter {
                const ImageResource&,
                const cc::DrawImageRectOp&);
   };
+  static void ObserveBackground(Node&,
+                                GraphicsContext&,
+                                StyleImage&,
+                                Image&,
+                                const gfx::RectF& src,
+                                const gfx::RectF& dst,
+                                const cc::GalliumImageHint& marker);
   using DrawVisitor = base::FunctionRef<void(const StaticDraw&)>;
   void PaintReplaced(const PaintInfo&,
                      const PhysicalOffset& paint_offset,

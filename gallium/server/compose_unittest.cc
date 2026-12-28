@@ -382,6 +382,44 @@ std::string AddStatic(Frame& frame,
   return id;
 }
 
+TEST_F(ComposeTest, DisplayRequiresLiveLoadAndUnoccludedExactCrop) {
+  auto run = [&](bool approved, const char* before, const char* after,
+                 bool visible) {
+    Frame frame = Example();
+    auto* ops = frame.state.FindListByDottedPath("layers.1.ops");
+    if (before) {
+      ops->Append(*base::JSONReader::Read(before, base::JSON_PARSE_RFC));
+    }
+    auto id = AddStatic(frame, main, 'a', 1);
+    std::vector<mojom::DisplayDrawPtr> draws;
+    draws.push_back(
+        mojom::DisplayDraw::New(before ? 1 : 0, 7, 123, 9, 2, 1, 1, 0, 1, 1));
+    if (after) {
+      ops->Append(*base::JSONReader::Read(after, base::JSON_PARSE_RFC));
+    }
+    ASSERT_TRUE(ValidCapture(frame.state, 0));
+    ASSERT_TRUE(frame.AdmitDraws(draws, [&](int request, int bytes) {
+      return approved && request == 7 && bytes == 123;
+    }));
+    EXPECT_EQ(frame.state.FindDict("assets")->contains(id), visible);
+    EXPECT_EQ(frame.images.contains(id), visible);
+    if (visible) {
+      EXPECT_TRUE(frame.images.at(id).back().back().crop ==
+                  gfx::Rect(1, 0, 1, 1));
+      EXPECT_EQ(frame.images.at(id).back().back().request, 7);
+    } else {
+      EXPECT_EQ((*ops)[before ? 1 : 0].GetList()[0], "protected-image");
+    }
+  };
+  run(true, nullptr, nullptr, true);
+  run(false, nullptr, nullptr, false);
+  run(true, R"(["clip",1,0,10,10,false])", nullptr, false);
+  run(true, R"(["matrix",2,0,0,2,0,0])", nullptr, false);
+  run(true, R"(["matrix",1,0,0,1,40,0])", nullptr, false);
+  run(true, nullptr, R"(["rect",0,0,1,1,"FF000000",false])", false);
+  run(true, nullptr, R"(["rect",1,0,1,1,"FF000000",false])", true);
+}
+
 TEST_F(ComposeTest, EqualBodiesKeepOnlyFinalApprovedSources) {
   Frame sibling = Example();
   const auto id = AddStatic(child, surface);

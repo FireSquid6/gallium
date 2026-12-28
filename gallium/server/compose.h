@@ -12,18 +12,24 @@
 #include <vector>
 
 #include "base/containers/flat_map.h"
+#include "base/functional/function_ref.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/values.h"
 #include "components/viz/common/surfaces/surface_id.h"
 #include "gallium/protocol/scroll.h"
+#include "gallium/server/export.mojom.h"
 #include "ui/gfx/geometry/point_f.h"
+#include "ui/gfx/geometry/rect.h"
 
 namespace gallium {
 // Browser-only identities. A chain ends at the capture that drew the body.
 struct ImageOrigin {
   viz::SurfaceId surface;
   base::UnguessableToken host, document;
+  int request = -1;
+  int64_t version = -1;
+  gfx::Rect crop = {};
   bool operator==(const ImageOrigin&) const = default;
 };
 using ImageChain = std::vector<ImageOrigin>;
@@ -63,6 +69,8 @@ struct Frame {
   ImageRefs images = {};
   Video video = {};
   void PinImages(ImageOrigin source_frame);
+  bool AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
+                  base::FunctionRef<bool(int, int)> approved);
 };
 
 // Wire baselines, not captures. A continuation can still refer to the

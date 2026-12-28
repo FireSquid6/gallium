@@ -9,12 +9,14 @@
 #include "ui/gfx/geometry/rect_f.h"
 
 namespace blink {
+class Document;
 class Element;
 class HTMLImageElement;
 class ImageResource;
 class ImageResourceContent;
 
 // Renderer-local resource identity only. Neither retry nor readback authority.
+ImageResource* CurrentGalliumImageResource(Document&, ImageResourceContent&);
 ImageResource* CurrentGalliumImageResource(HTMLImageElement&,
                                            ImageResourceContent&);
 

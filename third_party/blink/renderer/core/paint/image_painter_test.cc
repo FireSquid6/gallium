@@ -138,8 +138,9 @@ TEST_F(ImagePainterSimTest, StaticDrawOnlyForFreshSelectedResource) {
   };
   EXPECT_EQ(paint("direct"), 1);
   EXPECT_EQ(paint("selected"), 1);
-  for (const auto* id : {"scaled", "alpha", "mask", "hidden", "filter",
-                         "transform", "round", "animated", "outside"}) {
+  EXPECT_EQ(paint("scaled"), 1);
+  for (const auto* id : {"alpha", "mask", "hidden", "filter", "transform",
+                         "round", "animated", "outside"}) {
     EXPECT_EQ(paint(id), 0) << id;
   }
   EXPECT_EQ(paint("direct", PaintFlag::kPaintingSVGMask), 0);
@@ -148,7 +149,7 @@ TEST_F(ImagePainterSimTest, StaticDrawOnlyForFreshSelectedResource) {
       paint("direct", PaintFlag::kNoFlag, PaintPhase::kSelectionDragImage), 0);
   EXPECT_EQ(paint("direct", PaintFlag::kNoFlag, PaintPhase::kForeground, true),
             0);
-  owner.setAttribute(html_names::kWidthAttr, AtomicString("50"));
+  owner.setAttribute(html_names::kWidthAttr, AtomicString("40"));
   GetDocument().View()->UpdateAllLifecyclePhasesForTest();
   EXPECT_EQ(paint("direct"), 0);
 

@@ -93,6 +93,7 @@ test("gallium_server_unittests") {
   ]
   deps = [
     ":export",
+    ":page_export",
     "//base",
     "//base/test:run_all_unittests",
     "//base/test:test_support",
@@ -148,6 +149,8 @@ executable("gallium_server") {
     "input.h",
     "inspector.cc",
     "inspector.h",
+    "image_load.cc",
+    "image_load.h",
     "server_main.cc",
     "tabs.cc",
     "tabs.h",
@@ -190,8 +193,11 @@ executable("gallium_server") {
     "//headless:headless_shell_lib",
     "//mojo/public/cpp/bindings",
     "//net",
+    "//services/network/public/cpp",
+    "//services/network/public/cpp:cpp_base",
     "//services/network/public/cpp:is_potentially_trustworthy",
     "//services/network/public/mojom:mojom_permissions_policy_shared_cpp_sources",
+    "//services/network/public/mojom:url_loader_base",
     "//services/service_manager/public/cpp",
     "//services/viz/public/mojom:surfaces",
     "//skia",

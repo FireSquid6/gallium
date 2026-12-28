@@ -1,63 +1,73 @@
-# Static image provenance: Blink observation only
+# Static JPEG display grants
 
-`ImagePainter::PaintReplaced` can take a synchronous `DrawVisitor`. **No
-production visitor is installed.** This adds no permission, decoding, delivery,
-network request or client-visible state. The original is still denied. The
-separate [anonymous retry](IMAGE_RETRY.md) keeps its own URL policy and only
-uses a different CORS-authorized response.
+Gallium trusts Chromium's native Blink and cc code to attest a real selected
+resource, generator version, sampled rectangle and complete ordered root capture.
+Page script and wire peers are untrusted. A compromised renderer is **not**
+covered. This is a permission to display a bounded rendition, not to read an
+opaque response, untaint a canvas, or extract a backing image. The separate
+[anonymous retry](IMAGE_RETRY.md) is not needed or enabled by this path.
 
-## What the visitor gets
+## Resource and draw
 
-`ImagePainter::StaticDraw` borrows the current document, local frame, HTML
-image, concrete `ImageResource` and *that recording's* `DrawImageRectOp`. Its
-constructor is private; it is neither copyable nor heap allocated. It is valid
-only during the call. Do not retain pointers, run script, post work or use
-this observation as a capability. A future consumer could compare the current
-frame/document tokens, loader identity, image frame key and exact `src`, `dst`
-and sampling here. It must decline if it cannot independently bind that exact
-draw and version to an authorized presentation. There is no lookup by image,
-URL, digest, generator, resource ID or op contents.
+* `BrowserClient::WillCreateURLLoaderFactory` attaches `image_load.cc` to the
+  Network Service's outer document subresource factory. It passes through the
+  original loader and body pipe without reading, replacing or fetching bytes.
+  The factory's origin, local frame token and page UKM ID (the **next** page ID
+  during commit, not the RFH's previous document) scope a UI-only ledger shared
+  by clones. The renderer process's network request ID from `ResourceRequestSender`
+  is the same ID exposed by `ResourceResponse::RequestId`. It is not a URL,
+  inspector ID or capability. Duplicate IDs poison the entry. No entry beyond
+  256 candidates per page. The last factory/response releases the ledger.
+* Only ordinary cross-origin no-CORS image GET, matching initiator, fresh
+  opaque HTTP(S) 200 JPEG with known positive length up to 512 KiB. No redirect,
+  range, validation, SW, prefetch, HTTP cache, private/no-store or encoded
+  transport. Require terminal network success and equal encoded/decoded lengths
+  **before forwarding completion** to Blink. This orders the join without an
+  out-of-band notification race. A document-local reuse of the same completed
+  resource can match; an unobserved cached version cannot.
+* `ImagePainter::StaticDraw` binds a unique empty hint on the fresh HTML image
+  op, including selected `srcset`/`picture`. The CSS fast bottom-layer path
+  binds only a single fetched no-repeat background, matching owner, box,
+  actual bitmap, selected one-tile source and destination. Both check root
+  properties, current resource/content, response, orientation and generator.
+  The marker is not an authorized retry image. Its bounded cc side table (4096
+  entries) owns no pixels or DOM pointers. A cached op retains its marker;
+  destruction erases it and paint serialization does not carry it. The encoder
+  checks the resulting `DrawImageRectOp`, exact src/dst, frame key and current
+  document on every export. Readback restrictions remain set.
 
-The observation is made **after** Blink has selected the frame, adjusted the
-source and applied draw flags. `DrawingRecorder` calls its optional stack
-observer before appending the fresh record. Earlier in `ImagePainter` the
-actual op does not yet exist; later a cached, cloned or replayed list no
-longer establishes the owning HTML draw. No attribute is added to paint flags,
-`PaintImage`, the retry hint, the display item, serialization or IPC. Caches
-and display lists carry only their original restrictions. On a cache hit
-there is no event. Each new record is checked from scratch, so a source,
-geometry or document change cannot carry an old observation forward.
+## Disclosure boundary
 
-Scope is deliberately small: connected outermost foreground `<img>` including
-its selected `srcset` candidate, primary non-generated layout, current matching
-fetcher resource/content and ordinary opaque HTTP(S) image response. Only a
-complete single-frame JPEG (both MIME and generator metadata), at most 512 KiB
-encoded, 512 per axis, four bytes per pixel, no gainmap or orientation change.
-The generator-owned metadata identity and frame key must match Blink's live
-bitmap. A readback denial or opaque response alone proves nothing. No GPU,
-record, retry substitution, canvas, fallback, animated image or child frame
-qualifies. Only one whole-source integer 1:1 draw with strict sampling, simple
-flags and root content properties (or its own exact rectangular overflow clip)
-inside the local layout viewport and cull rect is considered. This does not
-prove alpha, final output scale, viewport intersection after composition or
-absence of occlusion.
+`Encoder::Display` requires the active tree, device scale 1, isolated root
+pictures, no slots/video/effects, a completed static CPU JPEG up to 512 per
+axis and simple opaque flags. Integer 1:1 samples have LOD zero; a crop or
+exact 2:1 reduction requires strict source constraint. As in SkCanvas's
+`clean_sampling_for_constraint`, strict sampling uses the filter without
+mipmaps. No other scale, anisotropy or cubic. Decode scratch is charged before
+decode (2 MiB cumulative per capture, 32 candidates). Check full alpha, extract
+the subset, then use `PackRendition` to encode only the tightly packed displayed
+RGBA. The existing static draw and transport budgets still apply. A candidate
+window containing a rendition must be re-encoded as viewport-only paint.
 
-## Still missing — fail closed
+`PaintStamp.draws` is browser-only, indexed into the full ordered paint. After
+normal process, surface and document admission, `Frame::AdmitDraws` requires the
+active primary frame, matching browser load and byte count, bounded crop, output
+size and exact full-asset replay op. `Visible` intersects the viewport, layer
+clip/bounds and saved rectangular clips under integer translations. It refuses
+partial coverage and any later potentially overlapping draw, even transparent.
+**Any** unknown command, including text paths anywhere in any layer, declines
+all such grants in that capture. Denial restores `protected-image` and removes
+unreferenced bodies before composition. Unsupported proofs fail closed.
 
-* The browser does not attest that this exact response instance, partition,
-  document and decoded version belong together. Renderer assertions, including
-  this callback, do not establish that binding.
-* The browser/compositor does not attest that this precise draw survives layer
-  selection, clipping, effects, scroll, occlusion and surface replacement in
-  the active view. Recording is earlier than presentation. A future grant
-  would need independent current evidence, explicit policy, bounded rendition
-  and revocation through the last write. No such grant exists here.
-* CSS needs a separate producer at the background fill-layer paint site, not
-  URL matching against an `<img>`. Bind the resolved `StyleFetchedImage` /
-  image-set candidate, owning box and specific layer to its fresh single op;
-  reject repetition, tiling, shaders, masks, generated content, multiple layers
-  and ambiguous clipping. Scaled and partial draws are separate work.
+The browser pins request, content version and crop in addition to host,
+document and surface. Protocol 14 sees only ordinary pending hashes and
+attachment-local tokens. Existing publication, live-source, role, reset,
+navigation and write fences apply; a stale token cannot fetch an old image.
+No display grant is a guarantee against copying pixels already handed off.
 
-Run `out/Gallium/blink_unittests --gtest_filter='ImagePainterSimTest.*'` for
-mocked native paint and `gallium/server/image_retry_test.py` in both modes on a
-disposable sandboxed server for the separate retry and page taint checks.
+Run `ImagePainterSimTest.*` in `blink_unittests`, the Gallium server suites,
+and `python3 -B gallium/server/static_image_test.py BRIDGE BUILD_ID` (Pillow)
+with an isolated server and bridge on the same host. The live probe checks
+selected pixels against independently decoded JPEGs, a hidden sprite half,
+2x picture selection, canvas SecurityErrors, demand/reset/replacement and
+cross-document cache, no-store, redirect and occlusion denial.

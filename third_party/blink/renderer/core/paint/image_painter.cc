@@ -4,6 +4,7 @@
 
 #include "third_party/blink/renderer/core/paint/image_painter.h"
 
+#include "cc/paint/gallium_draw.h"
 #include "cc/paint/paint_op.h"
 #include "cc/trees/layer_tree_export.h"
 #include "third_party/blink/renderer/core/animation/css/css_image_animations.h"
@@ -43,6 +44,8 @@
 #include "third_party/blink/renderer/platform/graphics/scoped_image_rendering_settings.h"
 #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 #include "third_party/blink/renderer/platform/weborigin/security_origin.h"
+#include "ui/gfx/geometry/rect_conversions.h"
+#include "ui/gfx/geometry/skia_conversions.h"
 
 namespace blink {
 namespace {
@@ -64,7 +67,7 @@ ReportPaintTiming ComputeReportPaintTiming(
   return ReportPaintTiming::kReport;
 }
 
-bool SimpleImageProperties(const LayoutImage& layout,
+bool SimpleImageProperties(const LayoutBox& layout,
                            const PaintController& controller,
                            const gfx::Rect& dst) {
   const auto& fragment = layout.FirstFragment();
@@ -101,7 +104,7 @@ bool SimpleImageProperties(const LayoutImage& layout,
 bool SimpleImageDraw(const cc::DrawImageRectOp& draw, const gfx::Rect& dst) {
   const auto& flags = draw.flags;
   return draw.IsValid() &&
-         draw.src == SkRect::MakeWH(dst.width(), dst.height()) &&
+         draw.src == SkRect::MakeWH(draw.image.width(), draw.image.height()) &&
          draw.dst == gfx::RectFToSkRect(gfx::RectF(dst)) &&
          draw.constraint == SkCanvas::kStrict_SrcRectConstraint &&
          (draw.sampling == SkSamplingOptions(SkFilterMode::kNearest) ||
@@ -138,7 +141,8 @@ const ImageResource* SelectedResource(HTMLImageElement& element,
 }
 
 bool MatchesCurrentFrame(BitmapImage& bitmap, const cc::PaintImage& image) {
-  if (!image || !image.is_read_back_disallowed() || image.gallium_hint ||
+  if (!image || !image.is_read_back_disallowed() ||
+      (image.gallium_hint && image.gallium_hint->image) ||
       !image.IsLazyGenerated() || image.IsTextureBacked() ||
       image.IsDeferredPaintRecord() || image.is_multipart() ||
       image.HasGainmapInfo() || image.GetSkImageInfo().bytesPerPixel() != 4 ||
@@ -157,7 +161,63 @@ bool MatchesCurrentFrame(BitmapImage& bitmap, const cc::PaintImage& image) {
          current.GetKeyForFrame(0) == image.GetKeyForFrame(0);
 }
 
+void BindDraw(const Document& document,
+              const ImageResource& resource,
+              const cc::PaintImage& image,
+              SkRect src,
+              SkRect dst,
+              const cc::GalliumImageHint& marker) {
+  const auto& response = resource.GetResponse();
+  if (resource.IsLoaded() && !resource.ErrorOccurred() &&
+      response.MimeType() == "image/jpeg" && response.RequestId() >= 0 &&
+      resource.EncodedSize() && resource.EncodedSize() <= 512 * 1024) {
+    cc::BindGalliumDraw(marker, {document.Token().value(), response.RequestId(),
+                                 static_cast<int>(resource.EncodedSize()),
+                                 image.GetKeyForFrame(0), src, dst});
+  }
+}
+
+void ObserveImage(const ImagePainter::StaticDraw& draw) {
+  const auto& op = draw.op;
+  if (op.image.gallium_hint) {
+    BindDraw(draw.document, draw.resource, op.image, op.src, op.dst,
+             *op.image.gallium_hint);
+  }
+}
 }  // namespace
+
+void ImagePainter::ObserveBackground(Node& node,
+                                     GraphicsContext& context,
+                                     StyleImage& style,
+                                     Image& image,
+                                     const gfx::RectF& src,
+                                     const gfx::RectF& dst,
+                                     const cc::GalliumImageHint& marker) {
+  auto& document = node.GetDocument();
+  auto* layout = DynamicTo<LayoutBox>(node.GetLayoutObject());
+  auto* content = style.CachedImage();
+  auto* bitmap = DynamicTo<BitmapImage>(image);
+  const auto& controller = context.GetPaintController();
+  const auto rect = gfx::ToEnclosingRect(dst);
+  if (!node.IsElementNode() || !node.isConnected() || !layout ||
+      !document.GetLayoutView() || document.Printing() ||
+      !style.IsImageResource() || !content || content->GetImage() != &image ||
+      !bitmap || controller.CurrentEffectivelyInvisible() ||
+      controller.IsSkippingCache() || controller.CurrentFragment() ||
+      !SimpleImageProperties(*layout, controller, rect) ||
+      gfx::RectF(rect) != dst || !bitmap->IsAllDataReceived() ||
+      !bitmap->FirstFrameIsComplete() || !bitmap->HasDefaultOrientation() ||
+      bitmap->MaybeAnimated() ||
+      bitmap->Size() != bitmap->DensityCorrectedSize()) {
+    return;
+  }
+  auto* resource = CurrentGalliumImageResource(document, *content);
+  const auto current = bitmap->PaintImageForCurrentFrame();
+  if (resource && MatchesCurrentFrame(*bitmap, current)) {
+    BindDraw(document, *resource, current, gfx::RectFToSkRect(src),
+             gfx::RectFToSkRect(dst), marker);
+  }
+}
 
 ImagePainter::StaticDraw::StaticDraw(const Document& document,
                                      const LocalFrame& frame,
@@ -224,8 +284,10 @@ class ImagePainter::Observation final : public DrawingRecorder::Observer {
         static_cast<const cc::DrawImageRectOp&>(record.GetFirstOp());
     if (!bitmap || !bitmap->IsAllDataReceived() ||
         !bitmap->FirstFrameIsComplete() || !bitmap->HasDefaultOrientation() ||
-        bitmap->Size() != dst.size() ||
-        bitmap->DensityCorrectedSize() != dst.size() ||
+        bitmap->width() > 512 || bitmap->height() > 512 ||
+        (bitmap->Size() != dst.size() &&
+         bitmap->Size() != gfx::Size(2 * dst.width(), 2 * dst.height())) ||
+        bitmap->DensityCorrectedSize() != bitmap->Size() ||
         bitmap->MaybeAnimated() || bitmap->FrameCount() != 1 ||
         !SimpleImageDraw(draw, dst) ||
         !MatchesCurrentFrame(*bitmap, draw.image)) {
@@ -398,6 +460,9 @@ void ImagePainter::PaintReplaced(const PaintInfo& paint_info,
   std::optional<Observation> observation;
   DrawingRecorder recorder(context, layout_image_, paint_info.phase,
                            ToEnclosingRect(visual_rect));
+  if (!visitor && cc::GetLayerTreeExport()) {
+    visitor.emplace(ObserveImage);
+  }
   if (visitor && paint_rect == content_rect) {
     recorder.Observe(
         observation.emplace(layout_image_, paint_info, paint_rect, *visitor));
@@ -489,6 +554,11 @@ void ImagePainter::PaintIntoRect(GraphicsContext& context,
       image_element->GetLayoutObject() == &layout_image_) {
     image_animation.gallium_hint = GalliumHintForDraw(
         *image_element, *image_content, src_rect, pixel_snapped_dest_rect);
+    if (cc::GetLayerTreeExport() && !image_animation.gallium_hint &&
+        !image_content->IsCorsSameOrigin()) {
+      image_animation.gallium_hint =
+          base::MakeRefCounted<cc::GalliumImageHint>(cc::PaintImage());
+    }
   }
   context.DrawImage(
       *image, decode_mode, image_auto_dark_mode,

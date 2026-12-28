@@ -59,6 +59,7 @@ cc_component("paint") {
     "paint_filter.h",
     "paint_flags.cc",
     "paint_flags.h",
+    "gallium_draw.h",
     "paint_image.cc",
     "paint_image.h",
     "paint_image_builder.cc",

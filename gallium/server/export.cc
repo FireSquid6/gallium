@@ -37,6 +37,7 @@
 #include "cc/paint/draw_image.h"
 #include "cc/paint/draw_looper.h"
 #include "cc/paint/frame_metadata.h"
+#include "cc/paint/gallium_draw.h"
 #include "cc/paint/paint_filter.h"
 #include "cc/paint/paint_op.h"
 #include "cc/paint/paint_op_buffer_iterator.h"
@@ -241,6 +242,8 @@ struct Commit {
   uint64_t fence = 0;
   std::optional<ScrollBand> band = std::nullopt;
   int mover = 0;
+  bool display = false;
+  std::vector<mojom::DisplayDrawPtr> draws = {};
   gfx::PointF pose;
   gfx::PointF maximum;
 };
@@ -307,6 +310,9 @@ Commit Capture(cc::LayerTreeImpl& tree) {
                 {}};
   // Even early producer failures must supersede the matching old grant.
   commit.paint = tree.export_paint();
+  commit.display = tree.IsActiveTree() && !commit.paint.document.is_empty() &&
+                   tree.device_scale_factor() == 1 &&
+                   commit.viewport.origin().IsOrigin();
   commit.fence = tree.export_fence();
   bool has_animation = false;
   size_t paint_bytes = 0;
@@ -482,6 +488,8 @@ Commit Capture(cc::LayerTreeImpl& tree) {
     // Browser composition wraps embedded pictures in an additional layer.
     item.isolated_picture =
         isolated && item.opacity == 1 && !tree.settings().is_for_embedded_frame;
+    commit.display &=
+        item.isolated_picture && transform.IsIdentityOrIntegerTranslation();
     if (item.media && !*item.media) {
       if (!isolated) {
         commit.supported = false;
@@ -543,6 +551,10 @@ class Encoder {
 
   std::string Encode(Commit& commit) {
     frames_ = std::move(commit.frames);
+    commit.draws.clear();
+    if (commit.display && commit.slots.empty() && !commit.video_layer) {
+      document_ = commit.paint.document;
+    }
     base::DictValue snapshot;
     if (commit.supported && Layers(commit)) {
       snapshot.Set("width", commit.viewport.width());
@@ -557,6 +569,7 @@ class Encoder {
                   << " layers=" << commit.layers.size() << " glyphs=" << glyphs_
                   << " images=" << images_ << " bytes=" << json->size()
                   << " placeholders=" << placeholders_ << " ops=" << op_count_;
+        commit.draws = std::move(draws_);
         return std::move(*json);
       }
     }
@@ -858,6 +871,14 @@ class Encoder {
         !pixels.extractSubset(&subset, crop)) {
       return false;
     }
+    return PackRendition(subset, target, sampling, draw.dst, alpha);
+  }
+
+  bool PackRendition(const SkPixmap& subset,
+                     const SkImageInfo& target,
+                     SkSamplingOptions sampling,
+                     SkRect dst,
+                     float alpha) {
     static_draw_bytes_ += target.computeMinByteSize();
     std::vector<uint8_t> premul(target.computeMinByteSize());
     SkPixmap output(target, premul.data(), target.minRowBytes());
@@ -867,9 +888,79 @@ class Encoder {
                            rgba.data(), target.minRowBytes())) {
       return false;
     }
-    return ImageAsset(target, draw.dst, rgba, "static", 0, 0, target.width(),
+    return ImageAsset(target, dst, rgba, "static", 0, 0, target.width(),
                       target.height(), alpha, /*nearest=*/0, /*strict=*/true,
                       /*antialias=*/false);
+  }
+
+  bool Display(const cc::DrawImageRectOp& draw) {
+    const auto& image = draw.image;
+    if (document_.is_empty() || !isolated_picture_ || mask_depth_ ||
+        layer_depth_ || draws_.size() >= 32 || !image || !image.gallium_hint ||
+        image.gallium_hint->image || !image.is_read_back_disallowed() ||
+        !image.IsLazyGenerated() || image.IsTextureBacked() ||
+        image.IsDeferredPaintRecord() || image.HasGainmapInfo() ||
+        image.is_multipart() ||
+        image.animation_type() != cc::PaintImage::AnimationType::kStatic ||
+        image.completion_state() != cc::PaintImage::CompletionState::kDone ||
+        image.FrameCount() != 1 || !image.GetImageHeaderMetadata() ||
+        image.GetImageHeaderMetadata()->image_type != cc::ImageType::kJPEG ||
+        image.width() <= 0 || image.height() <= 0 || image.width() > 512 ||
+        image.height() > 512 || image.GetSkImageInfo().bytesPerPixel() != 4) {
+      return false;
+    }
+    auto witness = cc::FindGalliumDraw(*image.gallium_hint);
+    const auto& flags = draw.flags;
+    const auto full = SkRect::MakeWH(image.width(), image.height());
+    const auto crop = draw.src.round();
+    const auto dst = draw.dst.round();
+    const bool half = draw.src.width() == 2 * draw.dst.width() &&
+                      draw.src.height() == 2 * draw.dst.height();
+    if (!witness || witness->document != document_ || !draw.IsValid() ||
+        witness->frame != image.GetKeyForFrame(0) || witness->src != draw.src ||
+        // Deserialization (the only non-identity scale adjustment) loses the
+        // marker.
+        witness->dst != draw.dst || !full.contains(draw.src) ||
+        draw.src != SkRect::Make(crop) || draw.dst.isEmpty() ||
+        draw.dst != SkRect::Make(dst) || (!half && crop.size() != dst.size()) ||
+        ((half || draw.src != full) &&
+         draw.constraint != SkCanvas::kStrict_SrcRectConstraint) ||
+        !flags.CanConvertToCorePaintFlags() || flags.getAlphaf() != 1 ||
+        flags.getBlendMode() != SkBlendMode::kSrcOver ||
+        flags.useDarkModeForImage() || flags.isDither() ||
+        (draw.sampling != SkSamplingOptions(SkFilterMode::kNearest) &&
+         draw.sampling != SkSamplingOptions(SkFilterMode::kLinear) &&
+         draw.sampling !=
+             SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear))) {
+      return false;
+    }
+    // Integer 1:1 has LOD zero. At 2:1 require strict: SkCanvas's
+    // clean_sampling_for_constraint uses the filter without mipmaps.
+    const auto source =
+        SkImageInfo::Make(image.width(), image.height(), kRGBA_8888_SkColorType,
+                          kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
+    const auto target = source.makeDimensions(dst.size());
+    if (source.computeMinByteSize() >
+            kStaticDrawBytes - display_decode_bytes_ ||
+        target.computeMinByteSize() > kStaticDrawBytes - static_draw_bytes_) {
+      return false;
+    }
+    display_decode_bytes_ += source.computeMinByteSize();
+    std::vector<uint8_t> decoded(source.computeMinByteSize());
+    SkPixmap pixels(source, decoded.data(), source.minRowBytes()), subset;
+    const auto index = op_count_ + ops_.size();
+    if (!image.Decode(pixels, 0, cc::AuxImage::kDefault,
+                      cc::PaintImage::kDefaultGeneratorClientId) ||
+        !pixels.computeIsOpaque() || !pixels.extractSubset(&subset, crop) ||
+        !PackRendition(subset, target, SkSamplingOptions(draw.sampling.filter),
+                       draw.dst, 1)) {
+      return false;
+    }
+    draws_.push_back(mojom::DisplayDraw::New(
+        index, witness->request, witness->bytes, witness->frame.content_id(),
+        image.width(), image.height(), crop.x(), crop.y(), crop.width(),
+        crop.height()));
+    return true;
   }
 
   template <typename Draw>
@@ -915,8 +1006,8 @@ class Encoder {
     const auto* source_image = &image;
     if (image.is_read_back_disallowed()) {
       const auto& hint = image.gallium_hint;
-      if (hint && !hint->revoked.IsSet() && generator && is_static &&
-          !mask_depth_ && !image.is_multipart() &&
+      if (hint && hint->image && !hint->revoked.IsSet() && generator &&
+          is_static && !mask_depth_ && !image.is_multipart() &&
           image.completion_state() == cc::PaintImage::CompletionState::kDone &&
           !hint->image.is_read_back_disallowed() &&
           !hint->image.IsTextureBacked() &&
@@ -1922,7 +2013,8 @@ class Encoder {
       }
       case kDrawImageRect: {
         const auto& draw = static_cast<const cc::DrawImageRectOp&>(op);
-        return Image(draw, draw.src, draw.dst, draw.constraint);
+        return Display(draw) ||
+               Image(draw, draw.src, draw.dst, draw.constraint);
       }
       case kDrawImage: {
         const auto& draw = static_cast<const cc::DrawImageOp&>(op);
@@ -1941,6 +2033,9 @@ class Encoder {
   }
 
   const std::optional<gfx::Rect> test_footprint_;
+  base::UnguessableToken document_;
+  std::vector<mojom::DisplayDrawPtr> draws_;
+  size_t display_decode_bytes_ = 0;
   base::ListValue order_;
   base::DictValue layers_;
   std::map<std::string, std::string> assets_;
@@ -1982,7 +2077,7 @@ std::string EncodeWithFallback(Commit& commit) {
     // commands and reserve the full worst-case envelope (one mover).
     auto json = Encoder().Encode(commit);
     mover.visible = visible;
-    if (json.size() <= kMaxSnapshotBytes - 512) {
+    if (commit.draws.empty() && json.size() <= kMaxSnapshotBytes - 512) {
       auto state = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC, 12);
       if (state && ValidatePaint(*state, json.size(), false) &&
           ScrollPaint(*state, *commit.band)) {
@@ -2066,7 +2161,7 @@ void EncodeLatest() {
     auto band = commit.band.value_or(ScrollBand{});
     stamp = mojom::PaintStamp::New(
         commit.paint.document, commit.paint.generation, commit.fence, band.y,
-        band.max, band.lo, band.hi, band.mover);
+        band.max, band.lo, band.hi, band.mover, std::move(commit.draws));
   }
   queue.sink->Snapshot(commit.surface, commit.number, json, commit.slots,
                        commit.video_layer, commit.player, std::move(stamp),

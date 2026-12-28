@@ -7,6 +7,7 @@
 #include <optional>
 
 #include "base/containers/adapters.h"
+#include "cc/trees/layer_tree_export.h"
 #include "third_party/blink/renderer/core/animation/element_animations.h"
 #include "third_party/blink/renderer/core/css/background_color_paint_image_generator.h"
 #include "third_party/blink/renderer/core/dom/document.h"
@@ -20,6 +21,7 @@
 #include "third_party/blink/renderer/core/paint/box_background_paint_context.h"
 #include "third_party/blink/renderer/core/paint/box_border_painter.h"
 #include "third_party/blink/renderer/core/paint/contoured_border_geometry.h"
+#include "third_party/blink/renderer/core/paint/image_painter.h"
 #include "third_party/blink/renderer/core/paint/nine_piece_image_painter.h"
 #include "third_party/blink/renderer/core/paint/paint_auto_dark_mode.h"
 #include "third_party/blink/renderer/core/paint/paint_info.h"
@@ -1138,6 +1140,20 @@ inline bool PaintFastBottomLayer(const Document& document,
           node, info.image ? info.image->CachedImage() : nullptr,
           style.ImageAnimation());
 
+  const auto& background = style.BackgroundLayers();
+  if (cc::GetLayerTreeExport() && node && node->GetLayoutObject() &&
+      &node->GetLayoutObject()->Style() == &style && !background.Next() &&
+      background.GetImage() == info.image && !style.HasMask() &&
+      background.Repeat().x == EFillRepeat::kNoRepeatFill &&
+      background.Repeat().y == EFillRepeat::kNoRepeatFill &&
+      !info.is_rounded_fill && composite_op == SkBlendMode::kSrcOver &&
+      !info.image->IsCorsSameOrigin()) {
+    image_animation.gallium_hint =
+        base::MakeRefCounted<cc::GalliumImageHint>(cc::PaintImage());
+    ImagePainter::ObserveBackground(*node, context, *info.image, *image,
+                                    src_rect, image_border.Rect(),
+                                    *image_animation.gallium_hint);
+  }
   context.DrawImageRRect(
       *image, Image::kSyncDecode, image_auto_dark_mode,
       ComputeReportPaintTiming(paint_timing_layout_object, *image, *info.image,
