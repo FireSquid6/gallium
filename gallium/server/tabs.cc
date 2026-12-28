@@ -41,6 +41,7 @@
 #include "gallium/protocol/session.h"
 #include "gallium/server/compose.h"
 #include "gallium/server/files.h"
+#include "gallium/server/image_grants.h"
 #include "gallium/server/input.h"
 #include "gallium/server/inspector.h"
 #include "headless/lib/browser/headless_browser_context_impl.h"
@@ -513,6 +514,7 @@ void Tab::ResetPermission() {
 }
 
 void Session::ShowList(const Client& client) {
+  client->RevokeRender();
   client->view = 0;
   Directory().Remember(client->reconnect_id, client->generation, 0);
   auto state = base::WriteJson(base::DictValue()
@@ -536,6 +538,7 @@ void Session::ShowList(const Client& client) {
 void Destroyed(const Client& client) {
   base::AutoLock lock(client->lock);
   client->pending = {};
+  client->live.reset();
   client->pending.destroyed = true;
   client->pending.state = R"({"kind":"sessionDestroyed"})";
   client->Wake();
@@ -748,12 +751,18 @@ void Tab::Render(const Client& client, bool reset) {
   }
   pending.reset |= reset || (latest_ && latest_->state.contains("error"));
   pending.scroll = controller.lock() == client ? grant_ : std::nullopt;
-  pending.frame = latest_;
-  pending.commit = reset ? g_sequence : commit_;
+  client->live =
+      latest_
+          ? ImagePublication::Publish(
+                latest_, view, controller.lock() == client ? claim : 0,
+                reset ? g_sequence : commit_, reset ? nullptr : client->live)
+          : nullptr;
+  pending.render = client->live;
   client->Wake();
 }
 
 void Tab::Select(const Client& client, bool claim_if_free) {
+  client->RevokeRender();
   client->selecting = true;
   if (claim_if_free && controller.expired()) {
     controller = client;
@@ -1140,8 +1149,10 @@ void Tab::Update(std::shared_ptr<const Frame> frame,
       owner->view == view && !owner->closed &&
       Directory().Current(owner->reconnect_id, owner->generation) &&
       Live(root_) == web_contents()->GetPrimaryMainFrame();
+  const bool images_changed = latest_ && latest_->images != frame->images;
   const bool frame_changed =
-      !fence_.tag && (!latest_ || latest_->state != frame->state);
+      !fence_.tag &&
+      (!latest_ || latest_->state != frame->state || images_changed);
   const bool compatible =
       eligible &&
       (!grant_ ||
@@ -1151,6 +1162,9 @@ void Tab::Update(std::shared_ptr<const Frame> frame,
   const auto result = drains_.Publish(fence_, candidate ? candidate->fence : 0,
                                       compatible, consumed_);
   if (result == Result::kHold) {
+    if (images_changed) {
+      CancelInput();
+    }
     return;
   }
   const bool settled = result == Result::kAck;
@@ -1335,6 +1349,11 @@ void Tab::DidFinishNavigation(content::NavigationHandle* navigation) {
   }
   if (navigation->HasCommitted() && !navigation->IsSameDocument() &&
       navigation->GetRenderFrameHost()->IsActive()) {
+    for (const auto& client : session_->clients) {
+      if (client->view == view) {
+        client->RevokeRender();
+      }
+    }
     generation_ = 0;
     if (navigation->IsInPrimaryMainFrame()) {
       if (fence_.tag) {
@@ -1488,6 +1507,12 @@ Attachment::Attachment(const SessionServer& server)
       event(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)),
       view(server.resume_view()) {}
 Attachment::~Attachment() = default;
+void Attachment::RevokeRender() {
+  base::AutoLock guard(lock);
+  live.reset();
+  pending.render.reset();
+  pending.reset = true;
+}
 void Attachment::Wake() {
   if (HANDLE_EINTR(eventfd_write(event.get(), 1)) < 0 && errno != EAGAIN) {
     PLOG(ERROR) << "gallium notify";
@@ -1628,6 +1653,7 @@ void Dispatch(Client client, base::DictValue command) {
         !tab.CurrentLease(client, command.FindInt("epoch").value_or(0))) {
       return;
     }
+    client->RevokeRender();
     client->selecting = true;
     if (tab.controller.lock() == client) {
       tab.CancelInput();
@@ -1640,11 +1666,20 @@ void Dispatch(Client client, base::DictValue command) {
   }
   auto owner = tab.controller.lock();
   if (*op == "takeover" && owner != client) {
+    const bool observing = owner && owner->view == tab.view;
+    if (observing) {
+      owner->RevokeRender();
+      owner->selecting = true;
+    }
     if (owner) {
       tab.Release(owner);
     }
     tab.Select(client);
     session.Notify();
+    if (observing) {
+      owner->selecting = false;
+      tab.Render(owner, true);
+    }
     return;
   }
   if (owner != client || command.FindInt("claim") != tab.claim) {
@@ -1669,6 +1704,11 @@ void Dispatch(Client client, base::DictValue command) {
     tab.CancelInput();
   }
   if (*op == "resize" && ValidViewport(command)) {
+    for (const auto& attached : session.clients) {
+      if (attached->view == tab.view) {
+        attached->RevokeRender();
+      }
+    }
     Page::From(contents)->SetBounds(
         gfx::Rect(*command.FindInt("width"), *command.FindInt("height")));
     // No Viz frame metadata will acknowledge the previous resize.
@@ -1676,6 +1716,11 @@ void Dispatch(Client client, base::DictValue command) {
         contents->GetPrimaryMainFrame()->GetRenderWidgetHost())
         ->SynchronizeVisualPropertiesIgnoringPendingAck();
     tab.Refresh();
+    for (const auto& attached : session.clients) {
+      if (attached->view == tab.view) {
+        tab.Render(attached, true);
+      }
+    }
   } else if (*op == "closeTab") {
     Page::From(contents)->Close();
   } else if (*op == "navigate") {
@@ -1760,7 +1805,7 @@ int PublishAudio(content::ChildProcessId process,
 
 void Publish(content::ChildProcessId process,
              const viz::LocalSurfaceId& surface,
-             std::shared_ptr<const Frame> frame,
+             std::shared_ptr<Frame> frame,
              const base::flat_map<int, viz::SurfaceId>& slots,
              size_t bytes,
              int video_layer,
@@ -1814,6 +1859,8 @@ void Publish(content::ChildProcessId process,
       band = proposed;
     }
   }
+  frame->PinImages({Current(match), match->GetFrameToken().value(),
+                    match->GetDocumentToken().value()});
   owner->Receive(
       match, {match->GetDocumentToken(), Current(match), std::move(frame),
               slots, bytes, video_layer, band, stamp ? stamp->generation : 0,

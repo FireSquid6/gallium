@@ -12,6 +12,7 @@
 #include "crypto/hash.h"
 #include "gallium/client/snapshot.h"
 #include "gallium/protocol/session.h"
+#include "gallium/server/image_grants.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace gallium {
@@ -312,6 +313,147 @@ class ComposeTest : public testing::Test {
         ->state.contains("error");
   }
 };
+
+std::string AddStatic(Frame& frame, const viz::SurfaceId& surface) {
+  auto id = AddAsset(
+      frame, base::ListValue().Append("static").Append(128).Append(128).Append(
+                 base::Base64Encode(std::string(128 * 128 * 4, 'a'))));
+  frame.state.FindListByDottedPath("layers.1.ops")
+      ->Append(base::ListValue()
+                   .Append("image")
+                   .Append(0)
+                   .Append(0)
+                   .Append(1)
+                   .Append(1)
+                   .Append(id)
+                   .Append(0)
+                   .Append(0)
+                   .Append(128)
+                   .Append(128)
+                   .Append(1)
+                   .Append(0)
+                   .Append(true)
+                   .Append(false));
+  EXPECT_TRUE(ValidCapture(frame.state, 0));
+  frame.PinImages({surface, base::UnguessableToken::Create(),
+                   base::UnguessableToken::Create()});
+  return id;
+}
+
+TEST_F(ComposeTest, EqualBodiesKeepOnlyFinalApprovedSources) {
+  Frame sibling = Example();
+  const auto id = AddStatic(child, surface);
+  ASSERT_EQ(id, AddStatic(sibling, leaf));
+  auto* layers = root.state.FindDict("layers");
+  layers->Set("2", layers->FindDict("1")->Clone().Set("id", 2));
+  root.state.FindList("order")->Insert(root.state.FindList("order")->begin(),
+                                       base::Value(2));
+  root.PinImages({main, token, token});
+  auto compose = [&] {
+    return Compose(main, root, {{1, surface}, {2, leaf}},
+                   {{surface, {main, &child, {}, 40, 30}},
+                    {leaf, {main, &sibling, {}, 40, 30}}});
+  };
+  auto both = compose();
+  ASSERT_EQ(both->images.size(), 1u);
+  EXPECT_EQ(both->images.at(id), (ImageSources{{root.origin, child.origin},
+                                               {root.origin, sibling.origin}}));
+  auto prior = ImagePublication::Publish(both, 1, 1, 1, nullptr);
+  child.state.FindListByDottedPath("layers.1.ops")
+      ->Append(base::ListValue()
+                   .Append("budget-image")
+                   .Append(0)
+                   .Append(0)
+                   .Append(1)
+                   .Append(1));
+  auto omitted = compose();
+  ASSERT_EQ(omitted->images.size(), 1u);
+  EXPECT_EQ(omitted->images.at(id),
+            (ImageSources{{root.origin, sibling.origin}}));
+  auto next = ImagePublication::Publish(omitted, 1, 1, 2, prior);
+  EXPECT_NE(next->sources.at(id), prior->sources.at(id));
+  sibling.origin.surface = surface;
+  EXPECT_TRUE(compose()->state.contains("error"));
+}
+
+TEST_F(ComposeTest, StaticGrantRequiresSuccessfulCurrentHandoff) {
+  const auto id = AddStatic(child, surface);
+  auto frame = std::make_shared<Frame>(std::move(child));
+  auto first = ImagePublication::Publish(frame, 1, 2, 10, nullptr);
+  auto live = first;
+  auto current = [&](const ImagePublication::Ptr& candidate) {
+    return candidate == live;
+  };
+  int writes = 0;
+  auto write = [&](std::string_view) {
+    ++writes;
+    return true;
+  };
+  auto fail = [](std::string_view) { return false; };
+  using Result = ImageGrants::Result;
+  ImageGrants grants;
+  EXPECT_EQ(grants.SendImages(current, write), Result::kCancelled);
+  EXPECT_EQ(grants.Introduce(first, true, "paint", current, fail),
+            Result::kFailed);
+  EXPECT_FALSE(grants.sent);
+  EXPECT_EQ(grants.Introduce(first, true, "paint", current,
+                             [&](std::string_view) {
+                               live.reset();
+                               return true;
+                             }),
+            Result::kCancelled);
+  EXPECT_FALSE(grants.sent);
+  EXPECT_EQ(grants.Introduce(first, true, "paint", current, write),
+            Result::kCancelled);
+  EXPECT_EQ(writes, 0);
+  live = first;
+  ASSERT_EQ(grants.Introduce(first, true, "paint", current, write),
+            Result::kSent);
+  EXPECT_EQ(grants.SendImages(current, fail), Result::kFailed);
+  EXPECT_EQ(grants.offsets.at(id), 0u);
+  auto forged = grants;
+  forged.offsets.emplace("unlisted", 0);
+  forged.offsets.erase(id);
+  EXPECT_EQ(forged.SendImages(current, write), Result::kFailed);
+  EXPECT_EQ(writes, 1);
+  ASSERT_EQ(grants.SendImages(current, write), Result::kSent);
+  EXPECT_EQ(grants.offsets.at(id), kImageChunkBytes);
+  live = ImagePublication::Publish(frame, 1, 2, 11, first);
+  ASSERT_EQ(grants.Introduce(live, false, "delta", current, write),
+            Result::kSent);
+  EXPECT_EQ(grants.generation, 10);
+  EXPECT_EQ(grants.offsets.at(id), kImageChunkBytes);
+  const auto delta = live;
+  auto removed = ImagePublication::Publish(Waiting(), 1, 2, 12, delta);
+  auto navigated = std::make_shared<Frame>(Example());
+  ASSERT_EQ(AddStatic(*navigated, surface), id);
+  for (auto replacement :
+       {ImagePublication::Publish(frame, 1, 2, 13,
+                                  nullptr),  // other socket/reset
+        ImagePublication::Publish(frame, 2, 2, 13, delta),
+        ImagePublication::Publish(frame, 1, 0, 13, delta),
+        ImagePublication::Publish(frame, 1, 3, 13, delta),
+        ImagePublication::Publish(frame, 1, 2, 13, removed),
+        ImagePublication::Publish(navigated, 1, 2, 13, delta)}) {
+    live = replacement;
+    EXPECT_EQ(grants.SendImages(current, write), Result::kCancelled);
+    EXPECT_FALSE(grants.CanContinue(*live));
+  }
+  EXPECT_EQ(writes, 3);
+  ASSERT_EQ(grants.Introduce(live, true, "reset", current, write),
+            Result::kSent);
+  EXPECT_EQ(grants.generation, 13);
+  EXPECT_EQ(grants.offsets.at(id), 0u);
+  EXPECT_EQ(grants.SendImages(
+                current,
+                [&](std::string_view) {
+                  live.reset();  // disconnect during the non-recallable write
+                  return true;
+                }),
+            Result::kSent);
+  EXPECT_EQ(grants.SendImages(current, write), Result::kCancelled);
+  EXPECT_EQ(writes, 4);
+}
 
 TEST_F(ComposeTest, ScrollStampRejectsStaleWidgetAndReusedSurface) {
   const auto document = base::UnguessableToken::Create();

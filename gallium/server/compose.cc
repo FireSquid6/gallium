@@ -111,6 +111,7 @@ struct Composition {
   raw_ref<const std::map<viz::SurfaceId, ChildFrame>> children;
   raw_ref<Dict> assets;
   std::set<viz::SurfaceId> used;
+  ImageRefs images = {};
   InputSlots approved = {};
   size_t layers = 0;
   std::set<viz::SurfaceId> unavailable = {};
@@ -118,7 +119,8 @@ struct Composition {
   bool Fill(Dict& state,
             const viz::SurfaceId& parent,
             const base::flat_map<int, viz::SurfaceId>& slots,
-            int depth) {
+            ImageChain chain) {
+    const size_t depth = chain.size() - 1;
     if (slots.size() > 128 || (depth == kMaxFrameHops && !slots.empty()) ||
         (layers += state.FindList("order")->size()) > 129) {
       return false;
@@ -145,12 +147,19 @@ struct Composition {
         }
         continue;
       }
-      if (!ValidCapture(child.frame->state, 0)) {
+      if (!ValidCapture(child.frame->state, 0) ||
+          (child.frame->origin.surface.is_valid() &&
+           child.frame->origin.surface != surface)) {
         return false;
       }
       auto nested = child.frame->state.Clone();
       bool omit = false;
-      if (!Fill(nested, surface, child.slots, depth + 1) ||
+      auto embedded = chain;
+      embedded.push_back(child.frame->origin);
+      for (const auto& [hash, sources] : child.frame->images) {
+        images[hash].push_back(embedded);
+      }
+      if (!Fill(nested, surface, child.slots, std::move(embedded)) ||
           !AppendChild(*slot, nested, omit)) {
         return false;
       }
@@ -391,10 +400,33 @@ bool ValidCapture(const Dict& state, size_t bytes) {
   return ValidatePaint(state, bytes, /*composed=*/false);
 }
 
-std::shared_ptr<const Frame> ParseCapture(int source,
-                                          std::string_view json,
-                                          size_t slots,
-                                          int& video_layer) {
+void Frame::PinImages(ImageOrigin source_frame) {
+  origin = source_frame;
+  images.clear();
+  if (state.contains("error")) {
+    return;
+  }
+  // Full validated paint, before any composition, suffix reuse or hash merge.
+  for (const auto& layer : *state.FindList("order")) {
+    const auto* entry = state.FindDict("layers")->FindDict(
+        base::NumberToString(layer.GetInt()));
+    for (const auto& item : *entry->FindList("ops")) {
+      const auto& op = item.GetList();
+      if (op[0] != "image") {
+        continue;
+      }
+      const auto& id = op[5].GetString();
+      if ((*state.FindDict("assets")->FindList(id))[0] == "static") {
+        images.try_emplace(id, ImageSources{{origin}});
+      }
+    }
+  }
+}
+
+std::shared_ptr<Frame> ParseCapture(int source,
+                                    std::string_view json,
+                                    size_t slots,
+                                    int& video_layer) {
   if (source < 0 || json.empty() || json.size() > kCaptureLimit ||
       slots > 128) {
     return nullptr;
@@ -415,7 +447,7 @@ std::shared_ptr<const Frame> ParseCapture(int source,
   return std::make_shared<Frame>(source, std::move(*state));
 }
 
-std::shared_ptr<const Frame> Unsupported() {
+std::shared_ptr<Frame> Unsupported() {
   return std::make_shared<Frame>(0, Dict().Set("error", "unsupported"));
 }
 
@@ -432,7 +464,8 @@ std::shared_ptr<const Frame> Compose(
   if (approved) {
     approved->clear();
   }
-  if (!root_surface.is_valid() || !ValidCapture(root.state, 0)) {
+  if (!root_surface.is_valid() || !ValidCapture(root.state, 0) ||
+      (root.origin.surface.is_valid() && root.origin.surface != root_surface)) {
     return Unsupported();
   }
   std::set<viz::SurfaceId> omit;
@@ -441,7 +474,8 @@ std::shared_ptr<const Frame> Compose(
     Composition composition{
         raw_ref(children), raw_ref(*state.FindDict("assets")), {root_surface}};
     composition.unavailable = omit;
-    if (!composition.Fill(state, root_surface, slots, 0)) {
+    composition.images = root.images;
+    if (!composition.Fill(state, root_surface, slots, {root.origin})) {
       return Unsupported();
     }
     auto json = base::WriteJson(state);
@@ -457,7 +491,8 @@ std::shared_ptr<const Frame> Compose(
     if (approved) {
       *approved = std::move(composition.approved);
     }
-    return std::make_shared<Frame>(root.source, std::move(state));
+    return std::make_shared<Frame>(root.source, std::move(state), false,
+                                   root.origin, std::move(composition.images));
   }
 }
 }  // namespace gallium

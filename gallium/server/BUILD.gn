@@ -86,6 +86,8 @@ test("gallium_server_unittests") {
     "compose.h",
     "compose_unittest.cc",
     "export_unittest.cc",
+    "image_grants.cc",
+    "image_grants.h",
   ]
   deps = [
     ":export",
@@ -136,6 +138,8 @@ executable("gallium_server") {
     "extension_system.h",
     "files.cc",
     "files.h",
+    "image_grants.cc",
+    "image_grants.h",
     "input.cc",
     "input.h",
     "inspector.cc",

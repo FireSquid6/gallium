@@ -62,6 +62,7 @@
 #include "gallium/server/export.h"
 #include "gallium/server/export.mojom.h"
 #include "gallium/server/extension_browser_client.h"
+#include "gallium/server/image_grants.h"
 #include "headless/lib/browser/headless_browser_context_impl.h"
 #include "headless/lib/browser/headless_browser_impl.h"
 #include "headless/lib/browser/headless_content_browser_client.h"
@@ -112,44 +113,6 @@ class SocketStream final : public SessionStream {
   const int fd_;
 };
 
-// Per attachment. Only offsets survive a delta; bytes always come from the
-// current frame. One credit bounds queued image data even behind an SSH pipe.
-using Transfers = std::map<std::string, size_t>;
-
-bool SendImages(SessionServer& server,
-                const Frame& frame,
-                int commit,
-                int view,
-                Transfers& transfers) {
-  base::DictValue chunks;
-  size_t remaining = kImageChunkBytes;
-  while (remaining && !transfers.empty() && chunks.size() < 128) {
-    auto& [id, offset] = *transfers.begin();
-    const auto* asset = frame.state.FindDict("assets")->FindList(id);
-    if (!asset || asset->size() != 4 || (*asset)[0] != "static" ||
-        !(*asset)[3].is_string()) {
-      return false;
-    }
-    const auto& data = (*asset)[3].GetString();
-    if (offset >= data.size()) {
-      return false;
-    }
-    size_t count = std::min(remaining, data.size() - offset);
-    chunks.Set(id, data.substr(offset, count));
-    offset += count;
-    remaining -= count;
-    if (offset == data.size()) {
-      transfers.erase(transfers.begin());
-    }
-  }
-  auto json = base::WriteJson(base::DictValue()
-                                  .Set("kind", "images")
-                                  .Set("view", view)
-                                  .Set("commit", commit)
-                                  .Set("chunks", std::move(chunks)));
-  return json && server.SendSnapshot(*json);
-}
-
 // Visibility culling can add or remove leading lines without changing the
 // remaining layer-local commands. Compare only already composed, live paint.
 void SetPaint(base::DictValue& change,
@@ -181,7 +144,6 @@ std::string Update(const Frame& frame,
                    const Frame* previous,
                    int base_id,
                    int view,
-                   Transfers& transfers,
                    int video_layer = 0,
                    std::optional<ScrollGrant> grant = std::nullopt) {
   base::DictValue message;
@@ -231,8 +193,6 @@ std::string Update(const Frame& frame,
   }
   base::DictValue assets;
   const auto& live = *state.FindDict("assets");
-  std::erase_if(transfers,
-                [&](const auto& item) { return !live.contains(item.first); });
   for (auto [key, value] : live) {
     if (previous && old.FindDict("assets")->contains(key)) {
       continue;
@@ -243,7 +203,8 @@ std::string Update(const Frame& frame,
       return {};
     }
     if ((*asset)[0] == "static") {
-      if (key.size() != 64 || asset->size() != 4 || !(*asset)[3].is_string()) {
+      if (!frame.images.contains(key) || key.size() != 64 ||
+          asset->size() != 4 || !(*asset)[3].is_string()) {
         return {};
       }
       int width = (*asset)[1].GetIfInt().value_or(0);
@@ -255,7 +216,6 @@ std::string Update(const Frame& frame,
       }
       assets.Set(key, base::ListValue().Append("pending").Append(width).Append(
                           height));
-      transfers.emplace(key, 0);
     } else {
       assets.Set(key, value.Clone());
     }
@@ -281,21 +241,32 @@ void Stream(int socket, SessionServer& server) {
   int base_id = 0;
   int view = 0;
   int video_layer = 0;
-  Transfers transfers;
+  ImageGrants images;
+  using Result = ImageGrants::Result;
+  auto current = [&](const ImagePublication::Ptr& render) {
+    if (client->closed ||
+        !Directory().Current(client->reconnect_id, client->generation)) {
+      return false;
+    }
+    base::AutoLock lock(client->lock);
+    return render && render == client->live;
+  };
+  auto write = [&](std::string_view json) { return server.SendSnapshot(json); };
   int in_flight_view = 0;
   std::deque<int> audio_views;
   std::deque<SentGrant> baselines;
   size_t audio_dropped = 0;
   auto send_images = [&] {
-    if (in_flight_view || transfers.empty()) {
-      return true;
+    const auto result = images.SendImages(current, write);
+    if (result == Result::kSent) {
+      in_flight_view = view;
     }
-    in_flight_view = view;
-    return SendImages(server, *previous, base_id, view, transfers);
+    return result != Result::kFailed;
   };
   while (!client->closed) {
-    const bool ready = !in_flight_view && !transfers.empty();
-    if (HANDLE_EINTR(poll(fds, 2, ready ? 0 : -1)) < 0) {
+    const bool ready = !in_flight_view && !images.offsets.empty();
+    const int timeout = ready && current(images.sent) ? 0 : -1;
+    if (HANDLE_EINTR(poll(fds, 2, timeout)) < 0) {
       break;
     }
     if (fds[0].revents) {
@@ -372,14 +343,15 @@ void Stream(int socket, SessionServer& server) {
     if (next.destroyed) {
       break;
     }
+    auto frame = next.render ? next.render->frame : nullptr;
     if (next.reset || next.view != view ||
-        (previous && next.frame &&
-         (previous->state.FindInt("width") !=
-              next.frame->state.FindInt("width") ||
+        (previous && frame &&
+         (!images.CanContinue(*next.render) ||
+          previous->state.FindInt("width") != frame->state.FindInt("width") ||
           previous->state.FindInt("height") !=
-              next.frame->state.FindInt("height")))) {
+              frame->state.FindInt("height")))) {
       previous.reset();
-      transfers.clear();
+      images = {};
       base_id = 0;
     }
     if (!next.audio.empty()) {
@@ -388,7 +360,7 @@ void Stream(int socket, SessionServer& server) {
       // Reserve the fifth slot for a stop even under PCM backpressure.
       if (!previous || next.view != view || client->closed ||
           next.video_layer != video_layer ||
-          (next.frame && next.frame->state.contains("error")) ||
+          (frame && frame->state.contains("error")) ||
           audio_views.size() >= (next.audio_stop ? 5u : 4u) ||
           (!next.audio_stop && age > base::Milliseconds(100))) {
         ++audio_dropped;
@@ -399,40 +371,45 @@ void Stream(int socket, SessionServer& server) {
         audio_views.push_back(view);
       }
     }
-    if (!next.frame) {
+    if (!frame) {
       continue;
     }
-    auto json = Update(*next.frame, next.commit, previous.get(), base_id,
-                       next.view, transfers, next.video_layer, next.scroll);
+    const int commit = next.render->commit;
+    auto json = Update(*frame, commit, previous.get(), base_id, next.view,
+                       next.video_layer, next.scroll);
     if (previous && json.size() > kMaxSnapshotBytes) {
-      transfers.clear();
       base_id = 0;
-      json = Update(*next.frame, next.commit, nullptr, 0, next.view, transfers,
-                    next.video_layer, next.scroll);
+      json = Update(*frame, commit, nullptr, 0, next.view, next.video_layer,
+                    next.scroll);
     }
     if (json.empty() || json.size() > kMaxSnapshotBytes) {
-      next.frame = Unsupported();
-      json = Update(*next.frame, next.commit, nullptr, 0, next.view, transfers);
+      frame = Unsupported();
+      json = Update(*frame, commit, nullptr, 0, next.view);
     }
-    if (!server.SendSnapshot(json)) {
+    const bool error = frame->state.contains("error");
+    auto result = Result::kCancelled;
+    if (!error) {
+      result = images.Introduce(next.render, !base_id, json, current, write);
+    } else if (current(next.render) && !write(json)) {
       break;
     }
-    RememberGrant(
-        baselines, next.view, next.commit,
-        next.frame->state.contains("error") ? std::nullopt : next.scroll);
-    LOG(INFO) << "gallium wire commit=" << next.commit << " base=" << base_id
+    if (result == Result::kFailed) {
+      break;
+    }
+    RememberGrant(baselines, next.view, commit,
+                  result == Result::kSent ? next.scroll : std::nullopt);
+    LOG(INFO) << "gallium wire commit=" << commit << " base=" << base_id
               << " updates=" << updates << " bytes=" << json.size()
-              << " error=" << next.frame->state.contains("error")
-              << " view=" << next.view;
-    if (next.frame->state.contains("error")) {
+              << " error=" << error << " view=" << next.view;
+    if (result == Result::kCancelled) {
       previous.reset();
-      transfers.clear();
+      images = {};
       base_id = 0;
     } else {
       view = next.view;
       video_layer = next.video_layer;
-      previous = std::move(next.frame);
-      base_id = next.commit;
+      previous = std::move(frame);
+      base_id = commit;
       // Continuous paint must not starve a still-referenced image.
       if (ready && !send_images()) {
         break;

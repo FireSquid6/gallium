@@ -29,6 +29,7 @@ class HeadlessBrowserContext;
 
 namespace gallium {
 struct Frame;
+struct ImagePublication;
 
 struct Outbox {
   int view = 0;
@@ -43,8 +44,7 @@ struct Outbox {
   std::string audio;
   int64_t audio_ticks = 0;
   bool audio_stop = false;
-  std::shared_ptr<const Frame> frame;
-  int commit = 0;
+  std::shared_ptr<const ImagePublication> render;
   std::optional<ScrollGrant> scroll;
 };
 
@@ -64,6 +64,8 @@ struct Attachment {
   std::atomic<int> inspection_ticket{0};
   base::Lock lock;
   Outbox pending GUARDED_BY(lock);
+  std::shared_ptr<const ImagePublication> live GUARDED_BY(lock);
+  void RevokeRender();
 
   // UI sequence only.
   int view = 0;
@@ -81,7 +83,7 @@ void Dispatch(std::shared_ptr<Attachment> client, base::DictValue command);
 void Detach(std::shared_ptr<Attachment> client);
 void Publish(content::ChildProcessId process,
              const viz::LocalSurfaceId& surface,
-             std::shared_ptr<const Frame> frame,
+             std::shared_ptr<Frame> frame,
              const base::flat_map<int, viz::SurfaceId>& slots,
              size_t bytes,
              int video_layer = 0,

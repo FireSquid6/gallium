@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <string_view>
+#include <vector>
 
 #include "base/containers/flat_map.h"
 #include "base/memory/raw_ptr.h"
@@ -19,11 +20,24 @@
 #include "ui/gfx/geometry/point_f.h"
 
 namespace gallium {
+// Browser-only identities. A chain ends at the capture that drew the body.
+struct ImageOrigin {
+  viz::SurfaceId surface;
+  base::UnguessableToken host, document;
+  bool operator==(const ImageOrigin&) const = default;
+};
+using ImageChain = std::vector<ImageOrigin>;
+using ImageSources = std::vector<ImageChain>;
+using ImageRefs = std::map<std::string, ImageSources>;
+
 struct Frame {
   int source;
   base::DictValue state;
   // Only the encoder's exact unsupported response, never a validation failure.
   bool explicitly_unsupported = false;
+  ImageOrigin origin = {};
+  ImageRefs images = {};
+  void PinImages(ImageOrigin source_frame);
 };
 
 // Wire baselines, not captures. A continuation can still refer to the
@@ -150,11 +164,11 @@ bool AllowsHit(const InputSlots& slots,
 
 bool ValidViewport(const base::DictValue& value);
 bool ValidCapture(const base::DictValue& state, size_t bytes);
-std::shared_ptr<const Frame> ParseCapture(int source,
-                                          std::string_view json,
-                                          size_t slots,
-                                          int& video_layer);
-std::shared_ptr<const Frame> Unsupported();
+std::shared_ptr<Frame> ParseCapture(int source,
+                                    std::string_view json,
+                                    size_t slots,
+                                    int& video_layer);
+std::shared_ptr<Frame> Unsupported();
 std::shared_ptr<const Frame> Waiting();
 std::shared_ptr<const Frame> Compose(
     const viz::SurfaceId& root_surface,
