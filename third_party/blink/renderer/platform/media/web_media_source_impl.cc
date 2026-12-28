@@ -73,6 +73,10 @@ std::unique_ptr<WebSourceBuffer> WebMediaSourceImpl::AddSourceBuffer(
   return nullptr;
 }
 
+void WebMediaSourceImpl::SetSegmentEligibility(bool first_window_attachment) {
+  demuxer_->SetSegmentEligibility(first_window_attachment);
+}
+
 double WebMediaSourceImpl::Duration() {
   return demuxer_->GetDuration();
 }

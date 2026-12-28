@@ -195,7 +195,11 @@ class MediaSource final : public EventTarget,
 
   void Trace(Visitor*) const override LOCKS_EXCLUDED(attachment_link_lock_);
 
+  void PoisonPresentation();
+
  private:
+  bool attached_before_ = false;
+  bool pristine_attachment_ = false;
   // Helpers used as bound callbacks with RunExclusively() or
   // RunUnlessElementGoneOrClosingUs() because they access underlying demuxer
   // resources owned by the main thread. Other methods without "_Locked" may

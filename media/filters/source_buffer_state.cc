@@ -22,6 +22,7 @@
 #include "media/base/video_codec_string_parsers.h"
 #include "media/filters/chunk_demuxer.h"
 #include "media/filters/frame_processor.h"
+#include "media/filters/segment_seal.h"
 #include "media/filters/source_buffer_stream.h"
 #include "media/media_buildflags.h"
 
@@ -205,7 +206,8 @@ bool SourceBufferState::AppendToParseBuffer(base::span<const uint8_t> data) {
 StreamParser::ParseStatus SourceBufferState::RunSegmentParserLoop(
     base::TimeDelta append_window_start,
     base::TimeDelta append_window_end,
-    base::TimeDelta* timestamp_offset) {
+    base::TimeDelta* timestamp_offset,
+    SegmentSeal* candidate) {
   DCHECK(!new_configs_possible_);
   new_configs_possible_ = true;
   DCHECK(timestamp_offset);
@@ -219,8 +221,10 @@ StreamParser::ParseStatus SourceBufferState::RunSegmentParserLoop(
 
   // TODO(wolenetz): Curry and pass a NewBuffersCB here bound with append window
   // and timestamp offset pointer. See http://crbug.com/351454.
+  candidate_during_parse_ = candidate;
   StreamParser::ParseStatus result =
       stream_parser_->Parse(StreamParser::kMaxPendingBytesPerParse);
+  candidate_during_parse_ = nullptr;
 
   if (result == StreamParser::ParseStatus::kFailed) {
     MEDIA_LOG(ERROR, media_log_)
@@ -594,6 +598,9 @@ void SourceBufferState::InitializeParser(
 }
 
 bool SourceBufferState::OnNewConfigs(std::unique_ptr<MediaTracks> tracks) {
+  if (candidate_during_parse_) {
+    candidate_during_parse_->Config(*tracks);
+  }
   DCHECK(tracks.get());
   DCHECK_GE(state_, PENDING_PARSER_CONFIG);
 
@@ -842,6 +849,9 @@ void SourceBufferState::SetStreamMemoryLimits() {
 }
 
 void SourceBufferState::OnNewMediaSegment() {
+  if (candidate_during_parse_) {
+    candidate_during_parse_->StartCluster();
+  }
   DVLOG(2) << "OnNewMediaSegment()";
   DCHECK_EQ(state_, PARSER_INITIALIZED);
   parsing_media_segment_ = true;
@@ -849,6 +859,9 @@ void SourceBufferState::OnNewMediaSegment() {
 }
 
 void SourceBufferState::OnEndOfMediaSegment() {
+  if (candidate_during_parse_) {
+    candidate_during_parse_->EndCluster();
+  }
   DVLOG(2) << "OnEndOfMediaSegment()";
   DCHECK_EQ(state_, PARSER_INITIALIZED);
   parsing_media_segment_ = false;
@@ -909,6 +922,9 @@ bool SourceBufferState::OnNewBuffers(
       predicted_timestamp_offset += min_end_timestamp;
   }
 
+  if (candidate_during_parse_) {
+    candidate_during_parse_->Observe(buffer_queue_map);
+  }
   if (!frame_processor_->ProcessFrames(
           buffer_queue_map, append_window_start_during_append_,
           append_window_end_during_append_, timestamp_offset_during_append_)) {
@@ -931,12 +947,18 @@ bool SourceBufferState::OnNewBuffers(
 void SourceBufferState::OnEncryptedMediaInitData(
     EmeInitDataType type,
     const std::vector<uint8_t>& init_data) {
+  if (candidate_during_parse_) {
+    candidate_during_parse_->Encrypted();
+  }
   encrypted_media_init_data_reported_ = true;
   encrypted_media_init_data_cb_.Run(type, init_data);
 }
 
 void SourceBufferState::OnSourceInitDone(
     const StreamParser::InitParameters& params) {
+  if (candidate_during_parse_) {
+    candidate_during_parse_->Initialized(params);
+  }
   // We've either yet-to-run |init_cb_| if pending init, or we've previously
   // run it if pending reinit.
   DCHECK((init_cb_ && state_ == PENDING_PARSER_INIT) ||

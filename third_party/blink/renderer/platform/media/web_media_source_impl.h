@@ -34,6 +34,7 @@ class WebMediaSourceImpl : public WebMediaSource {
   std::unique_ptr<WebSourceBuffer> AddSourceBuffer(
       std::unique_ptr<media::VideoDecoderConfig> video_config,
       AddStatus& out_status /* out */) override;
+  void SetSegmentEligibility(bool first_window_attachment) override;
   double Duration() override;
   void SetDuration(double duration) override;
   void MarkEndOfStream(EndOfStreamStatus status) override;

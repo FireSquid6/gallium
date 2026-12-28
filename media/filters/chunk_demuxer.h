@@ -33,6 +33,15 @@
 namespace media {
 
 class SourceBufferStream;
+class SegmentSeal;
+
+// Parser/retention evidence only. Not a playback epoch or export grant.
+struct SealedPresentation {
+  base::UnguessableToken attachment;
+  base::TimeDelta start;
+  base::TimeDelta end;
+  base::TimeDelta preroll;
+};
 
 class AudioDecoderConfig;
 class VideoDecoderConfig;
@@ -186,6 +195,7 @@ class MEDIA_EXPORT ChunkDemuxerStream : public DemuxerStream {
 
   StreamLiveness liveness_ GUARDED_BY(lock_);
 
+  friend class SegmentSeal;
   std::unique_ptr<SourceBufferStream> stream_ GUARDED_BY(lock_);
 
   const MediaTrack::Id media_track_id_;
@@ -241,6 +251,9 @@ class MEDIA_EXPORT ChunkDemuxer : public Demuxer {
   bool IsSeekable() const override;
   base::Time GetTimelineOffset() const override;
   std::vector<raw_ptr<DemuxerStream>> GetAllStreams() override;
+
+  void SetSegmentEligibility(bool first_window_attachment);
+  std::optional<SealedPresentation> GetSealedPresentation();
   base::TimeDelta GetStartTime() const override;
   int64_t GetMemoryUsage() const override;
   std::optional<container_names::MediaContainerName> GetContainerForMetrics()
@@ -599,6 +612,10 @@ class MEDIA_EXPORT ChunkDemuxer : public Demuxer {
 
   std::map<std::string, std::unique_ptr<SourceBufferState>> source_state_map_;
   SegmentHistory segment_history_ GUARDED_BY(lock_);
+  void PoisonPresentation() EXCLUSIVE_LOCKS_REQUIRED(lock_);
+  bool presentation_poisoned_ GUARDED_BY(lock_) = false;
+  std::unique_ptr<SegmentSeal> candidate_ GUARDED_BY(lock_);
+  std::optional<SealedPresentation> presentation_ GUARDED_BY(lock_);
 
   std::map<std::string, std::vector<raw_ptr<ChunkDemuxerStream>>>
       id_to_streams_map_;

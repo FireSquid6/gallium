@@ -92,6 +92,67 @@ length. This is historical evidence, not a live grant or parser seal.
   to red and the isolated null sink peaked at 5185. `tests`: 64/64 server
   tests passed. `cleanup`, `pair.log`: disposable resources removed.
 
+## Native presentation proof (still no export)
+
+`ChunkDemuxer::GetSealedPresentation()` returns an optional **snapshot**:
+attachment nonce (join the three original observations), half-open common
+coverage and required Opus preroll. It is neither a browser grant nor a
+post-seek decode epoch. Re-query the live demuxer; never cache a positive
+result across operations. Only the first same-window attachment with one
+segments-mode `video/webm` SourceBuffer can qualify. The parser must finish
+init and exactly two finite Clusters in three separately proven appends,
+within one minute of init, with successful EOS. A mismatch only disqualifies
+the proof. It does not replace or reject the normal MSE operation.
+
+* `media/filters/segment_seal.cc` limits proof work to one parser quantum
+  (128 KiB) per unit and 256 blocks per Cluster. It checks a deliberately
+  narrow WebM v4 mux layout with Chromium element headers, not a second
+  demuxer. The finite outer Segment may extend past the selected units.
+  SeekHead, Void and Tags are inert. No lacing, transforms, encryption,
+  additions or extra tracks. Only the final audio block may have padding;
+  it must fit one packet and agree with the rounded block duration.
+* Native configuration, start/buffer/end events, full queue consumption and
+  the retained single range of each track must all agree. The proof holds
+  bounded original buffer references and independent timing/key/padding
+  snapshots until EOS or failure. Comparing them **after** frame processing
+  catches drops, splices and retiming even when buffered ranges look right.
+  Reopen, alternate append paths, mutation, potential GC and teardown spend
+  eligibility permanently. There is no retry on the same attachment.
+* Shown VP8 at fixed dimensions up to 1920×1080, constant integral-ms frame
+  duration, `Vp8Parser` key at each Cluster start, no other keys. Mono Opus
+  at 48 kHz, one 20 ms frame per packet, matching OpusHead and sample-exact
+  pre-skip below one packet, 80 ms preroll. The 1 ms mux grid allows at most
+  one tick of track start skew and a single 0→21 ms origin rounding step;
+  otherwise adjacent timestamps must be exact. Audio coverage counts samples
+  after delay and padding, not the MSE duration. End skew is at most one
+  packet. The remux gives `[0, 1.9935)` and `[2.001, 4)` seconds. For a seek
+  require the full 80 ms lookback inside coverage, plus a separately proven
+  decode generation. Packet/header validation does not certify entropy decode
+  success, exact reset PCM or the frame actually displayed.
+
+### Presentation evidence
+
+`75db1dc510052c0a2d6db759ba8c3a4516a52f9b` plus the files in
+`/data/gallium/seal.JCXbZVpM/sourcef`, build `75db1dc510-seal.JCXbZVpM-f`.
+`argsf`, `bin.sha`, `verifyf`, `client.verify` pin the scoped build and client.
+
+* `gncheck`, `testf`: five focused GN checks and 82 server tests passed.
+  Run `out/Gallium/gallium_server_unittests --single-process-tests
+  --segment-units=/data/gallium/segments.3i6PN9bz` to include the opt-in
+  real-parser tests. The directory supplies `init.unit` and `0.unit` through
+  `3.unit` from the authorized remux. No fixture hashes feed the proof.
+  Also passed: 94 client, 23 protocol, 2 extension and 5 bridge tests.
+* `mse.log`, `play-grid.png`, `seekplay-grid.png`, `denial.sink`: strict SSH
+  from minibox-one adm `s-JEehqH` to the private desktop server. All six
+  appends matched. The two different attachments sealed at EOS with the
+  coverage above. Gray at 0.000→0.375 and 3.375→3.500 seconds, 71/71 export
+  records with zero images, five silent 96,000-value null sink observations.
+* `negative.py`, `negative.log`, `negative-sm.png`: eight fresh batches, all
+  24 appends matched. Mode, append window, offset, duration, abort and trim
+  each prevented sealing. A pristine EOS sealed once; reopen and a second
+  EOS did not rearm it. The final untouched control sealed. `cleanup` and
+  `pair.log` record removal of the disposable test resources.
+
 ## What still prevents export
 
 Native Chromium input, decode and draw attestations are trusted against
@@ -103,7 +164,7 @@ AVIO over one seekable byte stream does not select timeline units.
 
 A pristine, closed, fully approved batch can avoid assigning each retimed
 sample to exactly one Cluster: every possible dependency must belong to the
-same approved set. **Fresh player alone does not establish this.** Three
+same approved set. **Fresh player alone does not establish this.** Two
 independent contracts remain:
 
 1. **Live permission.** The ingress observations above cannot authorize
@@ -112,20 +173,7 @@ independent contracts remain:
    receipts to one live document/player/layer before any frame or PCM grant;
    `Tab::CurrentVideo` currently checks only one. Bound receipts, staging,
    unit sizes/count, parser work and lifetime even on failed attempts.
-2. **Seal a real presentation.** One window attachment, one segments-mode
-   buffer, pristine init then two complete ordered finite Clusters, clear
-   fixed VP8/Opus only. Validate actual parser consumption with no carry,
-   gaps, overlap, transforms, splices, eviction or hidden config changes.
-   `WebMClusterParser` infers RAP from container flags and can estimate final
-   durations. A later successful decode can depend on earlier references;
-   require a true initial VP8 keyframe per unit (`Vp8Parser::ParseFrame`,
-   `IsKeyframe`, dimensions and display check), verified track timing and
-   Opus delay/preroll coverage. Reject fake keys, truncation, reorder and
-   packet/config protection. `SourceBufferState::OnNewBuffers` can run before
-   segment end; `MediaSource::OpenIfInEndedState` can undo EOS. Test synchronous
-   permanent export poison **before** reopen, mutation, alternate `AppendChunks`
-   or unproven `AppendToParseBuffer`, without rejecting page playback.
-3. **Current presentation only.** Even a fresh player can prerender a frame
+2. **Current presentation only.** Even a fresh player can prerender a frame
    from the new batch before its initial seek. `OnPipelineSeeked` does not
    clear `VideoFrameCompositor::current_frame_`; `UpdateVideoExport` samples
    it. Require a verified first target-covering frame from the post-flush

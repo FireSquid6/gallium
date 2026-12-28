@@ -181,6 +181,10 @@ StreamParser::ParseStatus WebMStreamParser::Parse(
   return ParseStatus::kSuccess;
 }
 
+bool WebMStreamParser::HasUnparsedData() const {
+  return !byte_queue_.Data().empty() || state_ != kParsingHeaders;
+}
+
 void WebMStreamParser::ChangeState(State new_state) {
   DVLOG(1) << "ChangeState() : " << state_ << " -> " << new_state;
   state_ = new_state;

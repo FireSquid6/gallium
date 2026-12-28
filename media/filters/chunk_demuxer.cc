@@ -25,6 +25,7 @@
 #include "media/base/video_codecs.h"
 #include "media/base/video_decoder_config.h"
 #include "media/filters/frame_processor.h"
+#include "media/filters/segment_seal.h"
 #include "media/filters/source_buffer_stream.h"
 #include "media/filters/stream_parser_factory.h"
 #include "third_party/perfetto/include/perfetto/tracing/track.h"
@@ -663,6 +664,7 @@ ChunkDemuxer::Status ChunkDemuxer::AddId(
            << " audio_config=" << audio_config->AsHumanReadableString();
   base::AutoLock auto_lock(lock_);
 
+  PoisonPresentation();
   // Any valid audio config provided by WC is bufferable here, though decode
   // error may occur later.
   if (!audio_config->IsValidConfig())
@@ -686,6 +688,7 @@ ChunkDemuxer::Status ChunkDemuxer::AddId(
            << " video_config=" << video_config->AsHumanReadableString();
   base::AutoLock auto_lock(lock_);
 
+  PoisonPresentation();
   // Any valid video config provided by WC is bufferable here, though decode
   // error may occur later.
   if (!video_config->IsValidConfig())
@@ -707,6 +710,9 @@ ChunkDemuxer::Status ChunkDemuxer::AddId(const std::string& id,
   DVLOG(1) << __func__ << " id=" << id << " content_type=" << content_type
            << " codecs=" << codecs;
   base::AutoLock auto_lock(lock_);
+  if (content_type != "video/webm" || !source_state_map_.empty()) {
+    PoisonPresentation();
+  }
 
   if ((state_ != WAITING_FOR_INIT && state_ != INITIALIZING) ||
       IsValidId_Locked(id)) {
@@ -736,6 +742,7 @@ ChunkDemuxer::Status ChunkDemuxer::AddAutoDetectedCodecsId(
   DVLOG(1) << __func__ << " id=" << id
            << " content_type=" << static_cast<int>(mime_type);
   base::AutoLock auto_lock(lock_);
+  PoisonPresentation();
   if ((state_ != WAITING_FOR_INIT && state_ != INITIALIZING) ||
       IsValidId_Locked(id)) {
     return kReachedIdLimit;
@@ -816,6 +823,7 @@ void ChunkDemuxer::RemoveId(const std::string& id) {
   base::AutoLock auto_lock(lock_);
   CHECK(IsValidId_Locked(id));
 
+  PoisonPresentation();
   source_state_map_.erase(id);
   pending_source_init_ids_.erase(id);
   // Remove demuxer streams created for this id.
@@ -900,6 +908,7 @@ void ChunkDemuxer::OnTracksChanged(DemuxerStream::Type track_type,
   bool is_audio = track_type == DemuxerStream::AUDIO;
   for (const auto& stream : is_audio ? audio_streams_ : video_streams_) {
     if (stream && stream.get() != enabled_stream) {
+      PoisonPresentation();
       stream->SetEnabled(false, curr_time);
     }
   }
@@ -926,7 +935,37 @@ bool ChunkDemuxer::EvictCodedFrames(const std::string& id,
     LOG(WARNING) << __func__ << " stream " << id << " not found";
     return false;
   }
+  // PrepareAppend runs GC even on a normal append. Check the whole input
+  // rather than just the per-track fraction that GC will use.
+  if (presentation_ ||
+      (candidate_ && !audio_streams_.empty() &&
+       (!SegmentSeal::Fits(*audio_streams_.front(), newDataSize) ||
+        video_streams_.empty() ||
+        !SegmentSeal::Fits(*video_streams_.front(), newDataSize)))) {
+    PoisonPresentation();
+  }
   return itr->second->EvictCodedFrames(currentMediaTime, newDataSize);
+}
+
+void ChunkDemuxer::PoisonPresentation() {
+  presentation_poisoned_ = true;
+  candidate_.reset();
+  presentation_.reset();
+}
+
+void ChunkDemuxer::SetSegmentEligibility(bool first_window_attachment) {
+  base::AutoLock auto_lock(lock_);
+  if (!first_window_attachment || presentation_poisoned_ || candidate_ ||
+      !source_state_map_.empty() || segment_history_.count()) {
+    PoisonPresentation();
+    return;
+  }
+  candidate_ = std::make_unique<SegmentSeal>();
+}
+
+std::optional<SealedPresentation> ChunkDemuxer::GetSealedPresentation() {
+  base::AutoLock auto_lock(lock_);
+  return presentation_;
 }
 
 bool ChunkDemuxer::AppendToParseBuffer(const std::string& id,
@@ -938,6 +977,7 @@ bool ChunkDemuxer::AppendToParseBuffer(const std::string& id,
 
   if (data.empty()) {
     base::AutoLock auto_lock(lock_);
+    PoisonPresentation();
     segment_history_.Poison();
     return true;
   }
@@ -951,7 +991,12 @@ bool ChunkDemuxer::AppendToParseBuffer(const std::string& id,
       case INITIALIZED: {
         DCHECK(IsValidId_Locked(id));
         const bool observed = segment_history_.Record(input, data);
+        if (!observed || !candidate_ ||
+            !candidate_->Begin(data, segment_history_.count())) {
+          PoisonPresentation();
+        }
         if (!source_state_map_[id]->AppendToParseBuffer(data)) {
+          PoisonPresentation();
           segment_history_.Poison();
           // Just indicate that the append failed. Let the caller give app an
           // error so that it may adapt. This is different from
@@ -969,6 +1014,7 @@ bool ChunkDemuxer::AppendToParseBuffer(const std::string& id,
       case WAITING_FOR_INIT:
       case ENDED:
       case SHUTDOWN:
+        PoisonPresentation();
         segment_history_.Poison();
         DVLOG(1) << "AppendToParseBuffer(): called in unexpected state "
                  << state_;
@@ -1015,8 +1061,23 @@ StreamParser::ParseStatus ChunkDemuxer::RunSegmentParserLoop(
       case INITIALIZING:
       case INITIALIZED:
         DCHECK(IsValidId_Locked(id));
+        if (!append_window_start.is_zero() ||
+            append_window_end != kInfiniteDuration ||
+            !timestamp_offset->is_zero() || presentation_) {
+          PoisonPresentation();
+        }
         result = source_state_map_[id]->RunSegmentParserLoop(
-            append_window_start, append_window_end, timestamp_offset);
+            append_window_start, append_window_end, timestamp_offset,
+            candidate_.get());
+        if (candidate_ &&
+            (result != StreamParser::ParseStatus::kSuccess ||
+             source_state_map_[id]->HasUnparsedData() ||
+             !timestamp_offset->is_zero() || !candidate_->Finish() ||
+             audio_streams_.size() != 1 || video_streams_.size() != 1 ||
+             !candidate_->Retained(*audio_streams_.front(),
+                                   *video_streams_.front()))) {
+          PoisonPresentation();
+        }
         if (result == StreamParser::ParseStatus::kFailed) {
           ReportError_Locked(CHUNK_DEMUXER_ERROR_APPEND_FAILED);
           return result;
@@ -1065,6 +1126,7 @@ bool ChunkDemuxer::AppendChunks(
 
   {
     base::AutoLock auto_lock(lock_);
+    PoisonPresentation();
     segment_history_.Poison();
     DCHECK_NE(state_, ENDED);
 
@@ -1115,6 +1177,7 @@ void ChunkDemuxer::ResetParserState(const std::string& id,
                                     base::TimeDelta* timestamp_offset) {
   DVLOG(1) << "ResetParserState(" << id << ")";
   base::AutoLock auto_lock(lock_);
+  PoisonPresentation();
   DCHECK(!id.empty());
   CHECK(IsValidId_Locked(id));
   if (state_ == SHUTDOWN || state_ == PARSE_ERROR) {
@@ -1136,6 +1199,7 @@ void ChunkDemuxer::SetAppendWindow(const std::string& id,
   base::AutoLock auto_lock(lock_);
   DCHECK(!id.empty());
   CHECK(IsValidId_Locked(id));
+  PoisonPresentation();
   source_state_map_[id]->SetAppendWindow(start, end);
 }
 
@@ -1148,6 +1212,7 @@ void ChunkDemuxer::Remove(const std::string& id,
 
   DCHECK(!id.empty());
   CHECK(IsValidId_Locked(id));
+  PoisonPresentation();
   DCHECK(start >= base::TimeDelta()) << start.InSecondsF();
   DCHECK(start < end) << "start " << start.InSecondsF()
                       << " end " << end.InSecondsF();
@@ -1200,6 +1265,7 @@ void ChunkDemuxer::ChangeType(const std::string& id,
 
   base::AutoLock auto_lock(lock_);
 
+  PoisonPresentation();
   DCHECK(state_ == INITIALIZING || state_ == INITIALIZED) << state_;
   DCHECK(IsValidId_Locked(id));
 
@@ -1234,6 +1300,7 @@ double ChunkDemuxer::GetDuration_Locked() {
 
 void ChunkDemuxer::SetDuration(double duration) {
   base::AutoLock auto_lock(lock_);
+  PoisonPresentation();
   DVLOG(1) << "SetDuration(" << duration << ")";
   DCHECK_GE(duration, 0);
 
@@ -1297,6 +1364,7 @@ void ChunkDemuxer::ForceConfigChange(const std::string& id) {
   DCHECK(!id.empty());
   CHECK(IsValidId_Locked(id));
 
+  PoisonPresentation();
   source_state_map_[id]->ForceConfigChange();
 }
 
@@ -1315,6 +1383,9 @@ void ChunkDemuxer::SetSequenceMode(const std::string& id,
   CHECK(IsValidId_Locked(id));
   DCHECK_NE(state_, ENDED);
 
+  if (sequence_mode || !candidate_ || !candidate_->SetSegmentsMode()) {
+    PoisonPresentation();
+  }
   source_state_map_[id]->SetSequenceMode(sequence_mode);
 }
 
@@ -1327,6 +1398,7 @@ void ChunkDemuxer::SetGroupStartTimestampIfInSequenceMode(
   CHECK(IsValidId_Locked(id));
   DCHECK_NE(state_, ENDED);
 
+  PoisonPresentation();
   source_state_map_[id]->SetGroupStartTimestampIfInSequenceMode(
       timestamp_offset);
 }
@@ -1335,6 +1407,9 @@ void ChunkDemuxer::SetGroupStartTimestampIfInSequenceMode(
 void ChunkDemuxer::MarkEndOfStream(PipelineStatus status) {
   DVLOG(1) << "MarkEndOfStream(" << status << ")";
   base::AutoLock auto_lock(lock_);
+  if (status != PIPELINE_OK || !candidate_ || !candidate_->complete()) {
+    PoisonPresentation();
+  }
   DCHECK_NE(state_, WAITING_FOR_INIT);
   DCHECK_NE(state_, ENDED);
 
@@ -1372,6 +1447,21 @@ void ChunkDemuxer::MarkEndOfStream(PipelineStatus status) {
 
   ChangeState_Locked(ENDED);
   DecreaseDurationIfNecessary();
+  if (candidate_) {
+    if (duration_ >= candidate_->end() &&
+        candidate_->Retained(*audio_streams_.front(),
+                             *video_streams_.front())) {
+      presentation_ =
+          SealedPresentation{segment_history_.attachment(), candidate_->start(),
+                             candidate_->end(), SegmentSeal::kPreroll};
+      VLOG(1) << "Sealed WebM presentation " << presentation_->attachment
+              << " [" << presentation_->start << ", " << presentation_->end
+              << ")";
+      candidate_.reset();
+    } else {
+      PoisonPresentation();
+    }
+  }
 
   if (old_waiting_for_data && !IsSeekWaitingForData_Locked() && seek_cb_)
     RunSeekCB_Locked(PIPELINE_OK);
@@ -1380,6 +1470,7 @@ void ChunkDemuxer::MarkEndOfStream(PipelineStatus status) {
 void ChunkDemuxer::UnmarkEndOfStream() {
   DVLOG(1) << "UnmarkEndOfStream()";
   base::AutoLock auto_lock(lock_);
+  PoisonPresentation();
   DCHECK(state_ == ENDED || state_ == SHUTDOWN || state_ == PARSE_ERROR)
       << state_;
 
@@ -1400,6 +1491,7 @@ void ChunkDemuxer::UnmarkEndOfStream() {
 void ChunkDemuxer::Shutdown() {
   DVLOG(1) << "Shutdown()";
   base::AutoLock auto_lock(lock_);
+  PoisonPresentation();
 
   if (state_ == SHUTDOWN)
     return;
@@ -1442,6 +1534,7 @@ void ChunkDemuxer::ReportError_Locked(PipelineStatus error) {
   lock_.AssertAcquired();
   DCHECK(error != PIPELINE_OK);
 
+  PoisonPresentation();
   ChangeState_Locked(PARSE_ERROR);
 
   if (init_cb_) {

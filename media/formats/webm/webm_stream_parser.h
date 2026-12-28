@@ -44,6 +44,8 @@ class MEDIA_EXPORT WebMStreamParser : public StreamParser {
       base::span<const uint8_t> buf) override;
   [[nodiscard]] ParseStatus Parse(int max_pending_bytes_to_inspect) override;
 
+  bool HasUnparsedData() const override;
+
  private:
   enum State {
     kWaitingForInit,

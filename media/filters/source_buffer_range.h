@@ -256,6 +256,7 @@ class MEDIA_EXPORT SourceBufferRange {
  private:
   // Friend of private is only for IsNextInPresentationSequence testing.
   friend class SourceBufferStreamTest;
+  friend class SegmentSeal;
 
   using KeyframeMap = std::map<base::TimeDelta, int>;
 

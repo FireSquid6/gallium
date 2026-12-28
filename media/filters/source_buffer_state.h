@@ -23,6 +23,7 @@ namespace media {
 
 class ChunkDemuxerStream;
 class FrameProcessor;
+class SegmentSeal;
 
 // Contains state belonging to a source id.
 class MEDIA_EXPORT SourceBufferState {
@@ -77,7 +78,8 @@ class MEDIA_EXPORT SourceBufferState {
   [[nodiscard]] StreamParser::ParseStatus RunSegmentParserLoop(
       base::TimeDelta append_window_start,
       base::TimeDelta append_window_end,
-      base::TimeDelta* timestamp_offset);
+      base::TimeDelta* timestamp_offset,
+      SegmentSeal* candidate = nullptr);
 
   // AppendChunks appends the provided BufferQueue.
   [[nodiscard]] bool AppendChunks(
@@ -269,6 +271,7 @@ class MEDIA_EXPORT SourceBufferState {
 
   // The object used to parse appended data.
   std::unique_ptr<StreamParser> stream_parser_;
+  raw_ptr<SegmentSeal> candidate_during_parse_ = nullptr;
 
   // Note that ChunkDemuxerStreams are created and owned by the parent
   // ChunkDemuxer. They are not owned by |this|.

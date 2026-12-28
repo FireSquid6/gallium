@@ -265,6 +265,9 @@ void SourceBuffer::setMode(const V8AppendMode& new_mode,
                            ExceptionState& exception_state) {
   DVLOG(3) << __func__ << " this=" << this << " new_mode=" << new_mode.AsCStr();
 
+  if (source_) {
+    source_->PoisonPresentation();
+  }
   // Section 3.1 On setting mode attribute steps.
   // https://www.w3.org/TR/media-source/#dom-sourcebuffer-mode
   // 1. If this object has been removed from the sourceBuffers attribute of the
@@ -391,6 +394,9 @@ double SourceBuffer::timestampOffset() const {
 void SourceBuffer::setTimestampOffset(double offset,
                                       ExceptionState& exception_state) {
   DVLOG(3) << __func__ << " this=" << this << " offset=" << offset;
+  if (source_) {
+    source_->PoisonPresentation();
+  }
   // Section 3.1 timestampOffset attribute setter steps.
   // https://dvcs.w3.org/hg/html-media/raw-file/tip/media-source/media-source.html#widl-SourceBuffer-timestampOffset
   // 1. Let new timestamp offset equal the new value being assigned to this
@@ -474,6 +480,9 @@ double SourceBuffer::appendWindowStart() const {
 void SourceBuffer::setAppendWindowStart(double start,
                                         ExceptionState& exception_state) {
   DVLOG(3) << __func__ << " this=" << this << " start=" << start;
+  if (source_) {
+    source_->PoisonPresentation();
+  }
   // Section 3.1 appendWindowStart attribute setter steps.
   // https://www.w3.org/TR/media-source/#widl-SourceBuffer-appendWindowStart
   // 1. If this object has been removed from the sourceBuffers attribute of the
@@ -531,6 +540,9 @@ double SourceBuffer::appendWindowEnd() const {
 void SourceBuffer::setAppendWindowEnd(double end,
                                       ExceptionState& exception_state) {
   DVLOG(3) << __func__ << " this=" << this << " end=" << end;
+  if (source_) {
+    source_->PoisonPresentation();
+  }
   // Section 3.1 appendWindowEnd attribute setter steps.
   // https://www.w3.org/TR/media-source/#widl-SourceBuffer-appendWindowEnd
   // 1. If this object has been removed from the sourceBuffers attribute of the
@@ -624,6 +636,9 @@ ScriptPromise<IDLUndefined> SourceBuffer::appendEncodedChunks(
   UseCounter::Count(ExecutionContext::From(script_state),
                     WebFeature::kMediaSourceExtensionsForWebCodecs);
 
+  if (source_) {
+    source_->PoisonPresentation();
+  }
   TRACE_EVENT_BEGIN("media", "SourceBuffer::appendEncodedChunks", trace_track_);
 
   if (ThrowExceptionIfRemovedOrUpdating(IsRemoved(), updating_,
@@ -764,6 +779,9 @@ void SourceBuffer::AppendEncodedChunks_Locked(
 }
 
 void SourceBuffer::abort(ExceptionState& exception_state) {
+  if (source_) {
+    source_->PoisonPresentation();
+  }
   DVLOG(2) << __func__ << " this=" << this;
   // http://w3c.github.io/media-source/#widl-SourceBuffer-abort-void
   // 1. If this object has been removed from the sourceBuffers attribute of the
@@ -840,6 +858,9 @@ void SourceBuffer::remove(double start,
   DVLOG(2) << __func__ << " this=" << this << " start=" << start
            << " end=" << end;
 
+  if (source_) {
+    source_->PoisonPresentation();
+  }
   // Section 3.2 remove() method steps.
   // https://www.w3.org/TR/media-source/#widl-SourceBuffer-remove-void-double-start-unrestricted-double-end
   // 1. If this object has been removed from the sourceBuffers attribute of the
@@ -932,6 +953,9 @@ void SourceBuffer::Remove_Locked(
 
 void SourceBuffer::changeType(const String& type,
                               ExceptionState& exception_state) {
+  if (source_) {
+    source_->PoisonPresentation();
+  }
   DVLOG(2) << __func__ << " this=" << this << " type=" << type;
 
   // Per 30 May 2018 Codec Switching feature incubation spec:
@@ -972,6 +996,9 @@ void SourceBuffer::changeType(const String& type,
 void SourceBuffer::ChangeTypeUsingConfig(ExecutionContext* execution_context,
                                          const SourceBufferConfig* config,
                                          ExceptionState& exception_state) {
+  if (source_) {
+    source_->PoisonPresentation();
+  }
   DVLOG(2) << __func__ << " this=" << this;
 
   UseCounter::Count(execution_context,
@@ -1080,6 +1107,7 @@ void SourceBuffer::setTrackDefaults(TrackDefaultList* track_defaults,
   }
 
   // 3. Update the attribute to the new value.
+  source_->PoisonPresentation();
   track_defaults_ = track_defaults;
 }
 
@@ -1911,6 +1939,9 @@ bool SourceBuffer::EvictCodedFrames(double media_time, size_t new_data_size) {
 void SourceBuffer::AppendBufferInternal(base::span<const unsigned char> data,
                                         media::SegmentInput input,
                                         ExceptionState& exception_state) {
+  if (source_ && (input.snapshot.empty() || updating_)) {
+    source_->PoisonPresentation();
+  }
   TRACE_EVENT_BEGIN("media", "SourceBuffer::appendBuffer", trace_track_, "size",
                     data.size());
   // Section 3.2 appendBuffer()
@@ -1963,6 +1994,7 @@ void SourceBuffer::AppendBufferInternal_Locked(
   // Finish the prepare append algorithm begun by the caller.
   double media_time = GetMediaTime();
   if (!PrepareAppend(media_time, data.size(), *exception_state)) {
+    source_->PoisonPresentation();
     TRACE_EVENT_END("media", /*SourceBuffer::appendBuffer*/ trace_track_);
     return;
   }

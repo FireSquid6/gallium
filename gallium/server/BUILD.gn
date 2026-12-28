@@ -92,6 +92,7 @@ test("gallium_server_unittests") {
     "segment_receipts.cc",
     "segment_receipts.h",
     "segment_unittest.cc",
+    "segment_presentation_unittest.cc",
     "image_grants.cc",
     "image_grants.h",
   ]

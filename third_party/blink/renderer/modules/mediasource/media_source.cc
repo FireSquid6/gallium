@@ -459,6 +459,7 @@ void MediaSource::RemoveSourceBuffer_Locked(
     MediaSourceAttachmentSupplement::ExclusiveKey /* passkey */) {
   AssertAttachmentsMutexHeldIfCrossThreadForDebugging();
 
+  PoisonPresentation();
   // Steps 2-8 are implemented by SourceBuffer::removedFromMediaSource.
   buffer->RemovedFromMediaSource();
 
@@ -754,6 +755,9 @@ void MediaSource::CompleteAttachingToMediaElement(
     DCHECK(media_source_attachment_);
 
     web_media_source_ = std::move(web_media_source);
+    if (IsMainThread()) {
+      web_media_source_->SetSegmentEligibility(pristine_attachment_);
+    }
   }
 
   SetReadyState(ReadyState::kOpen);
@@ -899,6 +903,8 @@ void MediaSource::OnTrackChanged(TrackBase* track) {
     return;
 
   DCHECK(source_buffers_->Contains(source_buffer));
+  // AudioTracksTimerFired can coalesce a disable/enable in the same turn.
+  PoisonPresentation();
   if (track->GetType() == WebMediaPlayer::kAudioTrack) {
     source_buffer->audioTracks().ScheduleChangeEvent();
   } else if (track->GetType() == WebMediaPlayer::kVideoTrack) {
@@ -914,6 +920,7 @@ void MediaSource::OnTrackChanged(TrackBase* track) {
 
 void MediaSource::setDuration(double duration,
                               ExceptionState& exception_state) {
+  PoisonPresentation();
   DVLOG(3) << __func__ << " this=" << this << " : duration=" << duration;
 
   // 2.1 https://www.w3.org/TR/media-source/#widl-MediaSource-duration
@@ -1043,6 +1050,7 @@ void MediaSource::SetReadyState(const ReadyState state) {
            << ReadyStateToString(state);
 
   if (state == ReadyState::kClosed) {
+    PoisonPresentation();
     web_media_source_.reset();
   }
 
@@ -1154,6 +1162,7 @@ void MediaSource::SetLiveSeekableRange_Locked(
   // 4. Set live seekable range to be a new normalized TimeRanges object
   //    containing a single range whose start position is start and end
   //    position is end.
+  PoisonPresentation();
   has_live_seekable_range_ = true;
   live_seekable_range_start_ = start;
   live_seekable_range_end_ = end;
@@ -1195,6 +1204,7 @@ void MediaSource::ClearLiveSeekableRange_Locked(
   if (!has_live_seekable_range_)
     return;
 
+  PoisonPresentation();
   has_live_seekable_range_ = false;
   live_seekable_range_start_ = 0.0;
   live_seekable_range_end_ = 0.0;
@@ -1364,6 +1374,10 @@ MediaSourceTracer* MediaSource::StartAttachingToMediaElement(
   TRACE_EVENT_BEGIN(
       "media", "MediaSource::StartAttachingToMediaElement",
       perfetto::NamedTrack::FromPointer("blink::MediaSource", this));
+  pristine_attachment_ =
+      !attached_before_ && GetExecutionContext() &&
+      GetExecutionContext() == element->GetExecutionContext();
+  attached_before_ = true;
   media_source_attachment_ = attachment;
   attachment_tracer_ =
       MakeGarbageCollected<SameThreadMediaSourceTracer>(element, this);
@@ -1394,6 +1408,12 @@ bool MediaSource::StartWorkerAttachingToMainThreadMediaElement(
   return true;
 }
 
+void MediaSource::PoisonPresentation() {
+  if (IsMainThread() && web_media_source_) {
+    web_media_source_->SetSegmentEligibility(false);
+  }
+}
+
 void MediaSource::OpenIfInEndedState() {
   if (ready_state_ != ReadyState::kEnded)
     return;
@@ -1409,6 +1429,7 @@ void MediaSource::OpenIfInEndedState() {
 
   AssertAttachmentsMutexHeldIfCrossThreadForDebugging();
 
+  PoisonPresentation();
   SetReadyState(ReadyState::kOpen);
   web_media_source_->UnmarkEndOfStream();
 

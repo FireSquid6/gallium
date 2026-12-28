@@ -185,6 +185,7 @@ class MEDIA_EXPORT SourceBufferStream {
 
  private:
   friend class SourceBufferStreamTest;
+  friend class SegmentSeal;
 
   // Attempts to delete approximately |total_bytes_to_free| amount of data
   // |ranges_|, starting at the front of |ranges_| and moving linearly forward

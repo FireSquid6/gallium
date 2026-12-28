@@ -95,6 +95,7 @@ class WebMediaSource {
       std::unique_ptr<media::VideoDecoderConfig> video_config,
       AddStatus& out_status /* out */) = 0;
 
+  virtual void SetSegmentEligibility(bool first_window_attachment) {}
   virtual double Duration() = 0;
   virtual void SetDuration(double) = 0;
   virtual void MarkEndOfStream(EndOfStreamStatus) = 0;
