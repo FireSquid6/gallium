@@ -80,6 +80,7 @@ test("gallium_extension_unittests") {
 }
 
 test("gallium_server_unittests") {
+  data = [ "//gallium/fixtures/animated-image/signal.gif" ]
   public = []
   sources = [
     "compose.cc",

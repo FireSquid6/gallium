@@ -13,6 +13,7 @@
 #include "base/json/json_writer.h"
 #include "base/memory/discardable_memory_allocator.h"
 #include "base/memory/ref_counted.h"
+#include "base/path_service.h"
 #include "base/test/test_discardable_memory_allocator.h"
 #include "cc/paint/display_item_list.h"
 #include "cc/paint/draw_looper.h"
@@ -28,6 +29,7 @@
 #include "gallium/server/compose.h"
 #include "gpu/command_buffer/common/mailbox.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/skia/include/codec/SkGifDecoder.h"
 #include "third_party/skia/include/core/SkBlurTypes.h"
 #include "third_party/skia/include/core/SkCanvas.h"
 #include "third_party/skia/include/core/SkFont.h"
@@ -338,8 +340,12 @@ TEST(ExportTest, RedactsOnlySafeStaticNonGeneratorDraws) {
 
 class NoDecodeGenerator : public cc::PaintImageGenerator {
  public:
-  explicit NoDecodeGenerator(int size)
-      : PaintImageGenerator(SkImageInfo::MakeN32Premul(size, size), {}) {}
+  explicit NoDecodeGenerator(
+      int size,
+      std::vector<cc::FrameMetadata> frames = {cc::FrameMetadata()})
+      : PaintImageGenerator(SkImageInfo::MakeN32Premul(size, size),
+                            {},
+                            std::move(frames)) {}
   sk_sp<const SkData> GetEncodedData() const override { return nullptr; }
   bool GetPixels(SkPixmap pixels,
                  size_t,
@@ -366,6 +372,157 @@ class NoDecodeGenerator : public cc::PaintImageGenerator {
  private:
   const cc::ImageHeaderMetadata metadata_;
 };
+
+class SignalGenerator final : public NoDecodeGenerator {
+ public:
+  explicit SignalGenerator(std::unique_ptr<SkCodec> codec)
+      : NoDecodeGenerator(
+            96,
+            std::vector<cc::FrameMetadata>(3,
+                                           {true, base::Milliseconds(1500)})),
+        codec_(std::move(codec)) {}
+
+  bool GetPixels(SkPixmap pixels,
+                 size_t index,
+                 cc::PaintImage::GeneratorClientId,
+                 uint64_t) override {
+    decoded.push_back(index);
+    if (lose_frame) {
+      return false;
+    }
+    SkCodec::Options options;
+    options.fFrameIndex = index;
+    return codec_->getPixels(pixels, &options) == SkCodec::kSuccess;
+  }
+
+  cc::PaintImage::ContentId GetContentIdForFrame(size_t index) const override {
+    if (invalidate_on_decode && !decoded.empty()) {
+      return cc::PaintImage::kInvalidContentId;
+    }
+    return PaintImageGenerator::GetContentIdForFrame(index);
+  }
+
+  bool lose_frame = false;
+  bool invalidate_on_decode = false;
+  std::vector<size_t> decoded;
+
+ private:
+  std::unique_ptr<SkCodec> codec_;
+};
+
+TEST(ExportTest, InlineAnimationBindsOnlySelectedReadableFrame) {
+  base::TestDiscardableMemoryAllocator allocator;
+  base::DiscardableMemoryAllocator::SetInstance(&allocator);
+  const auto path =
+      base::PathService::CheckedGet(base::DIR_SRC_TEST_DATA_ROOT)
+          .AppendASCII("gallium/fixtures/animated-image/signal.gif");
+  auto codec = SkGifDecoder::Decode(
+      SkData::MakeFromFileName(path.value().c_str()), nullptr);
+  ASSERT_TRUE(codec);
+  ASSERT_EQ(codec->getFrameCount(), 3);
+  auto signal = sk_make_sp<SignalGenerator>(std::move(codec));
+  using Image = cc::PaintImage;
+  using Builder = cc::PaintImageBuilder;
+  const auto id = Image::GetNextId();
+  auto make = [id](sk_sp<cc::PaintImageGenerator> generator) {
+    return Builder::WithDefault()
+        .set_id(id)
+        .set_animation_type(Image::AnimationType::kAnimated)
+        .set_repetition_count(cc::kAnimationLoopOnce)
+        .set_paint_image_generator(std::move(generator))
+        .TakePaintImage();
+  };
+  const auto image = make(signal);
+  auto encode = [](const Image& draw, const Image* captured, size_t index,
+                   int count = 1, const SkRRect* mask = nullptr) {
+    auto list = base::MakeRefCounted<cc::DisplayItemList>();
+    list->StartPaint();
+    cc::PaintFlags flags;
+    const auto rect = SkRect::MakeWH(96, 96);
+    if (mask) {
+      list->push<cc::ClipRectOp>(SkRect::MakeWH(48, 96), SkClipOp::kIntersect,
+                                 false);
+    }
+    for (int repeat = 0; repeat < count; ++repeat) {
+      list->push<cc::DrawImageRectOp>(draw, rect, rect, SkSamplingOptions(),
+                                      &flags,
+                                      SkCanvas::kStrict_SrcRectConstraint);
+    }
+    list->EndPaintOfUnpaired(gfx::Rect(96, 96));
+    list->Finalize();
+    return EncodePictureForTesting(*list, mask, std::nullopt, captured, index);
+  };
+  constexpr std::array<SkColor, 3> colors = {0xffe03040, 0xffffb435,
+                                             0xff16b66a};
+  for (size_t index = 0; index < std::size(colors); ++index) {
+    auto json = encode(image, &image, index);
+    auto capture = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
+    ASSERT_TRUE(capture && capture->FindDict("assets"));
+    EXPECT_EQ(capture->FindDict("assets")->size(), 1u);
+    EXPECT_EQ(json.find("\"static\""), std::string::npos);
+    auto result = Replay(json);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->bitmap.getColor(48, 48), colors[index]);
+  }
+  EXPECT_EQ(signal->decoded, (std::vector<size_t>{0, 1, 2}));
+  auto mask = SkRRect::MakeRectXY(SkRect::MakeWH(96, 96), 20, 20);
+  auto clipped = Replay(encode(image, &image, 2, 1, &mask));
+  ASSERT_TRUE(clipped.has_value());
+  EXPECT_EQ(clipped->bitmap.getColor(20, 48), colors[2]);
+  EXPECT_EQ(clipped->bitmap.getColor(0, 0), SK_ColorWHITE);
+  EXPECT_EQ(clipped->bitmap.getColor(70, 48), SK_ColorWHITE);
+  signal->decoded.clear();
+  constexpr auto* unsupported = R"({"error":"unsupported"})";
+  EXPECT_EQ(encode(image, nullptr, 0), unsupported);
+  EXPECT_EQ(encode(image, &image, 3), unsupported);
+  const auto replacement =
+      make(sk_make_sp<NoDecodeGenerator>(96, image.GetFrameMetadata()));
+  EXPECT_EQ(encode(replacement, &image, 1), unsupported);
+  EXPECT_EQ(
+      encode(
+          Builder::WithCopy(image).set_id(Image::GetNextId()).TakePaintImage(),
+          &image, 1),
+      unsupported);
+  EXPECT_EQ(encode(Builder::WithCopy(image)
+                       .set_reset_animation_sequence_id(1)
+                       .TakePaintImage(),
+                   &image, 1),
+            unsupported);
+  EXPECT_EQ(
+      encode(Builder::WithCopy(image).set_is_multipart(true).TakePaintImage(),
+             &image, 1),
+      unsupported);
+  EXPECT_EQ(
+      encode(Builder::WithCopy(image)
+                 .set_completion_state(Image::CompletionState::kPartiallyDone)
+                 .TakePaintImage(),
+             &image, 1),
+      unsupported);
+  auto incomplete = image.GetFrameMetadata();
+  incomplete[1].complete = false;
+  auto partial = make(sk_make_sp<NoDecodeGenerator>(96, incomplete));
+  EXPECT_EQ(encode(partial, &partial, 1), unsupported);
+  auto denied = Builder::WithCopy(image)
+                    .set_is_read_back_disallowed(true)
+                    .TakePaintImage();
+  denied.gallium_hint = base::MakeRefCounted<cc::GalliumImageHint>(image);
+  denied.gallium_hint->revoked.Set();
+  EXPECT_EQ(encode(denied, &image, 1), unsupported);
+  EXPECT_TRUE(signal->decoded.empty());
+  signal->lose_frame = true;
+  EXPECT_EQ(encode(image, &image, 1), unsupported);
+  signal->lose_frame = false;
+  signal->decoded.clear();
+  signal->invalidate_on_decode = true;
+  EXPECT_EQ(encode(image, &image, 1), unsupported);
+  EXPECT_EQ(signal->decoded, std::vector<size_t>{1});
+  signal->invalidate_on_decode = false;
+  signal->decoded.clear();
+  constexpr size_t capacity = kMaxImageBytes / (96 * 96 * 4);
+  EXPECT_EQ(encode(image, &image, 2, capacity + 1), unsupported);
+  EXPECT_EQ(signal->decoded, std::vector<size_t>(capacity, 2));
+  base::DiscardableMemoryAllocator::SetInstance(nullptr);
+}
 
 class AuthorizedGenerator final : public NoDecodeGenerator {
  public:

@@ -17,6 +17,7 @@ class SkRRect;
 
 namespace cc {
 class DisplayItemList;
+class PaintImage;
 struct ScrollNode;
 class TransformTree;
 }  // namespace cc
@@ -61,7 +62,9 @@ struct OpacityRuns {
 std::string EncodePictureForTesting(
     const cc::DisplayItemList& display,
     const SkRRect* mask = nullptr,
-    std::optional<gfx::Rect> footprint = std::nullopt);
+    std::optional<gfx::Rect> footprint = std::nullopt,
+    const cc::PaintImage* animation = nullptr,
+    size_t index = 0);
 }  // namespace gallium
 
 #endif  // GALLIUM_SERVER_EXPORT_H_

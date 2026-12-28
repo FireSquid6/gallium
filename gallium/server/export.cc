@@ -34,6 +34,7 @@
 #include "cc/layers/surface_layer_impl.h"
 #include "cc/layers/texture_layer_impl.h"
 #include "cc/paint/display_item_list.h"
+#include "cc/paint/draw_image.h"
 #include "cc/paint/draw_looper.h"
 #include "cc/paint/frame_metadata.h"
 #include "cc/paint/paint_filter.h"
@@ -179,7 +180,50 @@ struct Layer {
   bool isolated_picture = false;
 };
 
-using ImageFrames = std::map<cc::PaintImage::Id, size_t>;
+struct SelectedFrame {
+  cc::PaintImage::FrameKey key;
+  cc::PaintImage::AnimationSequenceId reset;
+  cc::PaintImage::AnimationSequenceId sync;
+  cc::PaintImage::Id target;
+  bool operator==(const SelectedFrame&) const = default;
+};
+
+// The controller selects by stable ID, which can survive a content change.
+// Keep the recording's frame identity local to this commit and picture.
+using ImageFrames = std::map<std::pair<int, cc::PaintImage::Id>, SelectedFrame>;
+
+std::optional<SelectedFrame> ReadableFrame(const cc::PaintImage& image,
+                                           size_t index) {
+  if (image.is_read_back_disallowed() || image.gallium_hint ||
+      image.is_multipart() || !image.GetImageHeaderMetadata() ||
+      image.completion_state() != cc::PaintImage::CompletionState::kDone ||
+      image.animation_type() != cc::PaintImage::AnimationType::kAnimated ||
+      image.stable_id() == cc::PaintImage::kInvalidId ||
+      index >= image.FrameCount() ||
+      !image.GetFrameMetadata()[index].complete) {
+    return std::nullopt;
+  }
+  auto key = image.GetKeyForFrame(index);
+  if (key.content_id() == cc::PaintImage::kInvalidContentId) {
+    return std::nullopt;
+  }
+  return SelectedFrame{key, image.reset_animation_sequence_id(),
+                       image.sync_animation_sequence_id(),
+                       image.sync_animation_target_id()};
+}
+
+bool CaptureFrame(ImageFrames& frames,
+                  int layer,
+                  const cc::PaintImage& image,
+                  size_t index) {
+  auto selected = ReadableFrame(image, index);
+  if (!selected || frames.size() >= kMaxPaintOps) {
+    return false;
+  }
+  const auto [it, inserted] =
+      frames.emplace(std::make_pair(layer, image.stable_id()), *selected);
+  return inserted || it->second == *selected;
+}
 
 struct Commit {
   viz::LocalSurfaceId surface;
@@ -263,6 +307,7 @@ Commit Capture(cc::LayerTreeImpl& tree) {
   // Even early producer failures must supersede the matching old grant.
   commit.paint = tree.export_paint();
   commit.fence = tree.export_fence();
+  bool has_animation = false;
   size_t paint_bytes = 0;
   size_t count = 0;
   OpacityRuns runs;
@@ -349,18 +394,27 @@ Commit Capture(cc::LayerTreeImpl& tree) {
       }
       item.display = source->GetDisplayItemList();
       if (picture->HasAnimatedImages()) {
-        cc::AnimatedImageDriverMap drivers;
-        picture->AnnotateAnimatedImages(drivers);
+        has_animation = true;
+        auto draws = picture->GetDiscardableImagesInRect(item.visible);
+        if (draws.size() > kMaxPaintOps) {
+          commit.supported = false;
+          return commit;
+        }
         auto* controller = tree.image_animation_controller();
         const auto which = tree.IsPendingTree() ? cc::WhichTree::PENDING_TREE
                                                 : cc::WhichTree::ACTIVE_TREE;
-        for (const auto& [id, state] : drivers) {
+        for (const auto* draw : draws) {
+          const auto& image = draw->paint_image();
+          if (!image.ShouldAnimate()) {
+            continue;
+          }
+          const auto id = image.stable_id();
           if (!controller || !controller->IsRegistered(id) ||
-              commit.frames.size() >= kMaxPaintOps) {
+              !CaptureFrame(commit.frames, item.id, image,
+                            controller->GetFrameIndexForImage(id, which))) {
             commit.supported = false;
             return commit;
           }
-          commit.frames[id] = controller->GetFrameIndexForImage(id, which);
         }
       }
       if (!item.display->raster_inducing_scrolls().empty()) {
@@ -450,7 +504,7 @@ Commit Capture(cc::LayerTreeImpl& tree) {
   if (commit.supported && !commit.layers.empty() && commit.layers.size() <= 2 &&
       commit.layers.back().isolated_picture && commit.layers.back().display &&
       commit.layers.back().display->raster_inducing_scrolls().empty() &&
-      commit.frames.empty()) {
+      !has_animation) {
     commit.mover = RootPicture(tree);
     commit.pose = tree.TotalScrollOffset();
     commit.maximum = tree.TotalMaxScrollOffset();
@@ -608,6 +662,7 @@ class Encoder {
              layer.thumb_color);
       }
     } else {
+      picture_id_ = layer.id;
       isolated_picture_ = layer.isolated_picture;
       std::vector<size_t> offsets;
       layer.display->SearchOpsByRect(layer.visible, &offsets);
@@ -877,17 +932,18 @@ class Encoder {
       return false;
     }
     size_t frame = 0;
+    std::optional<SelectedFrame> selected;
     if (!is_static) {
       // Disabled or single-frame animations use Chromium's default frame.
-      if (image.ShouldAnimate()) {
-        const auto it = frames_.find(image.stable_id());
-        if (it == frames_.end()) {
-          return false;
-        }
-        frame = it->second;
+      const auto it = frames_.find({picture_id_, image.stable_id()});
+      if (image.ShouldAnimate() != (it != frames_.end())) {
+        return false;
       }
-      const auto& metadata = image.GetFrameMetadata();
-      if (frame >= metadata.size() || !metadata[frame].complete) {
+      if (it != frames_.end()) {
+        frame = it->second.key.frame_index();
+      }
+      selected = ReadableFrame(image, frame);
+      if (!selected || (it != frames_.end() && *selected != it->second)) {
         return false;
       }
     }
@@ -927,6 +983,9 @@ class Encoder {
                            /*allow_opacity=*/true);
       }
       LOG(ERROR) << "gallium unsupported image decode";
+      return false;
+    }
+    if (selected && ReadableFrame(image, frame) != selected) {
       return false;
     }
     if (info != source) {
@@ -1897,6 +1956,7 @@ class Encoder {
   size_t static_draw_bytes_ = 0;
   size_t static_body_bytes_ = 0;
   size_t glyph_png_bytes_ = 0;
+  int picture_id_ = 0;
   ImageFrames frames_;
 };
 
@@ -2069,7 +2129,9 @@ void Enqueue(cc::LayerTreeImpl& tree) {
 
 std::string EncodePictureForTesting(const cc::DisplayItemList& display,
                                     const SkRRect* mask,
-                                    std::optional<gfx::Rect> footprint) {
+                                    std::optional<gfx::Rect> footprint,
+                                    const cc::PaintImage* animation,
+                                    size_t index) {
   const gfx::Rect bounds(96, 96);
   if (footprint && (mask || !bounds.Contains(*footprint))) {
     return R"({"error":"unsupported"})";
@@ -2084,6 +2146,10 @@ std::string EncodePictureForTesting(const cc::DisplayItemList& display,
                 &display,
                 bounds,
                 {}};
+  if (animation &&
+      !CaptureFrame(commit.frames, picture.id, *animation, index)) {
+    return R"({"error":"unsupported"})";
+  }
   picture.isolated_picture = !mask;
   if (mask) {
     picture.mask = *mask;
