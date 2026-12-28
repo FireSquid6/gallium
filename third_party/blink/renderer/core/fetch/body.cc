@@ -14,6 +14,7 @@
 #include "third_party/blink/renderer/core/execution_context/execution_context.h"
 #include "third_party/blink/renderer/core/fetch/body_stream_buffer.h"
 #include "third_party/blink/renderer/core/fetch/fetch_data_loader.h"
+#include "third_party/blink/renderer/core/fetch/segment_body.h"
 #include "third_party/blink/renderer/core/fileapi/blob.h"
 #include "third_party/blink/renderer/core/frame/web_feature.h"
 #include "third_party/blink/renderer/core/html/forms/form_data.h"
@@ -149,6 +150,7 @@ class BodyArrayBufferConsumer final : public BodyConsumerBase {
   using ResolveType = DOMArrayBuffer;
 
   void DidFetchDataLoadedArrayBuffer(DOMArrayBuffer* array_buffer) override {
+    FinishSegmentRead(Resolver(), array_buffer);
     ResolveLater<ResolveType>(WrapPersistent(array_buffer));
   }
 };
@@ -270,6 +272,9 @@ ScriptPromise<typename Consumer::ResolveType> Body::LoadAndConvertBody(
       script_state, exception_state.GetContext());
   auto promise = resolver->Promise();
   if (auto* body_buffer = BodyBuffer()) {
+    if constexpr (std::is_same_v<Consumer, BodyArrayBufferConsumer>) {
+      BeginSegmentRead(body_buffer, resolver);
+    }
     body_buffer->StartLoading(create_loader(),
                               MakeGarbageCollected<Consumer>(resolver),
                               exception_state);
@@ -397,6 +402,7 @@ ScriptPromise<IDLUSVString> Body::text(ScriptState* script_state,
 }
 
 ReadableStream* Body::body() {
+  BeginSegmentRead(BodyBuffer(), nullptr);
   if (auto* execution_context = GetExecutionContext()) {
     if (execution_context->IsServiceWorkerGlobalScope()) {
       execution_context->CountUse(WebFeature::kFetchBodyStreamInServiceWorker);

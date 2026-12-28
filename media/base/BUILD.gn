@@ -318,6 +318,7 @@ source_set("base") {
     "scoped_async_trace.h",
     "seekable_buffer.cc",
     "seekable_buffer.h",
+    "segment_input.h",
     "sequence.h",
     "serial_runner.cc",
     "serial_runner.h",

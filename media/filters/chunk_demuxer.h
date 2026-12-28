@@ -23,6 +23,7 @@
 #include "media/base/demuxer_stream.h"
 #include "media/base/media_tracks.h"
 #include "media/base/ranges.h"
+#include "media/base/segment_input.h"
 #include "media/base/stream_parser.h"
 #include "media/filters/source_buffer_parse_warnings.h"
 #include "media/filters/source_buffer_state.h"
@@ -329,7 +330,8 @@ class MEDIA_EXPORT ChunkDemuxer : public Demuxer {
   // otherwise alter their behavior to attempt to buffer media for further
   // playback.
   [[nodiscard]] bool AppendToParseBuffer(const std::string& id,
-                                         base::span<const uint8_t> data);
+                                         base::span<const uint8_t> data,
+                                         const SegmentInput* input = nullptr);
 
   // Tells the stream parser for the source buffer associated with `id` to parse
   // more of the data previously sent to it from this object's
@@ -596,6 +598,7 @@ class MEDIA_EXPORT ChunkDemuxer : public Demuxer {
   StreamLiveness liveness_ = StreamLiveness::kUnknown;
 
   std::map<std::string, std::unique_ptr<SourceBufferState>> source_state_map_;
+  SegmentHistory segment_history_ GUARDED_BY(lock_);
 
   std::map<std::string, std::vector<raw_ptr<ChunkDemuxerStream>>>
       id_to_streams_map_;

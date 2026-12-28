@@ -40,7 +40,8 @@ class WebSourceBufferImpl : public WebSourceBuffer {
   bool EvictCodedFrames(double current_playback_time,
                         size_t new_data_size) override;
   [[nodiscard]] bool AppendToParseBuffer(
-      base::span<const unsigned char> data) override;
+      base::span<const unsigned char> data,
+      const media::SegmentInput* input = nullptr) override;
   [[nodiscard]] media::StreamParser::ParseStatus RunSegmentParserLoop(
       double* timestamp_offset) override;
   bool AppendChunks(

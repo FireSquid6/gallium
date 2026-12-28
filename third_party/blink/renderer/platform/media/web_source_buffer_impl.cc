@@ -138,8 +138,9 @@ bool WebSourceBufferImpl::EvictCodedFrames(double current_playback_time,
 }
 
 bool WebSourceBufferImpl::AppendToParseBuffer(
-    base::span<const unsigned char> data) {
-  return demuxer_->AppendToParseBuffer(id_, data);
+    base::span<const unsigned char> data,
+    const media::SegmentInput* input) {
+  return demuxer_->AppendToParseBuffer(id_, data, input);
 }
 
 media::StreamParser::ParseStatus WebSourceBufferImpl::RunSegmentParserLoop(

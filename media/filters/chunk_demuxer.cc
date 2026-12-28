@@ -31,6 +31,8 @@
 
 namespace {
 
+media::SegmentObserver g_segment_observer = nullptr;
+
 perfetto::NamedTrack GetTracingTrack(const media::ChunkDemuxer* demuxer) {
   return perfetto::NamedTrack::FromPointer("media::ChunkDemuxer", demuxer);
 }
@@ -65,6 +67,10 @@ std::string ExpectedCodecs(const std::string& content_type,
 }  // namespace
 
 namespace media {
+
+void SetSegmentObserver(SegmentObserver observer) {
+  g_segment_observer = observer;
+}
 
 ChunkDemuxerStream::ChunkDemuxerStream(Type type, MediaTrack::Id media_track_id)
     : type_(type),
@@ -924,17 +930,15 @@ bool ChunkDemuxer::EvictCodedFrames(const std::string& id,
 }
 
 bool ChunkDemuxer::AppendToParseBuffer(const std::string& id,
-                                       base::span<const uint8_t> data) {
+                                       base::span<const uint8_t> data,
+                                       const SegmentInput* input) {
   DVLOG(1) << "AppendToParseBuffer(" << id << ", " << data.size() << ")";
 
   DCHECK(!id.empty());
 
   if (data.empty()) {
-    // We don't DCHECK that |state_| != ENDED here, since |state_| is protected
-    // by |lock_|. However, transition into ENDED can happen only on
-    // MarkEndOfStream called by the MediaSource object on parse failure or on
-    // app calling endOfStream(). In case that contract is violated for
-    // nonzero-length appends, we still DCHECK within the lock, below.
+    base::AutoLock auto_lock(lock_);
+    segment_history_.Poison();
     return true;
   }
 
@@ -944,21 +948,28 @@ bool ChunkDemuxer::AppendToParseBuffer(const std::string& id,
 
     switch (state_) {
       case INITIALIZING:
-      case INITIALIZED:
+      case INITIALIZED: {
         DCHECK(IsValidId_Locked(id));
+        const bool observed = segment_history_.Record(input, data);
         if (!source_state_map_[id]->AppendToParseBuffer(data)) {
+          segment_history_.Poison();
           // Just indicate that the append failed. Let the caller give app an
           // error so that it may adapt. This is different from
           // RunSegmentParserLoop(), where fatal MediaSource failure should
           // occur if the underlying parse fails.
           return false;
         }
+        if (observed && g_segment_observer) {
+          g_segment_observer(*input, segment_history_.attachment(), segment_history_.count());
+        }
         break;
+      }
 
       case PARSE_ERROR:
       case WAITING_FOR_INIT:
       case ENDED:
       case SHUTDOWN:
+        segment_history_.Poison();
         DVLOG(1) << "AppendToParseBuffer(): called in unexpected state "
                  << state_;
         // To preserve previous app-visible behavior in this hopefully
@@ -1054,6 +1065,7 @@ bool ChunkDemuxer::AppendChunks(
 
   {
     base::AutoLock auto_lock(lock_);
+    segment_history_.Poison();
     DCHECK_NE(state_, ENDED);
 
     // Capture if any of the SourceBuffers are waiting for data before we start

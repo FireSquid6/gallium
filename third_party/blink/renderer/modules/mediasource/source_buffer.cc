@@ -42,7 +42,9 @@
 #include "media/base/stream_parser_buffer.h"
 #include "partition_alloc/partition_alloc.h"
 #include "third_party/blink/public/platform/task_type.h"
+#include "media/base/segment_input.h"
 #include "third_party/blink/public/platform/web_source_buffer.h"
+#include "third_party/blink/renderer/core/fetch/segment_body.h"
 #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
 #include "third_party/blink/renderer/bindings/modules/v8/v8_audio_decoder_config.h"
 #include "third_party/blink/renderer/bindings/modules/v8/v8_encoded_audio_chunk.h"
@@ -589,7 +591,10 @@ void SourceBuffer::appendBuffer(DOMArrayBuffer* data,
   DVLOG(2) << __func__ << " this=" << this << " size=" << data->ByteLength();
   // Section 3.2 appendBuffer()
   // https://dvcs.w3.org/hg/html-media/raw-file/default/media-source/media-source.html#widl-SourceBuffer-appendBuffer-void-ArrayBufferView-data
-  AppendBufferInternal(data->ByteSpan(), exception_state);
+  auto body = TakeSegmentBody(GetExecutionContext(), data);
+  AppendBufferInternal(data->ByteSpan(),
+                       {body.frame, body.document, body.request, std::move(body.snapshot)},
+                       exception_state);
 }
 
 void SourceBuffer::appendBuffer(NotShared<DOMArrayBufferView> data,
@@ -597,7 +602,8 @@ void SourceBuffer::appendBuffer(NotShared<DOMArrayBufferView> data,
   DVLOG(3) << __func__ << " this=" << this << " size=" << data->byteLength();
   // Section 3.2 appendBuffer()
   // https://dvcs.w3.org/hg/html-media/raw-file/default/media-source/media-source.html#widl-SourceBuffer-appendBuffer-void-ArrayBufferView-data
-  AppendBufferInternal(data->ByteSpan(), exception_state);
+  TakeSegmentBody(nullptr, data->buffer());
+  AppendBufferInternal(data->ByteSpan(), {}, exception_state);
 }
 
 // Note that |chunks| may be a sequence of mixed audio and video encoded chunks
@@ -1903,6 +1909,7 @@ bool SourceBuffer::EvictCodedFrames(double media_time, size_t new_data_size) {
 }
 
 void SourceBuffer::AppendBufferInternal(base::span<const unsigned char> data,
+                                        media::SegmentInput input,
                                         ExceptionState& exception_state) {
   TRACE_EVENT_BEGIN("media", "SourceBuffer::appendBuffer", trace_track_, "size",
                     data.size());
@@ -1935,7 +1942,7 @@ void SourceBuffer::AppendBufferInternal(base::span<const unsigned char> data,
   // |source_| and |source_| must have an attachment because !IsRemoved().
   if (!source_->RunUnlessElementGoneOrClosingUs(blink::BindOnce(
           &SourceBuffer::AppendBufferInternal_Locked, WrapPersistent(this),
-          data, blink::subtle::UnretainedException(&exception_state)))) {
+          data, std::move(input), blink::subtle::UnretainedException(&exception_state)))) {
     // TODO(https://crbug.com/878133): Determine in specification what the
     // specific, app-visible, exception should be for this case.
     MediaSource::LogAndThrowDOMException(
@@ -1946,6 +1953,7 @@ void SourceBuffer::AppendBufferInternal(base::span<const unsigned char> data,
 
 void SourceBuffer::AppendBufferInternal_Locked(
     base::span<const unsigned char> data,
+    media::SegmentInput input,
     ExceptionState* exception_state,
     MediaSourceAttachmentSupplement::ExclusiveKey /* passkey */) {
   DCHECK(source_);
@@ -1963,7 +1971,10 @@ void SourceBuffer::AppendBufferInternal_Locked(
   // 2. Add data to the end of the input buffer. Zero-length appends result in
   // just a single async segment parser loop run later, with nothing added to
   // the parser's input buffer here synchronously.
-  if (!web_source_buffer_->AppendToParseBuffer(data)) {
+  if (!input.snapshot.empty()) {
+    data = input.snapshot.as_span();
+  }
+  if (!web_source_buffer_->AppendToParseBuffer(data, &input)) {
     MediaSource::LogAndThrowQuotaExceededError(
         *exception_state,
         "Unable to allocate space required to buffer appended media.");

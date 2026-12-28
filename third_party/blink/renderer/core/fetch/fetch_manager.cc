@@ -57,6 +57,7 @@
 #include "third_party/blink/renderer/core/fetch/form_data_bytes_consumer.h"
 #include "third_party/blink/renderer/core/fetch/place_holder_bytes_consumer.h"
 #include "third_party/blink/renderer/core/fetch/response.h"
+#include "third_party/blink/renderer/core/fetch/segment_body.h"
 #include "third_party/blink/renderer/core/fetch/trust_token_to_mojom.h"
 #include "third_party/blink/renderer/core/fileapi/blob.h"
 #include "third_party/blink/renderer/core/frame/csp/content_security_policy.h"
@@ -900,6 +901,17 @@ void FetchManager::Loader::DidReceiveResponse(
   r->headers()->SetGuard(Headers::kImmutableGuard);
   if (GetFetchRequestData()->Integrity().empty() &&
       response.GetUnencodedDigests().empty()) {
+    const auto& request = *GetFetchRequestData();
+    if (response_type == FetchResponseType::kCors && url_list_.size() == 1 &&
+        response.HttpStatusCode() == 200 && response.MimeType() == "video/webm" &&
+        !response.WasFetchedViaServiceWorker() && request.Method() == "GET" &&
+        request.Mode() == network::mojom::RequestMode::kCors &&
+        request.Credentials() == network::mojom::CredentialsMode::kOmit &&
+        request.CacheMode() == mojom::blink::FetchCacheMode::kNoStore &&
+        request.Redirect() == RedirectMode::kError) {
+      TrackSegmentBody(GetExecutionContext(), r->BodyBuffer(),
+                       response.RequestId(), response.ExpectedContentLength());
+    }
     response_resolver_->Resolve(r);
     response_resolver_.Clear();
   } else {

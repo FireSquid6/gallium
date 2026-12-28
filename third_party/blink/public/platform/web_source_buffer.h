@@ -35,6 +35,10 @@
 #include "third_party/blink/public/platform/web_string.h"
 #include "third_party/blink/public/platform/web_time_range.h"
 
+namespace media {
+struct SegmentInput;
+}
+
 namespace blink {
 
 class WebSourceBufferClient;
@@ -82,7 +86,8 @@ class WebSourceBuffer {
   // bytes. Note, for zero-length appendBuffers, the caller can skip this call
   // and just run the segment parser loop asynchronously once.
   [[nodiscard]] virtual bool AppendToParseBuffer(
-      base::span<const unsigned char> data) = 0;
+      base::span<const unsigned char> data,
+      const media::SegmentInput* input = nullptr) = 0;
 
   // Intended to be called potentially asynchronously after
   // SourceBuffer.appendBuffer() and potentially repeatedly, runs the segment

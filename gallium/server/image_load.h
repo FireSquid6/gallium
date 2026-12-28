@@ -7,6 +7,9 @@
 
 #include <stdint.h>
 
+namespace base {
+class UnguessableToken;
+}
 namespace content {
 class RenderFrameHost;
 }
@@ -22,6 +25,9 @@ void ObserveImageLoads(content::RenderFrameHost& host,
                        int64_t page,
                        const url::Origin& origin,
                        network::URLLoaderFactoryBuilder& builder);
+void ObserveSegmentAppend(content::RenderFrameHost& host,
+                          const base::UnguessableToken& attachment,
+                          int index, int request, int bytes);
 bool ApprovedVideoLoad(content::RenderFrameHost& host, int request, int player);
 bool ApprovedImageLoad(content::RenderFrameHost& host,
                        int request,

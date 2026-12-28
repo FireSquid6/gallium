@@ -7,6 +7,8 @@ blink_core_sources_fetch = [
   "blob_bytes_consumer.h",
   "body.cc",
   "body.h",
+  "segment_body.cc",
+  "segment_body.h",
   "body_stream_buffer.cc",
   "body_stream_buffer.h",
   "bytes_consumer_tee.cc",

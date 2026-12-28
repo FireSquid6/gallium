@@ -4,6 +4,8 @@
 
 #include "gallium/server/export.h"
 
+#include "media/base/segment_input.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -2323,6 +2325,12 @@ void StartExport(mojo::PendingRemote<mojom::PageExport> remote) {
                     base::SequencedTaskRunner::GetCurrentDefault());
   static base::NoDestructor<Control> control;
   Queue().sink->Register(control->receiver.BindNewPipeAndPassRemote());
+  media::SetSegmentObserver([](const media::SegmentInput& input,
+                               const base::UnguessableToken& attachment,
+                               int index) {
+    Queue().sink->SegmentAppend(input.frame, input.document, attachment, index,
+                                input.request, static_cast<int>(input.snapshot.size()));
+  });
   cc::InstallLayerTreeExport(&Enqueue, &EnqueueAudio);
 }
 

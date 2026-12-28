@@ -62,6 +62,36 @@ or rebuild. This is prerequisite and denial evidence, not an export pass.
   server stopped, both workspaces destroyed, private profiles, TLS keys,
   runtime and remote staging removed. No protected playback or real device.
 
+## Native ingress evidence (still no export)
+
+At `5135af762c` plus the scoped changes listed in
+`/data/gallium/append.FG0n9Mp1/sourcee`, build `5135af762c-append.FG0n9Mp1-e`
+(`argse`, `bin.sha`, `client.verify`), the existing factory observes only
+eligible anonymous HTTPS CORS Fetch requests with no-store and redirect
+error. It forwards the untouched pipe, recording successful, exact 200 WebM
+completion before forwarding `OnComplete`. The main-thread weak table in
+`core/fetch/segment_body.cc` follows the original stream, reader and fixed
+buffer, never a JS token. Stream exposure spends the handle; clone replaces
+both streams. The digest precedes JS resolution. Append consumes the handle
+and hashes a private snapshot, which alone is used on a match. A miss still
+feeds ordinary page data but poisons `ChunkDemuxer` ingress before parsing.
+The table and per-document browser ledger each allow 64 entries; handles
+and terminal receipts expire after one minute, each input is at most 4 MiB,
+and there are at most three observations per demuxer. The browser joins
+process, frame, active document, attachment nonce, ordinal, request ID and
+length. This is historical evidence, not a live grant or parser seal.
+
+* `mse.log`, `grid.png`, `grid2.png`, `denial.sink`: strict SSH, minibox-one
+  adm `s-4RGXgo`, six distinct matched appends, gray and silent, including
+  fresh attachment on seek. No export gate or client protocol change.
+* `negative.py`, `negative.html`, `negative.log`: ten replacement batches
+  with the same remux. Clone, stream exposure, synthetic response, copy,
+  view, transfer, a changed muxer-name byte and replay suppressed **all**
+  three observations each. Both untouched controls matched all three.
+* `directgrid.png`, `direct.sink`: `clear.html?direct=ok` still moved blue
+  to red and the isolated null sink peaked at 5185. `tests`: 64/64 server
+  tests passed. `cleanup`, `pair.log`: disposable resources removed.
+
 ## What still prevents export
 
 Native Chromium input, decode and draw attestations are trusted against
@@ -74,22 +104,11 @@ AVIO over one seekable byte stream does not select timeline units.
 A pristine, closed, fully approved batch can avoid assigning each retimed
 sample to exactly one Cluster: every possible dependency must belong to the
 same approved set. **Fresh player alone does not establish this.** Three
-independent contracts are missing:
+independent contracts remain:
 
-1. **Original body to actual append.** `gallium/server/image_load.cc` observes
-   `video` Range loads, not these `empty`-destination Fetch responses. Record
-   each eligible original CORS 200, omit credentials, no redirect, SW, cache,
-   encoding or partial body, same-pipe successful completion and exact counts.
-   Join document-scoped original request IDs to the native, untouched
-   `FetchManager::Loader` response stream and `BodyArrayBufferConsumer`
-   before resolving JS. Keep one bounded weak identity + digest, not a
-   JS token, raw address, or retained body. Consume once at `SourceBuffer`:
-   copy the entire original fixed buffer into private staging, compare that
-   snapshot's digest, and send only that snapshot down the normal parser path
-   for eligible appends. A miss must leave ordinary playback unchanged but
-   permanently disqualify this attachment. Reject cloned/tee/synthetic bodies,
-   views, copies, changes, transfers, split/merged appends and replay after
-   cancellation, trim, seek or replacement. Atomically pin **all** distinct
+1. **Live permission.** The ingress observations above cannot authorize
+   output. Recheck poison and revoke on cancellation, trim, seek or
+   replacement. Atomically pin **all** distinct
    receipts to one live document/player/layer before any frame or PCM grant;
    `Tab::CurrentVideo` currently checks only one. Bound receipts, staging,
    unit sizes/count, parser work and lifetime even on failed attempts.

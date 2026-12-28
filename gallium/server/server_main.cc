@@ -585,6 +585,17 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
     }
   }
 
+  void SegmentAppend(const base::UnguessableToken& frame,
+                     const base::UnguessableToken& document,
+                     const base::UnguessableToken& attachment,
+                     int32_t index, int32_t request, int32_t bytes) override {
+    auto* host = content::RenderFrameHost::FromFrameToken(
+        {receivers_.current_context().process, blink::LocalFrameToken(frame)});
+    if (host && host->GetDocumentToken().value() == document) {
+      ObserveSegmentAppend(*host, attachment, index, request, bytes);
+    }
+  }
+
   void Audio(int32_t layer,
              int32_t player,
              int32_t claim,

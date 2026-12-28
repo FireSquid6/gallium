@@ -52,6 +52,10 @@
 #include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
 #include "third_party/perfetto/include/perfetto/tracing/track.h"
 
+namespace media {
+struct SegmentInput;
+}
+
 namespace blink {
 
 class AudioTrackList;
@@ -157,7 +161,7 @@ class SourceBuffer final : public EventTarget,
 
   bool PrepareAppend(double media_time, size_t new_data_size, ExceptionState&);
   bool EvictCodedFrames(double media_time, size_t new_data_size);
-  void AppendBufferInternal(base::span<const unsigned char>, ExceptionState&);
+  void AppendBufferInternal(base::span<const unsigned char>, media::SegmentInput, ExceptionState&);
   void AppendEncodedChunksAsyncPart();
   void AppendBufferAsyncPart();
   void AppendError(MediaSourceAttachmentSupplement::ExclusiveKey /* passkey */);
@@ -196,6 +200,7 @@ class SourceBuffer final : public EventTarget,
       MediaSourceAttachmentSupplement::ExclusiveKey /* passkey */);
   void AppendBufferInternal_Locked(
       base::span<const unsigned char>,
+      media::SegmentInput,
       ExceptionState*,
       MediaSourceAttachmentSupplement::ExclusiveKey /* passkey */);
   void AppendEncodedChunksAsyncPart_Locked(

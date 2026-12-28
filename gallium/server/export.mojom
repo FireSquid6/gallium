@@ -48,6 +48,11 @@ interface PageExport {
   Snapshot(viz.mojom.LocalSurfaceId surface, int32 commit, string json,
            map<int32, viz.mojom.SurfaceId> slots, int32 video_layer,
            int32 player, int32 video_request, PaintStamp? stamp) => ();
+  // Historical ingress evidence only; carries neither bytes nor authority.
+  SegmentAppend(mojo_base.mojom.UnguessableToken frame,
+                mojo_base.mojom.UnguessableToken document,
+                mojo_base.mojom.UnguessableToken attachment,
+                int32 index, int32 request, int32 bytes);
   Audio(int32 layer, int32 player, int32 claim, int64 ticks_us, array<int16> samples,
         bool stop) => (int32 current_claim);
 };
