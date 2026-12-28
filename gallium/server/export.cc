@@ -472,6 +472,9 @@ std::string Color(SkColor color) {
 
 class Encoder {
  public:
+  explicit Encoder(std::optional<gfx::Rect> footprint = std::nullopt)
+      : test_footprint_(footprint) {}
+
   std::string Encode(Commit& commit) {
     frames_ = std::move(commit.frames);
     base::DictValue snapshot;
@@ -725,6 +728,81 @@ class Encoder {
       }
     }
     return ImageAsset(info, dst, pixels, "image");
+  }
+
+  // Only the identity test picture calls this. A consumer must bind the fresh
+  // pre-serialization op and immutable version to fully visible, unoccluded
+  // output with identity CTM, no decode scale adjustment or enclosing effects.
+  // Local dst alone proves none of that.
+  bool Rendition(const cc::DrawImageRectOp& draw, const gfx::Rect& footprint) {
+    const auto& image = draw.image;
+    const auto& sampling = draw.sampling;
+    const float alpha = draw.flags.getAlphaf();
+    if (!isolated_picture_ || mask_depth_ || layer_depth_ || !draw.IsValid() ||
+        !image || image.is_read_back_disallowed() || image.gallium_hint ||
+        image.IsTextureBacked() || image.IsLazyGenerated() ||
+        image.IsDeferredPaintRecord() || image.HasGainmapInfo() ||
+        image.is_multipart() ||
+        image.animation_type() != cc::PaintImage::AnimationType::kStatic ||
+        image.completion_state() != cc::PaintImage::CompletionState::kDone ||
+        !draw.flags.CanConvertToCorePaintFlags() ||
+        draw.flags.getBlendMode() != SkBlendMode::kSrcOver ||
+        draw.flags.useDarkModeForImage() || draw.flags.isDither() ||
+        draw.flags.isAntiAlias() || !(alpha > 0 && alpha <= 1) ||
+        draw.constraint != SkCanvas::kStrict_SrcRectConstraint ||
+        sampling.useCubic || sampling.isAniso() ||
+        sampling.mipmap != SkMipmapMode::kNone ||
+        (sampling.filter != SkFilterMode::kNearest &&
+         sampling.filter != SkFilterMode::kLinear)) {
+      return false;
+    }
+
+    constexpr int kMaxAxis = 1024;
+    const auto source = image.GetSkImageInfo();
+    if (source.isEmpty() || source.width() > kMaxAxis ||
+        source.height() > kMaxAxis ||
+        source.colorType() != kRGBA_8888_SkColorType ||
+        source.alphaType() != kPremul_SkAlphaType || !source.colorSpace() ||
+        !source.colorSpace()->isSRGB() ||
+        !SkRect::Make(source.dimensions()).contains(draw.src) ||
+        draw.src != SkRect::Make(draw.src.round()) || footprint.IsEmpty() ||
+        draw.dst != gfx::RectToSkRect(footprint)) {
+      return false;
+    }
+    const auto crop = draw.src.round();
+    if (footprint.width() > crop.width() ||
+        footprint.height() > crop.height()) {
+      return false;
+    }
+    const auto target = source.makeWH(footprint.width(), footprint.height());
+    if ((crop.size() != target.dimensions() &&
+         crop.size() !=
+             SkISize::Make(2 * target.width(), 2 * target.height())) ||
+        target.computeMinByteSize() > kMaxImageBytes ||
+        target.computeMinByteSize() > kStaticDrawBytes - static_draw_bytes_) {
+      return false;
+    }
+    // No decoder, encoded data, readback or page raster. Restrict the kernel
+    // itself to the subset; row padding never enters the tightly packed body.
+    auto raster = image.GetSwSkImage();
+    SkPixmap pixels, subset;
+    if (!raster || raster->isLazyGenerated() || !raster->peekPixels(&pixels) ||
+        pixels.info() != source || pixels.rowBytes() > 4 * kMaxAxis ||
+        !pixels.extractSubset(&subset, crop)) {
+      return false;
+    }
+    static_draw_bytes_ += target.computeMinByteSize();
+    std::vector<uint8_t> premul(target.computeMinByteSize());
+    SkPixmap output(target, premul.data(), target.minRowBytes());
+    std::vector<uint8_t> rgba(premul.size());
+    if (!subset.scalePixels(output, sampling) ||
+        !output.readPixels(target.makeAlphaType(kUnpremul_SkAlphaType),
+                           rgba.data(), target.minRowBytes())) {
+      return false;
+    }
+    return ImageAsset(target, draw.dst, rgba, "static", 0, 0, target.width(),
+                      target.height(), alpha, /*nearest=*/0, /*strict=*/true,
+                      /*antialias=*/false);
   }
 
   template <typename Draw>
@@ -1575,6 +1653,23 @@ class Encoder {
       }
     }
     using enum cc::PaintOpType;
+    if (test_footprint_) {
+      if (op.GetType() == kDrawImageRect) {
+        return Rendition(static_cast<const cc::DrawImageRectOp&>(op),
+                         *test_footprint_);
+      }
+      if (op.GetType() == kClipRect) {
+        const auto& clip = static_cast<const cc::ClipRectOp&>(op);
+        if (clip.op != SkClipOp::kIntersect || clip.antialias ||
+            !clip.rect.isFinite() ||
+            clip.rect != SkRect::Make(clip.rect.round()) ||
+            !clip.rect.contains(gfx::RectToSkRect(*test_footprint_))) {
+          return false;
+        }
+      } else if (op.GetType() != kDrawRect) {
+        return false;
+      }
+    }
     switch (op.GetType()) {
       case kNoop:
       case kSetNodeId:
@@ -1774,6 +1869,7 @@ class Encoder {
     return true;
   }
 
+  const std::optional<gfx::Rect> test_footprint_;
   base::ListValue order_;
   base::DictValue layers_;
   std::map<std::string, std::string> assets_;
@@ -1972,8 +2068,12 @@ void Enqueue(cc::LayerTreeImpl& tree) {
 }  // namespace
 
 std::string EncodePictureForTesting(const cc::DisplayItemList& display,
-                                    const SkRRect* mask) {
+                                    const SkRRect* mask,
+                                    std::optional<gfx::Rect> footprint) {
   const gfx::Rect bounds(96, 96);
+  if (footprint && (mask || !bounds.Contains(*footprint))) {
+    return R"({"error":"unsupported"})";
+  }
   Commit commit{{}, 1, bounds, SK_ColorWHITE, {}};
   Layer picture{1,
                 1,
@@ -1989,7 +2089,7 @@ std::string EncodePictureForTesting(const cc::DisplayItemList& display,
     picture.mask = *mask;
   }
   commit.layers.push_back(std::move(picture));
-  return Encoder().Encode(commit);
+  return Encoder(footprint).Encode(commit);
 }
 
 std::string EncodeBandForTesting(const cc::DisplayItemList& display,

@@ -56,8 +56,12 @@ struct OpacityRuns {
   std::set<int> seen_;
 };
 
-std::string EncodePictureForTesting(const cc::DisplayItemList& display,
-                                    const SkRRect* mask = nullptr);
+// A supplied footprint exercises only isolated, already-readable static draws
+// on the identity test picture. It is not a visibility or resource grant.
+std::string EncodePictureForTesting(
+    const cc::DisplayItemList& display,
+    const SkRRect* mask = nullptr,
+    std::optional<gfx::Rect> footprint = std::nullopt);
 }  // namespace gallium
 
 #endif  // GALLIUM_SERVER_EXPORT_H_

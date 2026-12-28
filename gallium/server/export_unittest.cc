@@ -5,7 +5,10 @@
 #include "gallium/server/export.h"
 
 #include <array>
+#include <limits>
+#include <vector>
 
+#include "base/base64.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/memory/discardable_memory_allocator.h"
@@ -40,13 +43,15 @@ namespace gallium {
 namespace {
 
 template <typename Draw>
-std::string Encode(Draw draw, const SkRRect* mask = nullptr) {
+std::string Encode(Draw draw,
+                   const SkRRect* mask = nullptr,
+                   std::optional<gfx::Rect> footprint = std::nullopt) {
   auto list = base::MakeRefCounted<cc::DisplayItemList>();
   list->StartPaint();
   draw(*list);
   list->EndPaintOfUnpaired(gfx::Rect(96, 96));
   list->Finalize();
-  return EncodePictureForTesting(*list, mask);
+  return EncodePictureForTesting(*list, mask, footprint);
 }
 
 PageResult Replay(std::string_view json) {
@@ -372,6 +377,207 @@ class AuthorizedGenerator final : public NoDecodeGenerator {
     return pixels.erase(SkColors::kGreen);
   }
 };
+
+cc::PaintImage Sprite(int size = 8) {
+  SkBitmap bitmap;
+  bitmap.allocPixels(SkImageInfo::Make(size, size, kRGBA_8888_SkColorType,
+                                       kPremul_SkAlphaType,
+                                       SkColorSpace::MakeSRGB()));
+  bitmap.eraseColor(SK_ColorMAGENTA);
+  for (int y = 2; y < 6; ++y) {
+    for (int x = 2; x < 6; ++x) {
+      const auto marker = (x < 4 && y < 4) ? SkColorSetARGB(128, 0, 255, 0)
+                                           : SkColorSetRGB(16 * x, 16 * y, 0);
+      bitmap.erase(marker, SkIRect::MakeXYWH(x, y, 1, 1));
+    }
+  }
+  bitmap.setImmutable();
+  return cc::PaintImageBuilder::WithDefault()
+      .set_id(cc::PaintImage::GetNextId())
+      .set_image(SkImages::RasterFromBitmap(bitmap),
+                 cc::PaintImage::GetNextContentId())
+      .TakePaintImage();
+}
+
+TEST(ExportTest, IsolatedRenditionBytesAndNativeReplay) {
+  const auto image = Sprite();
+  const auto full = SkRect::MakeWH(8, 8);
+  const auto crop = SkRect::MakeXYWH(2, 2, 4, 4);
+  constexpr auto strict = SkCanvas::kStrict_SrcRectConstraint;
+  for (const auto filter : {SkFilterMode::kNearest, SkFilterMode::kLinear}) {
+    const SkSamplingOptions sampling(filter);
+    for (auto src : {full, crop}) {
+      for (int divisor : {1, 2}) {
+        const int size = src.round().width() / divisor;
+        SCOPED_TRACE(testing::Message() << "filter=" << int(filter) << " src="
+                                        << src.width() << " output=" << size);
+        const gfx::Rect footprint(20, 30, size, size);
+        const auto dst = SkRect::MakeXYWH(20, 30, size, size);
+        const auto clip = SkRect::MakeXYWH(19, 29, size + 2, size + 2);
+        const auto stripe = SkRect::MakeXYWH(20 + size, 0, 4, 96);
+        cc::PaintFlags flags;
+        flags.setAlphaf(0.5f);
+        const auto json = Encode(
+            [&](cc::DisplayItemList& display) {
+              cc::PaintFlags fill;
+              fill.setColor(SK_ColorBLUE);
+              display.push<cc::ClipRectOp>(clip, SkClipOp::kIntersect, false);
+              display.push<cc::DrawRectOp>(SkRect::MakeWH(96, 96), fill);
+              display.push<cc::DrawImageRectOp>(image, src, dst, sampling,
+                                                &flags, strict);
+              fill.setColor(SK_ColorRED);
+              display.push<cc::DrawRectOp>(stripe, fill);
+            },
+            nullptr, footprint);
+        auto frame = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC, 12);
+        ASSERT_TRUE(frame && frame->FindDict("assets")) << json;
+        const auto& assets = *frame->FindDict("assets");
+        ASSERT_EQ(assets.size(), 1u);
+        const auto& body = assets.begin()->second.GetList();
+        ASSERT_EQ(body.size(), 4u);
+        EXPECT_EQ(body[0], "static");
+        EXPECT_EQ(body[1], size);
+        EXPECT_EQ(body[2], size);
+
+        SkBitmap expected;
+        expected.allocN32Pixels(size, size);
+        expected.eraseColor(SK_ColorTRANSPARENT);
+        SkCanvas(expected).drawImageRect(image.GetSwSkImage(), src,
+                                         SkRect::MakeWH(size, size), sampling,
+                                         nullptr, strict);
+        const auto info = SkImageInfo::Make(size, size, kRGBA_8888_SkColorType,
+                                            kUnpremul_SkAlphaType);
+        std::vector<uint8_t> rgba(info.computeMinByteSize());
+        ASSERT_TRUE(
+            expected.readPixels(info, rgba.data(), info.minRowBytes(), 0, 0));
+        EXPECT_EQ(body[3], base::Base64Encode(rgba));
+
+        SkBitmap reference;
+        reference.allocN32Pixels(96, 96);
+        reference.eraseColor(SK_ColorWHITE);
+        SkCanvas canvas(reference);
+        canvas.clipRect(clip);
+        canvas.drawColor(SK_ColorBLUE);
+        SkPaint paint;
+        paint.setAlphaf(0.5f);
+        canvas.drawImageRect(image.GetSwSkImage(), src, dst, sampling, &paint,
+                             strict);
+        paint.setColor(SK_ColorRED);
+        canvas.drawRect(stripe, paint);
+        auto page = Replay(json);
+        ASSERT_TRUE(page.has_value());
+        for (int pixel = 0; pixel < 96 * 96; ++pixel) {
+          ASSERT_EQ(page->bitmap.getColor(pixel % 96, pixel / 96),
+                    reference.getColor(pixel % 96, pixel / 96))
+              << pixel;
+        }
+      }
+    }
+  }
+}
+
+TEST(ExportTest, IsolatedRenditionRejectsBeforeFallbackOrDecode) {
+  constexpr auto* unsupported = R"({"error":"unsupported"})";
+  const auto image = Sprite();
+  const auto crop = SkRect::MakeXYWH(2, 2, 4, 4);
+  const auto dst = SkRect::MakeXYWH(10, 20, 2, 2);
+  const gfx::Rect footprint(10, 20, 2, 2);
+  cc::PaintFlags flags;
+  auto constraint = SkCanvas::kStrict_SrcRectConstraint;
+  auto clip = dst;
+  bool rotate = false;
+  auto encode = [&](const cc::PaintImage& source, SkRect src, SkRect target,
+                    SkSamplingOptions sampling = {},
+                    const SkRRect* mask = nullptr) {
+    return Encode(
+        [&](cc::DisplayItemList& display) {
+          display.push<cc::ClipRectOp>(clip, SkClipOp::kIntersect, false);
+          if (rotate) {
+            display.push<cc::RotateOp>(90.f);
+          }
+          display.push<cc::DrawImageRectOp>(source, src, target, sampling,
+                                            &flags, constraint);
+        },
+        mask, footprint);
+  };
+  ASSERT_NE(encode(image, crop, dst), unsupported);
+  auto denied = cc::PaintImageBuilder::WithCopy(image)
+                    .set_is_read_back_disallowed(true)
+                    .TakePaintImage();
+  EXPECT_EQ(encode(denied, crop, dst), unsupported);
+  denied.gallium_hint = base::MakeRefCounted<cc::GalliumImageHint>(image);
+  EXPECT_EQ(encode(denied, crop, dst), unsupported);
+  denied.gallium_hint->revoked.Set();
+  EXPECT_EQ(encode(denied, crop, dst), unsupported);
+  const auto texture =
+      cc::PaintImageBuilder::WithDefault()
+          .set_id(cc::PaintImage::GetNextId())
+          .set_texture_backing(sk_make_sp<UnreadableTexture>(),
+                               cc::PaintImage::GetNextContentId())
+          .TakePaintImage();
+  EXPECT_EQ(encode(texture, crop, dst), unsupported);
+  EXPECT_EQ(
+      encode(cc::PaintImageBuilder::WithDefault()
+                 .set_id(cc::PaintImage::GetNextId())
+                 .set_paint_image_generator(sk_make_sp<NoDecodeGenerator>(8))
+                 .TakePaintImage(),
+             crop, dst),
+      unsupported);
+  EXPECT_EQ(encode(Sprite(1025), crop, dst), unsupported);
+  EXPECT_EQ(encode(image, crop.makeOffset(0.5f, 0), dst), unsupported);
+  EXPECT_EQ(encode(image, crop.makeOffset(3, 0), dst), unsupported);
+  EXPECT_EQ(encode(image, SkRect::MakeWH(3, 3), dst), unsupported);
+  EXPECT_EQ(encode(image, SkRect::MakeWH(1, 1), dst), unsupported);
+  EXPECT_EQ(encode(image, crop, dst.makeOffset(0, 0.5f)), unsupported);
+  EXPECT_EQ(encode(image, crop, dst.makeOffset(1, 0)), unsupported);
+  EXPECT_EQ(
+      encode(image, crop, SkRect::MakeWH(std::numeric_limits<float>::max(), 2)),
+      unsupported);
+  EXPECT_EQ(
+      encode(image, crop, dst, SkSamplingOptions(SkCubicResampler::Mitchell())),
+      unsupported);
+  EXPECT_EQ(
+      encode(image, crop, dst,
+             SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear)),
+      unsupported);
+  const auto mask = SkRRect::MakeRectXY(dst, 1, 1);
+  EXPECT_EQ(encode(image, crop, dst, {}, &mask), unsupported);
+  constraint = SkCanvas::kFast_SrcRectConstraint;
+  EXPECT_EQ(encode(image, crop, dst), unsupported);
+  constraint = SkCanvas::kStrict_SrcRectConstraint;
+  clip = dst.makeOffset(1, 0);
+  EXPECT_EQ(encode(image, crop, dst), unsupported);
+  clip = dst;
+  rotate = true;
+  EXPECT_EQ(encode(image, crop, dst), unsupported);
+  rotate = false;
+  flags.setAntiAlias(true);
+  EXPECT_EQ(encode(image, crop, dst), unsupported);
+  flags.setAntiAlias(false);
+  flags.setBlendMode(SkBlendMode::kDstIn);
+  EXPECT_EQ(encode(image, crop, dst), unsupported);
+}
+
+TEST(ExportTest, IsolatedRenditionChargesRepeatedOutputBeforeAllocation) {
+  const auto image = Sprite(128);
+  const auto src = SkRect::MakeWH(128, 128);
+  const auto dst = SkRect::MakeWH(64, 64);
+  cc::PaintFlags flags;
+  auto encode = [&](size_t count) {
+    return Encode(
+        [&](cc::DisplayItemList& display) {
+          for (size_t i = 0; i < count; ++i) {
+            display.push<cc::DrawImageRectOp>(
+                image, src, dst, SkSamplingOptions(), &flags,
+                SkCanvas::kStrict_SrcRectConstraint);
+          }
+        },
+        nullptr, gfx::Rect(64, 64));
+  };
+  constexpr size_t limit = kStaticDrawBytes / (64 * 64 * 4);
+  EXPECT_TRUE(Replay(encode(limit)).has_value());
+  EXPECT_EQ(encode(limit + 1), R"({"error":"unsupported"})");
+}
 
 TEST(ExportTest, RedactsRestrictedGeneratorBeforeDecode) {
   base::TestDiscardableMemoryAllocator allocator;
