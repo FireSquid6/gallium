@@ -58,6 +58,7 @@
 // Linked by content/public/common; :switches itself is content-private.
 #include "content/public/common/content_switches.h"  // nogncheck
 #include "gallium/protocol/session.h"
+#include "gallium/server/command_turn.h"
 #include "gallium/server/compose.h"
 #include "gallium/server/export.h"
 #include "gallium/server/export.mojom.h"
@@ -349,7 +350,8 @@ void Stream(int socket, SessionServer& server, SocketStream& stream) {
     }
     const auto turn = base::TimeTicks::Now();
     stream.deadline = std::min(images.deadline, turn + ImageGrants::kTimeout);
-    if (images.Expired(turn) || (fds[0].revents && !read_command())) {
+    if (images.Expired(turn) ||
+        (fds[0].revents && !ReadCommandTurn(socket, read_command))) {
       break;
     }
     if (!fds[1].revents) {

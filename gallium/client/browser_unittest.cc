@@ -8,8 +8,10 @@
 #include "base/files/scoped_temp_dir.h"
 #include "base/json/json_reader.h"
 #include "base/strings/strcat.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/test/bind.h"
 #include "base/test/task_environment.h"
+#include "crypto/hash.h"
 #include "gallium/client/local_file.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
@@ -243,6 +245,36 @@ TEST(BrowserTest, WaitEndsPendingResetAndAcceptsOnlyAFreshBase) {
                                R"({"view":1,"commit":4,"base":0,"width":800,
                   "height":600,"order":[],"layers":[],"assets":{}})"))
           .has_value());
+}
+
+TEST(BrowserTest, InlineFrameCannotCrossResetNavigationOrView) {
+  constexpr std::string_view body = R"(["image",1,1,"FrZq/w=="])";
+  const auto hash = base::HexEncodeLower(crypto::hash::Sha256(body));
+  auto full = [&](std::string_view commit, bool introduce) {
+    const auto asset = introduce ? base::StrCat({"\"", hash, "\":", body}) : "";
+    return base::StrCat({R"({"view":1,"commit":)", commit,
+                         R"(,"base":0,"width":10,"height":10,"order":[1],
+        "layers":[{"id":1,"geometry":[0,0,10,10,1,0,0,1,0,0,10,10,1],
+        "ops":[["image",0,0,10,10,")",
+                         hash, R"("]]}],"assets":{)", asset, "}}"});
+  };
+  BrowserStream stream;
+  stream.Apply(State("1"));
+  auto page = std::get<PageResult>(stream.Apply(full("1", true)));
+  ASSERT_TRUE(page.has_value());
+  EXPECT_EQ(page->bitmap.getColor(5, 5), 0xff16b66au);
+  stream.Reset(1);
+  auto late = stream.Apply(R"({"view":1,"commit":2,"base":1,"width":10,
+      "height":10,"layers":[],"assets":{}})");
+  EXPECT_EQ(std::get<PageResult>(late).error(), PageError::kWaiting);
+  ASSERT_TRUE(std::get<PageResult>(stream.Apply(full("3", true))).has_value());
+  auto navigation = stream.Apply(R"({"view":1,"commit":4,"error":"waiting"})");
+  EXPECT_EQ(std::get<PageResult>(navigation).error(), PageError::kWaiting);
+  EXPECT_EQ(std::get<PageResult>(stream.Apply(full("5", false))).error(),
+            PageError::kInvalid);
+  stream.Apply(State("2"));
+  EXPECT_EQ(std::get<PageResult>(stream.Apply(full("6", true))).error(),
+            PageError::kInvalid);
 }
 
 TEST(BrowserTest, ImageCreditIsViewScopedAndDoesNotRequireControl) {

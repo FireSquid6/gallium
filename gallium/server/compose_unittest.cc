@@ -4,7 +4,12 @@
 
 #include "gallium/server/compose.h"
 
+#include <sys/socket.h>
+
+#include <array>
+
 #include "base/base64.h"
+#include "base/files/scoped_file.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/strings/string_number_conversions.h"
@@ -12,11 +17,43 @@
 #include "crypto/hash.h"
 #include "gallium/client/snapshot.h"
 #include "gallium/protocol/session.h"
+#include "gallium/server/command_turn.h"
 #include "gallium/server/image_grants.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace gallium {
 namespace {
+TEST(CommandTurnTest, QueuedInputYieldsToPaintAndNeverWaitsForPartialBody) {
+  std::array<int, 2> sockets;
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets.data()), 0);
+  base::ScopedFD reader(sockets.front()), writer(sockets.back());
+  std::string wire;
+  for (char command : std::string_view("abcdefghijklmnopqr")) {
+    wire.append("\0\0\0\1", 4).push_back(command);
+  }
+  wire.pop_back();
+  ASSERT_EQ(send(writer.get(), wire.data(), wire.size(), 0),
+            static_cast<ssize_t>(wire.size()));
+  std::string seen;
+  auto read_one = [&] {
+    std::array<char, 5> frame;
+    if (recv(reader.get(), frame.data(), frame.size(), MSG_DONTWAIT) != 5) {
+      return false;
+    }
+    seen.push_back(frame.back());
+    return frame.back() != 's';
+  };
+  ASSERT_TRUE(ReadCommandTurn(reader.get(), read_one));
+  EXPECT_EQ(seen, "abcdefgh");
+  ASSERT_TRUE(ReadCommandTurn(reader.get(), read_one));
+  EXPECT_EQ(seen, "abcdefghijklmnop");
+  ASSERT_TRUE(ReadCommandTurn(reader.get(), read_one));
+  EXPECT_EQ(seen, "abcdefghijklmnopq");
+  ASSERT_EQ(send(writer.get(), "r\0\0\0\1s\0\0\0\1t", 11, 0), 11);
+  EXPECT_FALSE(ReadCommandTurn(reader.get(), read_one));
+  EXPECT_EQ(seen, "abcdefghijklmnopqrs");
+}
+
 TEST(ScrollTest, DelayedOrdinaryHitSurvivesLeaseLossAndStaleWheelCannotCancel) {
   std::deque<base::DictValue> commands;
   for (auto op : {"mouse", "wheel"}) {

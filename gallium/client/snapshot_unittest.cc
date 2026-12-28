@@ -137,6 +137,55 @@ ImageChunks Chunk(int commit, std::string_view part) {
           base::DictValue().Set(kToken, part)};
 }
 
+TEST(SnapshotTest, InlineAnimationAdvancesWhileStaticCreditIsHeld) {
+  constexpr std::string_view red = R"(["image",1,1,"4DBA/w=="])";
+  constexpr std::string_view amber = R"(["image",1,1,"/7Q1/w=="])";
+  constexpr std::string_view green = R"(["image",1,1,"FrZq/w=="])";
+  const auto id = Id(R"(["static",2,1,"/wAA/wD/AP8="])");
+  const auto still = base::StrCat(
+      {R"(["image",0,0,20,20,)", id, R"(,1,0,2,1,1,0,true,false])"});
+  RenderStream stream;
+  auto first =
+      stream.Apply(Full(base::StrCat({still, ",", ImageOp(red)}),
+                        base::StrCat({id, R"(:["pending",2,1,")", kToken,
+                                      R"("],)", Id(red), ":", red})));
+  ASSERT_TRUE(first.has_value());
+  EXPECT_EQ(first->bitmap.getColor(55, 55), 0xffe03040u);
+  ASSERT_TRUE(first->misses.Take(1));
+  ASSERT_FALSE(stream.Images(Chunk(1, "/wAA")));
+
+  // Skipped commits model captures coalesced before handoff. Each replacement
+  // must retire the prior hash, even when the animation loops back to it.
+  int commit = 1;
+  auto replace = [&](std::string_view ops, std::string_view assets) {
+    const int prior = commit;
+    commit += 3;
+    return stream.Apply(base::StrCat(
+        {R"({"commit":)", base::NumberToString(commit), R"(,"base":)",
+         base::NumberToString(prior), R"(,"width":960,"height":540,"layers":[
+        {"id":1,"ops":[)",
+         ops, R"(]}],"assets":{)", assets, "}}"}));
+  };
+  for (int i = 0; i < 32; ++i) {
+    const auto frame = i % 2 ? green : amber;
+    auto page = replace(base::StrCat({still, ",", ImageOp(frame)}),
+                        base::StrCat({Id(frame), ":", frame}));
+    ASSERT_TRUE(page.has_value());
+    EXPECT_EQ(page->bitmap.getColor(55, 55), i % 2 ? 0xff16b66au : 0xffffb435u);
+    EXPECT_EQ(page->bitmap.getColor(5, 5), SK_ColorLTGRAY);
+    EXPECT_FALSE(page->misses.Take(1));
+  }
+  auto done = stream.Images(Chunk(commit, "/wD/AP8="));
+  ASSERT_TRUE(done && done->has_value());
+  EXPECT_EQ((*done)->bitmap.getColor(5, 5), SK_ColorGREEN);
+  EXPECT_EQ((*done)->bitmap.getColor(55, 55), 0xff16b66au);
+  EXPECT_EQ(first->bitmap.getColor(55, 55), 0xffe03040u);
+  auto removed = replace("", "");
+  ASSERT_TRUE(removed.has_value());
+  EXPECT_EQ(removed->bitmap.getColor(55, 55), SK_ColorWHITE);
+  EXPECT_EQ(replace(ImageOp(green), "").error(), PageError::kInvalid);
+}
+
 TEST(SnapshotTest, PendingImageSurvivesPaintAndReplaysLatestOrder) {
   const auto id = Id(R"(["static",2,1,"/wAA/wD/AP8="])");
   const auto image = base::StrCat(

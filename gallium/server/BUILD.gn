@@ -83,6 +83,7 @@ test("gallium_server_unittests") {
   data = [ "//gallium/fixtures/animated-image/signal.gif" ]
   public = []
   sources = [
+    "command_turn.h",
     "compose.cc",
     "compose.h",
     "compose_unittest.cc",
@@ -129,6 +130,7 @@ repack("development_resources") {
 executable("gallium_server") {
   public = []
   sources = [
+    "command_turn.h",
     "compose.cc",
     "compose.h",
     "extension_browser_client.cc",

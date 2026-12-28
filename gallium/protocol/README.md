@@ -70,6 +70,13 @@ sends no framing acknowledgment. Client `SendCommand(json)` → server `ReadComm
 uses just a four-byte unsigned big-endian length (1–131072) and that many bytes
 of JSON. Framing is independent of JSON validation. Close on framing failure.
 
+On a readable socket the server handles one command, then up to seven more
+complete commands already queued in a single 4 KiB nonblocking peek, in wire
+order and under the same deadline. It then gives pending paint and eligible
+image delivery their turn even under continuous input. This avoids paying for
+one large paint between every queued key or pointer event. It does not preempt
+a snapshot already being written or bound latency through SSH buffers.
+
 ## Browser messages
 
 Payloads carry `view`, a positive integer identifying the selected tab, or
@@ -248,7 +255,12 @@ connection.
   (ID hashes the **complete** `["static",w,h,base64RGBA]`). Charge dimensions
   immediately. Validate the long draw as usual and paint light gray at the
   same position, clip, alpha and order until verified. Animated images,
-  embedded glyphs and authorized media stay inline. Before a generator exists,
+  embedded glyphs and authorized media stay inline. A selected readable animation
+  frame replaces its predecessor as part of ordinary ordered paint, independent
+  of static-image credit. Unsent captures may coalesce; deltas reference the
+  last successful baseline, not the skipped frames. Only still-referenced hashes
+  survive replay. The client reads and rasterizes one update at a time off the
+  UI thread, independently of the command writer. Before a generator exists,
   Blink paints a gray box for a loading `<img>` with reserved space.
 * [Static delivery](#static-delivery) is demand-only. Replay the **latest**
   layers when an asset completes. Keep partial and verified data only across
