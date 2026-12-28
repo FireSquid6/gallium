@@ -6,8 +6,6 @@
 
 #include <algorithm>
 
-#include "base/json/json_reader.h"
-#include "base/json/json_writer.h"
 #include "base/rand_util.h"
 #include "base/strings/string_number_conversions.h"
 #include "gallium/protocol/session.h"
@@ -46,7 +44,7 @@ ImagePublication::Ptr ImagePublication::Publish(
   return next;
 }
 
-ImageGrants::ImageGrants(Wire wire) : wire(wire) {}
+ImageGrants::ImageGrants() = default;
 ImageGrants::~ImageGrants() = default;
 ImageGrants& ImageGrants::operator=(ImageGrants&&) = default;
 
@@ -67,9 +65,6 @@ std::optional<base::ListValue> ImageGrants::Pending(Offers& offers,
                                                     std::string_view hash,
                                                     int width,
                                                     int height) const {
-  if (wire == Wire::kPush13) {
-    return base::ListValue().Append("pending").Append(width).Append(height);
-  }
   PendingImage image{width, height,
                      "t" + base::HexEncodeLower(base::RandBytesAsVector(16))};
   if (!offers.emplace(hash, image.id).second) {
@@ -90,9 +85,6 @@ void ImageGrants::Reset() {
 
 bool ImageGrants::Need(std::string_view json,
                        const ImagePublication::Ptr& live) {
-  if (wire != Wire::kDemand) {
-    return false;
-  }
   auto need = ImageNeed::Parse(json);
   if (!need) {
     return false;
@@ -123,17 +115,9 @@ bool ImageGrants::Ack(std::string_view json, base::TimeTicks now) {
   if (!credit || Expired(now)) {
     return false;
   }
-  if (wire == Wire::kDemand) {
-    auto ack = ImageAck::Parse(json);
-    if (!ack || ack->view != credit->view || ack->receipt != credit->receipt) {
-      return false;
-    }
-  } else {
-    auto ack = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC, 3);
-    if (!ack || ack->size() != 2 || ack->FindInt("view") != credit->view ||
-        !ack->FindString("op") || *ack->FindString("op") != "imageAck") {
-      return false;
-    }
+  auto ack = ImageAck::Parse(json);
+  if (!ack || ack->view != credit->view || ack->receipt != credit->receipt) {
+    return false;
   }
   credit.reset();
   deadline = base::TimeTicks::Max();
@@ -150,7 +134,7 @@ ImageGrants::Result ImageGrants::Introduce(ImagePublication::Ptr next,
       (!baseline && !CanContinue(*next))) {
     return Result::kFailed;
   }
-  ImageGrants candidate(wire);
+  ImageGrants candidate;
   candidate.sent = next;
   candidate.generation = baseline ? next->commit : generation;
   candidate.credit = credit;
@@ -164,19 +148,14 @@ ImageGrants::Result ImageGrants::Introduce(ImagePublication::Ptr next,
   }
   for (const auto& [hash, sources] : next->sources) {
     const bool fresh = baseline || !sent->sources.contains(hash);
-    if (wire == Wire::kDemand) {
-      auto& table = fresh ? offers : tokens;
-      auto found = table.find(hash);
-      if (found == table.end() ||
-          !candidate.hashes.emplace(found->second, hash).second) {
-        return Result::kFailed;
-      }
-      candidate.tokens.insert(*found);
+    auto& table = fresh ? offers : tokens;
+    auto found = table.find(hash);
+    if (found == table.end() ||
+        !candidate.hashes.emplace(found->second, hash).second) {
+      return Result::kFailed;
     }
-    if (fresh && wire == Wire::kPush13) {
-      candidate.offsets.emplace(hash, 0);
-      candidate.ready.push_back(hash);
-    } else if (!fresh && offsets.contains(hash)) {
+    candidate.tokens.insert(*found);
+    if (!fresh && offsets.contains(hash)) {
       candidate.offsets.emplace(hash, offsets.at(hash));
     }
   }
@@ -225,24 +204,14 @@ ImageGrants::Result ImageGrants::SendImages(Current current,
       return Result::kFailed;
     }
     size_t count = std::min(remaining, data.size() - offset);
-    batch.chunks.Set(wire == Wire::kDemand ? tokens.at(id) : id,
-                     data.substr(offset, count));
+    batch.chunks.Set(tokens.at(id), data.substr(offset, count));
     advances.push_back(count);
     remaining -= count;
     partial = offset + count < data.size();
   }
-  std::optional<std::string> json;
-  if (wire == Wire::kDemand) {
-    batch.credit.receipt =
-        "r" + base::HexEncodeLower(base::RandBytesAsVector(16));
-    json = batch.Encode();
-  } else {
-    json = base::WriteJson(base::DictValue()
-                               .Set("kind", "images")
-                               .Set("view", sent->view)
-                               .Set("commit", sent->commit)
-                               .Set("chunks", std::move(batch.chunks)));
-  }
+  batch.credit.receipt =
+      "r" + base::HexEncodeLower(base::RandBytesAsVector(16));
+  auto json = batch.Encode();
   if (!json || json->size() > kMaxSnapshotBytes) {
     return Result::kFailed;
   }
@@ -255,9 +224,7 @@ ImageGrants::Result ImageGrants::SendImages(Current current,
     return Result::kFailed;
   }
   credit = std::move(batch.credit);
-  if (wire == Wire::kDemand) {
-    deadline = now + kTimeout;
-  }
+  deadline = now + kTimeout;
   // Only the last entry can be partial. Rotate it behind all survivors.
   for (size_t index = 0; index < advances.size(); ++index) {
     auto hash = std::move(ready.front());

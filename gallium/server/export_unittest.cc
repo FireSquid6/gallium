@@ -66,18 +66,24 @@ PageResult Replay(std::string_view json) {
     auto& asset = value.GetList();
     if (asset[0] == "static") {
       asset[0] = base::Value("pending");
-      bodies.Set(key, std::move(asset[3]));
-      asset.erase(asset.begin() + 3);
+      std::string token = "t" + std::string(key.substr(0, 32));
+      bodies.Set(token, std::move(asset[3]));
+      asset[3] = base::Value(token);
     }
   }
   RenderStream stream;
   auto page = stream.Apply(*base::WriteJson(*frame));
+  while (page.has_value() && page->misses.Take(1)) {
+  }
   for (auto [key, value] : bodies) {
     std::string_view body = value.GetString();
     while (page.has_value() && !body.empty()) {
       const auto chunk = body.substr(0, kImageChunkBytes);
       body.remove_prefix(chunk.size());
-      auto next = stream.Images(1, base::DictValue().Set(key, chunk));
+      auto next = stream.Images({{1, "r0123456789abcdef0123456789abcdef"},
+                                 1,
+                                 1,
+                                 base::DictValue().Set(key, chunk)});
       if (next) {
         page = std::move(*next);
       }

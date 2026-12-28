@@ -83,7 +83,7 @@ def read_until(stream, accept):
 
 def navigate(peer, build, port, visits):
     with peer.makefile('rb') as stream:
-        hello = f'gallium/13\t{build}'
+        hello = f'gallium/14\t{build}'
         send(peer, 'hello\t' + hello)
         assert receive(stream) == 'ready\t' + hello
         send(peer, 'create\tNative')

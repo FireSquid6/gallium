@@ -4,6 +4,7 @@
 
 #include "gallium/client/snapshot.h"
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 
@@ -127,17 +128,30 @@ TEST(SnapshotTest, VideoRequiresExactlyOneBoundedZlibStream) {
   }
 }
 
+constexpr char kToken[] = "t0123456789abcdef0123456789abcdef";
+
+ImageChunks Chunk(int commit, std::string_view part) {
+  return {{1, "r0123456789abcdef0123456789abcdef"},
+          1,
+          commit,
+          base::DictValue().Set(kToken, part)};
+}
+
 TEST(SnapshotTest, PendingImageSurvivesPaintAndReplaysLatestOrder) {
   const auto id = Id(R"(["static",2,1,"/wAA/wD/AP8="])");
-  const auto key = id.substr(1, 64);
   const auto image = base::StrCat(
       {R"(["image",0,0,20,20,)", id, R"(,1,0,2,1,1,0,true,false])"});
-  auto full = Full(image, base::StrCat({id, R"(:["pending",2,1])"}));
+  auto full =
+      Full(image, base::StrCat({id, R"(:["pending",2,1,")", kToken, R"("])"}));
   RenderStream stream;
   auto preview = stream.Apply(full);
   ASSERT_TRUE(preview.has_value());
   EXPECT_EQ(preview->bitmap.getColor(5, 5), SK_ColorLTGRAY);
-  EXPECT_FALSE(stream.Images(1, base::DictValue().Set(key, "/wAA")));
+  auto need = preview->misses.Take(1);
+  ASSERT_TRUE(need);
+  EXPECT_EQ(need->generation, 1);
+  EXPECT_EQ(need->ids, std::vector<std::string>{kToken});
+  EXPECT_FALSE(stream.Images(Chunk(1, "/wAA")));
   auto delta = stream.Apply(base::StrCat({
       R"({"commit":2,"base":1,"width":960,"height":540,"assets":{},
           "layers":[{"id":1,"ops":[)",
@@ -145,20 +159,107 @@ TEST(SnapshotTest, PendingImageSurvivesPaintAndReplaysLatestOrder) {
   ASSERT_TRUE(delta.has_value());
   EXPECT_EQ(delta->bitmap.getColor(5, 5), SK_ColorLTGRAY);
   EXPECT_EQ(delta->bitmap.getColor(15, 5), SK_ColorRED);
-  auto done = stream.Images(2, base::DictValue().Set(key, "/wD/AP8="));
+  EXPECT_FALSE(delta->misses.Take(1));
+  auto done = stream.Images(Chunk(2, "/wD/AP8="));
   ASSERT_TRUE(done && done->has_value());
   EXPECT_EQ((*done)->bitmap.getColor(5, 5), SK_ColorGREEN);
   EXPECT_EQ((*done)->bitmap.getColor(15, 5), SK_ColorRED);
-  EXPECT_EQ(stream.Images(2, base::DictValue().Set(key, "x"))->error(),
-            PageError::kInvalid);
+  auto hit = stream.Apply(R"({"commit":3,"base":2,"width":960,"height":540,
+    "layers":[],"assets":{}})");
+  ASSERT_TRUE(hit.has_value());
+  EXPECT_FALSE(hit->misses.Take(1));
+  EXPECT_EQ(hit->bitmap.getColor(5, 5), SK_ColorGREEN);
+  EXPECT_EQ(stream.Images(Chunk(3, "/wAA"))->error(), PageError::kInvalid);
+}
+
+TEST(SnapshotTest, BatchesOnlyLiveMissesAcrossCrossingPaint) {
+  std::string ops, assets;
+  for (size_t index = 0; index <= kMaxDeliveryIds; ++index) {
+    const auto id = Id(std::to_string(index));
+    const auto token = "t" + id.substr(1, 32);
+    if (index) {
+      ops += ',';
+      assets += ',';
+    }
+    ops += base::StrCat(
+        {R"(["image",0,0,1,1,)", id, R"(,0,0,1,1,1,0,true,false])"});
+    assets += base::StrCat({id, R"(:["pending",1,1,")", token, R"("])"});
+  }
+  RenderStream stream;
+  auto first = stream.Apply(Full(ops, assets));
+  ASSERT_TRUE(first.has_value());
+  auto crossing = stream.Apply(R"({"commit":2,"base":1,"width":960,"height":540,
+    "layers":[],"assets":{}})");
+  ASSERT_TRUE(crossing.has_value());
+  auto batch = first->misses.Take(4);
+  ASSERT_TRUE(batch && batch->Encode());
+  EXPECT_EQ(batch->ids.size(), kMaxDeliveryIds);
+  auto last = crossing->misses.Take(4);
+  ASSERT_TRUE(last && last->Encode());
+  EXPECT_EQ(last->generation, 1);
+  ASSERT_EQ(last->ids.size(), 1u);
+  EXPECT_FALSE(std::ranges::contains(batch->ids, last->ids.front()));
+  EXPECT_FALSE(first->misses.Take(4));
+  EXPECT_FALSE(crossing->misses.Take(4));
+}
+
+TEST(SnapshotTest, DeliveryIsBoundToOneLiveHashAndGeneration) {
+  const auto id = Id(R"(["static",1,1,"AAD//w=="])");
+  const auto image =
+      base::StrCat({R"(["image",0,0,1,1,)", id, R"(,0,0,1,1,1,0,true,false])"});
+  const auto offer =
+      base::StrCat({id, R"(:["pending",1,1,")", kToken, R"("])"});
+  auto full = Full(image, offer);
+  EXPECT_FALSE(
+      RenderStream().Apply(Full(image, offer + "," + offer)).has_value());
+  EXPECT_FALSE(RenderStream().Apply(Full(kRed, offer)).has_value());
+  auto other = image;
+  other.replace(other.find(id), id.size(), Id("other"));
+  auto collision = Full(image + "," + other,
+                        offer + "," + Id("other") + offer.substr(id.size()));
+  EXPECT_FALSE(RenderStream().Apply(collision).has_value());
+  auto reject = [&](ImageChunks chunk, bool request = true) {
+    RenderStream stream;
+    auto page = stream.Apply(full);
+    ASSERT_TRUE(page.has_value());
+    if (request) {
+      ASSERT_TRUE(page->misses.Take(1));
+    }
+    EXPECT_EQ(stream.Images(chunk)->error(), PageError::kInvalid);
+  };
+  reject(Chunk(1, "AAD//w=="), /*request=*/false);
+  reject(Chunk(2, "AAD//w=="));
+  auto future = Chunk(2, "AAD//w==");
+  future.generation = 2;
+  reject(std::move(future));
+  auto unknown = Chunk(1, "AAD//w==");
+  unknown.chunks =
+      base::DictValue().Set("t11111111111111111111111111111111", "AAD//w==");
+  reject(std::move(unknown));
+  RenderStream stream;
+  ASSERT_TRUE(stream.Apply(full)->misses.Take(1));
+  ASSERT_TRUE(stream.Images(Chunk(1, "AAD//w=="))->has_value());
+  auto removed = stream.Apply(R"({"commit":2,"base":1,"width":960,"height":540,
+    "layers":[{"id":1,"ops":[]}],"assets":{}})");
+  ASSERT_TRUE(removed.has_value());
+  EXPECT_FALSE(removed->misses.Take(1));
+  auto again = base::StrCat({R"({"commit":3,"base":2,"width":960,"height":540,
+    "layers":[{"id":1,"ops":[)",
+                             image, R"(]}],"assets":{)", offer, "}}"});
+  again.replace(again.find(kToken), 33, "t11111111111111111111111111111111");
+  auto fresh = stream.Apply(again);
+  ASSERT_TRUE(fresh.has_value());
+  EXPECT_TRUE(fresh->pending_images);
+  ASSERT_TRUE(fresh->misses.Take(1));
+  EXPECT_EQ(stream.Images(Chunk(3, "AAD//w=="))->error(), PageError::kInvalid);
 }
 
 TEST(SnapshotTest, ChargesDeferredDrawsSeparatelyEvenOnCacheHits) {
   const auto id = Id("pending");
   const auto draw = base::StrCat(
       {R"(["image",0,0,20,20,)", id, R"(,0,0,512,512,1,0,true,false])"});
-  const auto assets =
-      base::StrCat({id, R"(:["pending",512,512],)", Id(kImage), ":", kImage});
+  const auto assets = base::StrCat({id, R"(:["pending",512,512,")", kToken,
+                                    R"("],)", Id(kImage), ":", kImage});
   const auto ops = base::StrCat({draw, ",", draw, ",", ImageOp(kImage)});
   RenderStream stream;
   ASSERT_TRUE(stream.Apply(Full(ops, assets)).has_value());
@@ -166,35 +267,46 @@ TEST(SnapshotTest, ChargesDeferredDrawsSeparatelyEvenOnCacheHits) {
       "layers":[{"id":1,"ops":[)",
                              draw, R"(],"suffix":3}],"assets":{}})"});
   EXPECT_EQ(stream.Apply(delta).error(), PageError::kInvalid);
-  auto oversized = base::StrCat({id, R"(:["pending",513,512])"});
+  auto oversized =
+      base::StrCat({id, R"(:["pending",513,512,")", kToken, R"("])"});
   EXPECT_EQ(RenderStream().Apply(Full(draw, oversized)).error(),
             PageError::kInvalid);
 }
 
+TEST(SnapshotTest, MatchingDigestCannotAuthorizeWrongDecodedSize) {
+  const auto id = Id(R"(["static",1,1,"AAAAAAAA"])");
+  const auto image =
+      base::StrCat({R"(["image",0,0,1,1,)", id, R"(,0,0,1,1,1,0,true,false])"});
+  auto full =
+      Full(image, base::StrCat({id, R"(:["pending",1,1,")", kToken, R"("])"}));
+  RenderStream stream;
+  ASSERT_TRUE(stream.Apply(full)->misses.Take(1));
+  EXPECT_FALSE(stream.Images(Chunk(1, "AAAA")));
+  EXPECT_EQ(stream.Images(Chunk(1, "AAAA"))->error(), PageError::kInvalid);
+}
+
 TEST(SnapshotTest, PendingImageRejectsBadBytesAndDropsOnReset) {
   const auto id = Id(R"(["static",1,1,"AAD//w=="])");
-  const auto key = id.substr(1, 64);
   auto image = base::StrCat(
       {R"(["image",0,0,20,20,)", id, R"(,0,0,1,1,0.5,0,true,false])"});
-  auto assets = base::StrCat({id, R"(:["pending",1,1])"});
+  auto assets = base::StrCat({id, R"(:["pending",1,1,")", kToken, R"("])"});
   auto full = Full(image, assets);
-  for (auto data : {"", "AAAAAA==", "AAD//w===", "!!!!!!!!"}) {
+  for (auto data :
+       {"", "AAAAAA==", "AAD//w===", "!!!!!!!!", "AA==", "AAAAAAAAAAAA"}) {
     RenderStream stream;
-    ASSERT_TRUE(stream.Apply(full).has_value());
-    EXPECT_EQ(stream.Images(1, base::DictValue().Set(key, data))->error(),
-              PageError::kInvalid);
+    ASSERT_TRUE(stream.Apply(full)->misses.Take(1));
+    EXPECT_EQ(stream.Images(Chunk(1, data))->error(), PageError::kInvalid);
   }
   RenderStream stream;
-  ASSERT_TRUE(stream.Apply(full).has_value());
-  EXPECT_FALSE(stream.Images(1, base::DictValue().Set(key, "AAD/")));
+  ASSERT_TRUE(stream.Apply(full)->misses.Take(1));
+  EXPECT_FALSE(stream.Images(Chunk(1, "AAD/")));
   stream.Reset();
-  EXPECT_FALSE(stream.Images(1, base::DictValue().Set(key, "/w==")));
+  EXPECT_FALSE(stream.Images(Chunk(1, "/w==")));
   ASSERT_TRUE(stream
                   .Apply(R"({"commit":2,"base":0,"width":1,"height":1,
                                "order":[],"assets":{},"layers":[]})")
                   .has_value());
-  EXPECT_EQ(stream.Images(1, base::DictValue().Set(key, "AAD//w=="))->error(),
-            PageError::kInvalid);
+  EXPECT_FALSE(stream.Images(Chunk(1, "AAD//w==")));
   EXPECT_EQ(RenderStream()
                 .Apply(Full(
                     base::StrCat({R"(["invert"],)", image, R"(,["restore"])"}),

@@ -253,14 +253,10 @@ runtime, delayed-reply method, fixtures and limits.
   a tab switch, a requested reset (`reset`) or recovery after unsupported
   content starts from base zero. See the [protocol](../protocol/README.md).
 
-### Staged image sender (not live)
+### Demand-only static image sender (protocol 14)
 
-`Stream` still selects `ImageGrants::Wire::kPush13`: three-field pending
-images, automatic transfer, view-only ACK. There is no peer switch. With the
-client cache, request batching, receipt echo and coordinated session version
-bump, select `kDemand` there and remove the `kPush13` branches in
-`image_grants.cc` (pending encoding, initial enqueue, chunk encoding and ACK).
-Keep the demand deadlines in `Stream` and `SocketStream`.
+Both display roles request referenced misses by attachment-local token.
+There is no push fallback or client-directed network fetch.
 
 `Update` stages random delivery IDs for new static references. Only a
 successful, still-current paint write installs them. `need` runs on the socket
@@ -372,7 +368,7 @@ gallium/provision.sh --out "$out" --server me@browser --client workstation \
   `--restart` **loses all live sessions**. Only runtime files are replaced;
   profile, cache, existing unit and drop-ins stay in place. A missing unit
   is installed, not enabled. The server is started even on first install.
-  The script verifies service state, socket ownership/modes and a `gallium/13`
+  The script verifies service state, socket ownership/modes and a `gallium/14`
   hello from the client host. No session is selected or created.
 - `--launch` requests the native picker through the client's existing
   Wayland systemd user environment. It neither injects display credentials

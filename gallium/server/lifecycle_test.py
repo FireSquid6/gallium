@@ -23,7 +23,7 @@ class Peer:
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         self.reader = bridge.stdout
         self.writer = bridge.stdin
-        identity = 'gallium/13\t' + build
+        identity = 'gallium/14\t' + build
         self.exchange('hello\t' + identity, 'ready\t' + identity)
 
     def send(self, text, width):

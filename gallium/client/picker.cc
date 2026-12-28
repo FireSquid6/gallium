@@ -502,6 +502,8 @@ class Picker final : public views::View,
   bool AcceleratorPressed(const ui::Accelerator& accelerator) override;
   void ReadPage();
   void Present(Update update);
+  void SendFlow(std::optional<std::string> json, bool demand = false);
+  void RequestImages();
   void ShowState(BrowserState state);
   void Send(std::string_view op, base::DictValue fields = {});
   bool Queue(Command command, bool move);
@@ -564,6 +566,8 @@ class Picker final : public views::View,
   scoped_refptr<base::SingleThreadTaskRunner> reader_;
   scoped_refptr<base::SequencedTaskRunner> writer_;
   scoped_refptr<Connection> connection_;
+  ImageMisses misses_;
+  bool requesting_ = false;
   std::deque<Command> pending_;
   bool writing_ = false;
   bool last_move_ = false;
@@ -882,6 +886,40 @@ void Picker::TabSelectedAt(int index) {
   }
 }
 
+void Picker::SendFlow(std::optional<std::string> json, bool demand) {
+  auto done = base::BindOnce(
+      [](base::WeakPtr<Picker> picker, bool demand, SessionStatus status) {
+        if (!picker) {
+          return;
+        }
+        if (status != SessionStatus::kOk) {
+          picker->Retry();
+        } else if (demand) {
+          picker->requesting_ = false;
+          picker->RequestImages();
+        }
+      },
+      weak_.GetWeakPtr(), demand);
+  if (!PostFlow(*writer_, std::move(json),
+                base::BindOnce(&Connection::Send, connection_),
+                std::move(done))) {
+    Retry();
+  }
+}
+
+void Picker::RequestImages() {
+  if (requesting_ || !writer_ || connection_->ResetPending(state_.view)) {
+    return;
+  }
+  auto need = misses_.Take(state_.view);
+  if (!need) {
+    return;
+  }
+  // Keep at most one batch posted so input and credits get a writer turn.
+  requesting_ = true;
+  SendFlow(need->Encode(), /*demand=*/true);
+}
+
 void Picker::Send(std::string_view op, base::DictValue fields) {
   if (!connection_ || !writer_) {
     return;
@@ -895,21 +933,6 @@ void Picker::Send(std::string_view op, base::DictValue fields) {
   if (op == "mouse" || op == "key" || op == "copy" || op == "cut" ||
       op == "paste") {
     fields.Set("presented", page_->presented());
-  }
-  if (op == "audioAck" || op == "imageAck") {
-    auto done = base::BindOnce(
-        [](base::WeakPtr<Picker> picker, SessionStatus status) {
-          if (picker && status != SessionStatus::kOk) {
-            picker->Retry();
-          }
-        },
-        weak_.GetWeakPtr());
-    if (!PostCredit(*writer_, state_, op,
-                    base::BindOnce(&Connection::Send, connection_),
-                    std::move(done))) {
-      Retry();
-    }
-    return;
   }
   auto* type = fields.FindString("type");
   if ((op == "mouse" || op == "key") && type && *type == "down") {
@@ -944,6 +967,7 @@ void Picker::Send(std::string_view op, base::DictValue fields) {
     audio_.Stop();
   }
   if (op == "reset") {
+    misses_ = {};
     connection_->ResetView(state_.view);
     fprintf(stderr, "gallium request snapshot\n");
   }
@@ -1040,6 +1064,8 @@ void Picker::ClearWork() {
   video_layer_ = 0;
   audio_.Stop();
   pending_.clear();
+  misses_ = {};
+  requesting_ = false;
   writing_ = last_move_ = false;
   writer_.reset();
   state_ = {};
@@ -1087,6 +1113,7 @@ void Picker::ShowState(BrowserState state) {
   if (authority_changed) {
     video_layer_ = 0;
     audio_.Stop();
+    misses_ = {};
     DiscardInput(pending_, changed ? 0 : state.view);
     last_move_ = false;
   }
@@ -1299,14 +1326,14 @@ void Picker::Present(Update update) {
     if (video_layer_ == packet->layer && state_.claim) {
       audio_.Push(*packet);
     }
-    Send("audioAck");
+    SendFlow(EncodeCommand(state_, "audioAck"));
     if (connection_) {
       ReadPage();
     }
     return;
   }
   if (auto* progress = std::get_if<ImageProgress>(&update)) {
-    Send("imageAck");
+    SendFlow(progress->credit.Encode());
     if (!connection_) {
       return;
     }
@@ -1345,12 +1372,16 @@ void Picker::Present(Update update) {
       } else {
         render_status_ = result->pending_images ? u"Loading images…" : u"";
       }
-      if (!connection_->ResetPending(state_.view) &&
-          !page_->ShowPage(state_, *result)) {
-        Close(u"Invalid page identity — connection closed.");
-        return;
+      if (!connection_->ResetPending(state_.view)) {
+        if (!page_->ShowPage(state_, *result)) {
+          Close(u"Invalid page identity — connection closed.");
+          return;
+        }
+        misses_ = std::move(result->misses);
+        RequestImages();
       }
     } else {
+      misses_ = {};
       page_->ClearPage();
       switch (result.error()) {
         case PageError::kOffline:

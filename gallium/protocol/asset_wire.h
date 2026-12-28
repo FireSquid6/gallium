@@ -14,7 +14,7 @@
 
 namespace gallium {
 
-// Proposed schema only. Parsing establishes neither authority nor freshness.
+// Parsing establishes neither authority nor freshness.
 inline constexpr size_t kMaxDeliveryIds = 128;
 
 struct PendingImage {

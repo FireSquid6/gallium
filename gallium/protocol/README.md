@@ -47,7 +47,7 @@ whitespace. At most 128 names; the complete list fits in one frame.
 
 | Request (tab-separated fields) | Reply |
 | --- | --- |
-| `hello`, `gallium/13`, build ID | `ready`, `gallium/13`, same ID; or `incompatible` then close |
+| `hello`, `gallium/14`, build ID | `ready`, `gallium/14`, same ID; or `incompatible` then close |
 | `list` | `names` followed by zero or more name fields |
 | `create`, name | `created`, `exists` or `full` |
 | `select`, name | `selected`, reconnect ID; or `missing` or `full` |
@@ -88,7 +88,7 @@ state determines control. A `kind: "clipboard"` response echoes the positive
 The client ignores stale intents, including after blur, tab or control change.
 
 Commands use `op` plus the following fields, in addition to `view`. Except
-for `newTab`, `destroySession`, `selectTab`, `reset`, `imageAck` and `takeover`, every
+for `newTab`, `destroySession`, `selectTab`, `reset`, `need`, `imageAck`, `audioAck` and `takeover`, every
 command also carries the current `claim`. Check ownership, view and claim at
 dispatch. Drop stale commands even if the same attachment regains control.
 
@@ -244,23 +244,17 @@ connection.
   or disconnect. Chromium remains the playback clock; late PCM is not replayed
   to catch up after a stall. The client primes at 50 ms, buffers at most
   150 ms, discards relative delays over 150 ms and idles out after 150 ms.
-* Eligible static generator images outside masks/filters use `["pending",w,h]`
+* Eligible static generator images outside masks/filters use `["pending",w,h,T]`
   (ID hashes the **complete** `["static",w,h,base64RGBA]`). Charge dimensions
   immediately. Validate the long draw as usual and paint light gray at the
   same position, clip, alpha and order until verified. Animated images,
   embedded glyphs and authorized media stay inline. Before a generator exists,
   Blink paints a gray box for a loading `<img>` with reserved space.
-* `{"kind":"images","view":V,"commit":N,"chunks":{ID:base64Part,...}}`
-  appends in stream order to live pending IDs only (1–128 nonempty parts,
-  ≤65536 total payload bytes). N names the current paint, not a new commit.
-  Reject overrun, wrong view/commit, repeated completion or invalid digest,
-  encoding or length. Replay the **latest** layers when an asset completes.
-  Keep partial data only across deltas retaining its ID. Reset, unsupported,
-  selection and disconnect retire it with the baseline. While awaiting reset,
-  discard queued chunks but return their credit.
-* At most one image message per attachment is outstanding. `imageAck` with
-  that message's view returns its credit only; it cannot request assets or
-  change control. Service input and queued paint before another chunk.
+* [Static delivery](#static-delivery) is demand-only. Replay the **latest**
+  layers when an asset completes. Keep partial and verified data only across
+  deltas retaining its reference. Reset, unsupported, selection, claim change
+  and disconnect retire it with the baseline. Service input and queued paint
+  before another chunk.
 * `["rect",x,y,w,h,ARGBhex,aa]` and `["clip",x,y,w,h,aa]` fill and intersect
   respectively, with a mandatory boolean antialias flag.
   `["shape",ID,ARGBhex,style,width,cap,join,miter,blend,aa]` draws a path with
@@ -326,11 +320,12 @@ connection.
   draw, including crops and cache hits, even after deferred completion. Up to eight nested groups and 32 Mi pixels of
   cumulative device clips for groups and shadows. Coordinates within ±262144.
 
-## Proposed static delivery (not deployed)
+## Static delivery
 
-`asset_wire.h` defines codecs only. The current endpoints still use the
-formats above. Switch both together with a protocol version bump. No
-transport command or source lookup is added by these codecs.
+Protocol 14 uses `asset_wire.h` for both observers and controllers. After a
+successful paint, request only referenced misses. Inherit requests across
+ordinary deltas, never restart on duplicate demand, and discard unreferenced
+entries. No durable cache, hash lookup command or automatic push.
 
 * `assets[H] = ["pending",w,h,T]` retains the content hash H for verification.
   T is `t` followed by 32 lowercase hex digits (fresh random 128 bits per

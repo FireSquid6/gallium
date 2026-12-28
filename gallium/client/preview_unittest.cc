@@ -794,23 +794,23 @@ TEST_F(PreviewTest, CreditsSurviveUserQueueCancellationOnOriginalView) {
   Paint();
   ASSERT_TRUE(Wheel(-10));
   int replies = 0;
-  for (auto op : {"imageAck", "audioAck"}) {
-    ASSERT_TRUE(
-        PostCredit(*tasks.GetMainThreadTaskRunner(), state, op,
-                   base::BindLambdaForTesting([&](Command command) {
-                     return stream.Write(client, command);
-                   }),
-                   base::BindLambdaForTesting([&](SessionStatus status) {
-                     EXPECT_EQ(status, SessionStatus::kOk);
-                     ++replies;
-                   })));
+  ImageAck ack{1, "r0123456789abcdef0123456789abcdef"};
+  for (auto json : {ack.Encode(), EncodeCommand(state, "audioAck")}) {
+    ASSERT_TRUE(PostFlow(*tasks.GetMainThreadTaskRunner(), std::move(json),
+                         base::BindLambdaForTesting([&](Command command) {
+                           return stream.Write(client, command);
+                         }),
+                         base::BindLambdaForTesting([&](SessionStatus status) {
+                           EXPECT_EQ(status, SessionStatus::kOk);
+                           ++replies;
+                         })));
   }
   state = std::get<BrowserState>(Deliver(State(2)));
   queue.clear();
   display.Clear();
   tasks.RunUntilIdle();
   EXPECT_EQ(replies, 2);
-  EXPECT_EQ(link.server.ReadCommand().value(), R"({"op":"imageAck","view":1})");
+  EXPECT_EQ(link.server.ReadCommand().value(), ack.Encode());
   EXPECT_EQ(link.server.ReadCommand().value(), R"({"op":"audioAck","view":1})");
   EXPECT_TRUE(link.peer.input.empty());
 }

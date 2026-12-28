@@ -89,6 +89,7 @@ struct AudioPacket {
 struct SessionDestroyed {};
 
 struct ImageProgress {
+  ImageAck credit;
   std::optional<PageResult> page;
 };
 using Update = std::variant<BrowserState,
@@ -115,11 +116,10 @@ struct Command {
 void DiscardInput(std::deque<Command>& pending, int view);
 
 // Independent of the cancellable user queue, but ordered on the same writer.
-bool PostCredit(base::SequencedTaskRunner& writer,
-                const BrowserState& state,
-                std::string_view op,
-                base::OnceCallback<SessionStatus(Command)> send,
-                base::OnceCallback<void(SessionStatus)> done);
+bool PostFlow(base::SequencedTaskRunner& writer,
+              std::optional<std::string> json,
+              base::OnceCallback<SessionStatus(Command)> send,
+              base::OnceCallback<void(SessionStatus)> done);
 
 // The selected view owns the only live render baseline.
 class BrowserStream {
@@ -142,6 +142,7 @@ class BrowserStream {
   WheelStamp started_ GUARDED_BY(wheel_lock_);
   WheelStamp sent_ GUARDED_BY(wheel_lock_);
   bool failed_ GUARDED_BY(wheel_lock_) = false;
+  std::string last_receipt_;
   bool resetting_ = false;
   int view_ = 0;
   int claim_ = 0;

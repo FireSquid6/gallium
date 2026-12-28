@@ -110,12 +110,10 @@ void DiscardInput(std::deque<Command>& pending, int view) {
   pending.push_back(std::move(keep));
 }
 
-bool PostCredit(base::SequencedTaskRunner& writer,
-                const BrowserState& state,
-                std::string_view op,
-                base::OnceCallback<SessionStatus(Command)> send,
-                base::OnceCallback<void(SessionStatus)> done) {
-  auto json = EncodeCommand(state, op);
+bool PostFlow(base::SequencedTaskRunner& writer,
+              std::optional<std::string> json,
+              base::OnceCallback<SessionStatus(Command)> send,
+              base::OnceCallback<void(SessionStatus)> done) {
   return json && writer.PostTaskAndReplyWithResult(
                      FROM_HERE,
                      base::BindOnce(std::move(send), Command{std::move(*json)}),
@@ -220,8 +218,7 @@ Update BrowserStream::Decode(std::string_view json, WheelStamp started) {
     } else {
       retired_epoch_ = highest_epoch_;
     }
-    root->Remove("view");
-    auto page = render_->ApplyParsed(std::move(*root), json.size());
+    auto page = render_->ApplyParsed(std::move(*root), json);
     if (page.has_value()) {
       page->view = view_;
       page->claim = claim_;
@@ -246,11 +243,15 @@ Update BrowserStream::Decode(std::string_view json, WheelStamp started) {
     return AudioPacket{layer, audio_ticks_, std::move(decoded)};
   }
   if (kind && *kind == "images") {
-    auto* chunks = root->FindDict("chunks");
-    if (view != view_ || !render_ || !chunks || root->size() != 4) {
+    auto images = ImageChunks::Parse(json);
+    if (!images || images->credit.receipt == last_receipt_) {
       return invalid;
     }
-    auto page = render_->Images(root->FindInt("commit").value_or(0), *chunks);
+    last_receipt_ = images->credit.receipt;
+    if (view != view_ || !render_ || resetting_) {
+      return ImageProgress{std::move(images->credit), std::nullopt};
+    }
+    auto page = render_->Images(*images);
     if (page && !page->has_value()) {
       return invalid;
     }
@@ -258,7 +259,7 @@ Update BrowserStream::Decode(std::string_view json, WheelStamp started) {
       (*page)->view = view_;
       (*page)->claim = claim_;
     }
-    return ImageProgress{std::move(page)};
+    return ImageProgress{std::move(images->credit), std::move(page)};
   }
   if (kind && *kind == "inspection") {
     int ticket = root->FindInt("ticket").value_or(0);
@@ -340,6 +341,9 @@ Update BrowserStream::Decode(std::string_view json, WheelStamp started) {
   if (view != view_ || claim_ != state->claim) {
     retired_epoch_ = highest_epoch_;
     download_size_ = 0;
+    if (view == view_ && render_) {
+      render_->Reset();
+    }
   }
   claim_ = state->claim;
   ticket_ = state->ticket;
@@ -362,14 +366,16 @@ void BrowserStream::Reset(int view) {
 std::optional<std::string> EncodeCommand(const BrowserState& state,
                                          std::string_view op,
                                          base::DictValue fields) {
+  if (op == "need" || op == "imageAck") {
+    return std::nullopt;
+  }
   if (op == "selectTab" && fields.FindInt("target").value_or(0) <= 0) {
     return std::nullopt;
   }
   const bool session_op =
       op == "newTab" || op == "destroySession" || op == "selectTab";
-  const bool requires_claim = !session_op && op != "reset" &&
-                              op != "takeover" && op != "imageAck" &&
-                              op != "audioAck";
+  const bool requires_claim =
+      !session_op && op != "reset" && op != "takeover" && op != "audioAck";
   if (state.view < 0 || (!state.view && !session_op) ||
       (requires_claim && state.claim <= 0) || fields.contains("claim")) {
     return std::nullopt;

@@ -395,24 +395,29 @@ TEST_F(ComposeTest, StaticGrantRequiresSuccessfulCurrentHandoff) {
   };
   auto fail = [](std::string_view) { return false; };
   using Result = ImageGrants::Result;
-  ImageGrants grants(ImageGrants::Wire::kPush13);
+  ImageGrants grants;
+  ImageGrants::Offers offers;
+  ASSERT_TRUE(grants.Pending(offers, id, 512, 512));
   EXPECT_EQ(grants.SendImages(current, write), Result::kCancelled);
-  EXPECT_EQ(grants.Introduce(first, true, "paint", current, fail),
+  EXPECT_EQ(grants.Introduce(first, true, "paint", current, fail, offers),
             Result::kFailed);
   EXPECT_FALSE(grants.sent);
-  EXPECT_EQ(grants.Introduce(first, true, "paint", current,
-                             [&](std::string_view) {
-                               live.reset();
-                               return true;
-                             }),
+  EXPECT_EQ(grants.Introduce(
+                first, true, "paint", current,
+                [&](std::string_view) {
+                  live.reset();
+                  return true;
+                },
+                offers),
             Result::kCancelled);
   EXPECT_FALSE(grants.sent);
-  EXPECT_EQ(grants.Introduce(first, true, "paint", current, write),
+  EXPECT_EQ(grants.Introduce(first, true, "paint", current, write, offers),
             Result::kCancelled);
   EXPECT_EQ(writes, 0);
   live = first;
-  ASSERT_EQ(grants.Introduce(first, true, "paint", current, write),
+  ASSERT_EQ(grants.Introduce(first, true, "paint", current, write, offers),
             Result::kSent);
+  ASSERT_TRUE(grants.Need(*ImageNeed{1, 10, {offers.at(id)}}.Encode(), live));
   EXPECT_EQ(grants.SendImages(current, fail), Result::kFailed);
   EXPECT_EQ(grants.offsets.at(id), 0u);
   grants.ready.front() = "unlisted";
@@ -421,8 +426,7 @@ TEST_F(ComposeTest, StaticGrantRequiresSuccessfulCurrentHandoff) {
   EXPECT_EQ(writes, 1);
   ASSERT_EQ(grants.SendImages(current, write), Result::kSent);
   EXPECT_EQ(grants.offsets.at(id), kImageChunkBytes);
-  EXPECT_TRUE(
-      grants.Ack(R"({"op":"imageAck","view":1})", base::TimeTicks::Now()));
+  EXPECT_TRUE(grants.Ack(*grants.credit->Encode(), base::TimeTicks::Now()));
   live = ImagePublication::Publish(frame, 1, 2, 11, first);
   ASSERT_EQ(grants.Introduce(live, false, "delta", current, write),
             Result::kSent);
@@ -445,8 +449,11 @@ TEST_F(ComposeTest, StaticGrantRequiresSuccessfulCurrentHandoff) {
     EXPECT_FALSE(grants.CanContinue(*live));
   }
   EXPECT_EQ(writes, 3);
-  ASSERT_EQ(grants.Introduce(live, true, "reset", current, write),
+  offers.clear();
+  ASSERT_TRUE(grants.Pending(offers, id, 512, 512));
+  ASSERT_EQ(grants.Introduce(live, true, "reset", current, write, offers),
             Result::kSent);
+  ASSERT_TRUE(grants.Need(*ImageNeed{1, 13, {offers.at(id)}}.Encode(), live));
   EXPECT_EQ(grants.generation, 13);
   EXPECT_EQ(grants.offsets.at(id), 0u);
   EXPECT_EQ(grants.SendImages(
@@ -463,7 +470,7 @@ TEST_F(ComposeTest, StaticGrantRequiresSuccessfulCurrentHandoff) {
 class DemandTest : public ComposeTest {
  protected:
   using Result = ImageGrants::Result;
-  ImageGrants grants{ImageGrants::Wire::kDemand};
+  ImageGrants grants;
   ImagePublication::Ptr live;
   base::TimeTicks now = base::TimeTicks() + base::Seconds(1);
   std::optional<ImageChunks> batch;

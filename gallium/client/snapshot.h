@@ -5,12 +5,17 @@
 #ifndef GALLIUM_CLIENT_SNAPSHOT_H_
 #define GALLIUM_CLIENT_SNAPSHOT_H_
 
+#include <atomic>
+#include <deque>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <utility>
 
 #include "base/types/expected.h"
 #include "base/values.h"
+#include "gallium/protocol/asset_wire.h"
 #include "gallium/protocol/scroll.h"
 #include "third_party/skia/include/core/SkBitmap.h"
 
@@ -21,6 +26,20 @@ inline constexpr int kMaxViewportDimension = 2048;
 // Preflight a complete capture with the same decoder and limits as the client,
 // but no raster device. Only browser composition may introduce missing-frame.
 bool ValidatePaint(const base::DictValue& state, size_t bytes, bool composed);
+
+// Only the request bit crosses from the UI writer pump to the raster worker.
+struct Delivery {
+  explicit Delivery(std::string token) : id(std::move(token)) {}
+  const std::string id;
+  int introduced = 0;
+  std::atomic_bool requested = false;
+};
+
+struct ImageMisses {
+  int generation = 0;
+  std::deque<std::shared_ptr<Delivery>> pending;
+  std::optional<ImageNeed> Take(int view);
+};
 
 struct Page {
   int commit;
@@ -34,6 +53,7 @@ struct Page {
   SkBitmap strip = {};
   int view = 0;
   int claim = 0;
+  ImageMisses misses = {};
 };
 
 enum class PageError { kOffline, kInvalid, kUnsupported, kNeedReset, kWaiting };
@@ -46,8 +66,8 @@ class RenderStream {
   ~RenderStream();
 
   PageResult Apply(std::string_view json);
-  PageResult ApplyParsed(base::DictValue root, size_t bytes);
-  std::optional<PageResult> Images(int commit, const base::DictValue& chunks);
+  PageResult ApplyParsed(base::DictValue root, std::string_view json);
+  std::optional<PageResult> Images(const ImageChunks& images);
   void Reset();
 
  private:

@@ -98,6 +98,7 @@ struct Asset {
   sk_sp<SkImage> image;
   SkISize dimensions = SkISize::MakeEmpty();
   bool deferred = false;
+  std::shared_ptr<Delivery> delivery;
   std::string pending;
   size_t cost = 0;
 };
@@ -158,11 +159,20 @@ bool DecodeAsset(const base::ListValue& data,
     return verbs && !verbs->empty() && verbs->size() <= remaining &&
            DecodePath(*verbs, even_odd, asset);
   }
-  const bool pending = !capture && data.size() == 3 && data[0] == "pending";
+  if (!capture && !data.empty() && data[0] == "pending") {
+    auto offer = PendingImage::Parse(data);
+    if (!offer) {
+      return false;
+    }
+    asset.dimensions = SkISize::Make(offer->width, offer->height);
+    asset.cost = offer->width * offer->height * 4;
+    asset.deferred = true;
+    asset.delivery = std::make_shared<Delivery>(std::move(offer->id));
+    return true;
+  }
   const bool body = capture && data.size() == 4 && data[0] == "static";
   const bool compressed = data.size() == 4 && data[0] == "video-zlib";
-  if (!pending && !body && !compressed &&
-      (data.size() != 4 || data[0] != "image")) {
+  if (!body && !compressed && (data.size() != 4 || data[0] != "image")) {
     return false;
   }
   int width = data[1].GetIfInt().value_or(0);
@@ -174,10 +184,6 @@ bool DecodeAsset(const base::ListValue& data,
   size_t bytes = width * height * 4;
   asset.dimensions = SkISize::Make(width, height);
   asset.cost = bytes;
-  if (pending) {
-    asset.deferred = true;
-    return bytes <= kMaxImageBytes;
-  }
   const auto* encoded = data[3].GetIfString();
   const size_t encoded_limit = (bytes + 2) / 3 * 4;
   if (bytes > (body ? kMaxImageBytes : remaining) || !encoded ||
@@ -817,7 +823,24 @@ bool StableEdges(const base::ListValue& ops) {
 
 }  // namespace
 
+std::optional<ImageNeed> ImageMisses::Take(int view) {
+  ImageNeed need{view, generation, {}};
+  while (!pending.empty() && need.ids.size() < kMaxDeliveryIds) {
+    auto delivery = std::move(pending.front());
+    pending.pop_front();
+    if (!delivery->requested.exchange(true)) {
+      need.ids.push_back(delivery->id);
+    }
+  }
+  if (need.ids.empty()) {
+    return std::nullopt;
+  }
+  return need;
+}
+
 struct RenderStream::State {
+  int generation = 0;
+  std::map<std::string, std::string> hashes;
   int video_layer = 0;
   int width = 0;
   int height = 0;
@@ -936,10 +959,15 @@ PageResult RenderStream::Apply(std::string_view json) {
   auto root = json.size() <= kMaxSnapshotBytes
                   ? base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC, 8)
                   : std::nullopt;
-  return ApplyParsed(root ? std::move(*root) : base::DictValue(), json.size());
+  return ApplyParsed(
+      root && !root->contains("view") ? std::move(*root) : base::DictValue(),
+      json);
 }
 
-PageResult RenderStream::ApplyParsed(base::DictValue root, size_t bytes) {
+PageResult RenderStream::ApplyParsed(base::DictValue root,
+                                     std::string_view json) {
+  const size_t bytes = json.size();
+  const bool view = root.Remove("view");
   constexpr auto invalid = base::unexpected(PageError::kInvalid);
   // Move out the baseline: any early failure discards partial changes.
   auto state = std::move(state_);
@@ -955,7 +983,8 @@ PageResult RenderStream::ApplyParsed(base::DictValue root, size_t bytes) {
                     height <= kMaxViewportDimension;
   if (const auto* error = root.FindString("error");
       error && (*error == "unsupported" || *error == "waiting") &&
-      (root.size() == 2 || (root.size() == 4 && valid_size))) {
+      (root.size() == 2 || (root.size() == 4 && valid_size)) &&
+      std::cmp_equal(std::ranges::count(json, ':'), root.size() + view)) {
     waiting_ = false;
     return base::unexpected(*error == "waiting" ? PageError::kWaiting
                                                 : PageError::kUnsupported);
@@ -978,8 +1007,22 @@ PageResult RenderStream::ApplyParsed(base::DictValue root, size_t bytes) {
       root.size() != 6u + !!order + !!video + !!grant) {
     return invalid;
   }
+  // Valid paint strings contain no colons. Count the original members before
+  // accepting a dictionary in which JSONReader may have collapsed duplicates.
+  size_t members =
+      root.size() + view + assets->size() + (record ? record->size() : 0);
+  for (const auto& layer : *layers) {
+    if (!layer.is_dict()) {
+      return invalid;
+    }
+    members += layer.GetDict().size();
+  }
+  if (!std::cmp_equal(std::ranges::count(json, ':'), members)) {
+    return invalid;
+  }
   if (!base_id) {
     state = std::make_unique<State>();
+    state->generation = commit;
   } else if (base_id != baseline) {
     if (waiting_) {
       return base::unexpected(PageError::kWaiting);
@@ -1031,31 +1074,34 @@ PageResult RenderStream::ApplyParsed(base::DictValue root, size_t bytes) {
   return Raster(std::move(state), *assets, bytes, layers->size(), base_id);
 }
 
-std::optional<PageResult> RenderStream::Images(int commit,
-                                               const base::DictValue& chunks) {
-  if (waiting_) {
+std::optional<PageResult> RenderStream::Images(const ImageChunks& images) {
+  if (waiting_ || (!state_ && images.generation <= last_commit_) ||
+      (state_ && images.generation < state_->generation)) {
     return std::nullopt;
   }
   auto state = std::move(state_);
   constexpr auto invalid = base::unexpected(PageError::kInvalid);
-  if (!state || commit != last_commit_ || chunks.empty() ||
-      chunks.size() > 128) {
+  if (!state || images.generation != state->generation ||
+      images.commit != last_commit_ || images.chunks.empty() ||
+      images.chunks.size() > kMaxDeliveryIds) {
     return invalid;
   }
   bool changed = false;
   size_t remaining = kImageChunkBytes;
-  for (auto [id, value] : chunks) {
-    auto found = state->assets.find(id);
+  for (auto [token, value] : images.chunks) {
+    auto found = state->hashes.find(token);
     const auto* part = value.GetIfString();
-    if (found == state->assets.end() || !part || part->empty() ||
+    if (found == state->hashes.end() || !part || part->empty() ||
         part->size() > remaining) {
       return invalid;
     }
     remaining -= part->size();
-    auto& asset = found->second;
-    size_t expected = (asset.cost + 2) / 3 * 4;
-    if (asset.image || asset.dimensions.isEmpty() ||
-        asset.pending.size() + part->size() > expected) {
+    const auto& id = found->second;
+    auto& asset = state->assets.at(id);
+    const size_t expected = (asset.cost + 2) / 3 * 4;
+    const size_t total = asset.pending.size() + part->size();
+    if (asset.image || !asset.delivery->requested || total > expected ||
+        (total < expected && part->ends_with('='))) {
       return invalid;
     }
     asset.pending.append(*part);
@@ -1118,6 +1164,29 @@ PageResult RenderStream::Raster(std::unique_ptr<State> state,
   if (replay.introduced != assets.size()) {
     return invalid;
   }
+  auto previous = std::exchange(state->hashes, {});
+  ImageMisses misses{state->generation, {}};
+  for (const auto& [hash, asset] : replay.used) {
+    if (!asset.delivery) {
+      continue;
+    }
+    const auto& token = asset.delivery->id;
+    auto old = previous.find(token);
+    if ((old != previous.end() && old->second != hash) ||
+        !state->hashes.emplace(token, hash).second) {
+      return invalid;
+    }
+    if (old == previous.end()) {
+      asset.delivery->introduced = last_commit_;
+    }
+    if (!asset.delivery->requested) {
+      misses.pending.push_back(asset.delivery);
+    }
+  }
+  // Newly introduced low hashes must not starve older unsent misses.
+  if (misses.pending.size() > kMaxDeliveryIds) {
+    std::ranges::sort(misses.pending, {}, &Delivery::introduced);
+  }
   state->assets = std::move(replay.used);
   if (state->scroll && state->strip.isNull()) {
     state->strip = state->RasterStrip();
@@ -1130,10 +1199,17 @@ PageResult RenderStream::Raster(std::unique_ptr<State> state,
   state_ = std::move(state);
   waiting_ = false;
   bitmap.setImmutable();
-  return Page{
-      last_commit_,           std::move(bitmap),     replay.protected_images,
-      replay.missing_content, replay.pending_images, state_->video_layer,
-      state_->scroll,         state_->strip};
+  return Page{last_commit_,
+              std::move(bitmap),
+              replay.protected_images,
+              replay.missing_content,
+              replay.pending_images,
+              state_->video_layer,
+              state_->scroll,
+              state_->strip,
+              0,
+              0,
+              std::move(misses)};
 }
 
 }  // namespace gallium

@@ -43,6 +43,7 @@ class Page:
         self.order = []
         self.allowed = set()
         self.chunks = set()
+        self.tokens = {}
         self.commit = 0
         self.errors = []
 
@@ -51,32 +52,44 @@ class Page:
         if event.get('kind') == 'state':
             self.state = event
         elif event.get('kind') == 'images':
-            for key, chunk in event['chunks'].items():
+            assert event['generation'] == self.generation and event['commit'] == self.commit
+            for token, chunk in event['chunks'].items():
+                key = self.tokens.pop(token)
                 assert IDS.get(key) in self.allowed, key
                 name = IDS[key]
                 width, height = (14, 16) if name == 'broken' else (SIZE, SIZE)
                 body = json.dumps(['static', width, height, chunk], separators=(',', ':'))
                 assert hashlib.sha256(body.encode()).hexdigest() == key
                 self.chunks.add(name)
-            self.peer.command('imageAck', self.view)
+            self.peer.command('imageAck', self.view, receipt=event['receipt'])
         elif 'error' in event:
             self.errors.append(event['error'])
             self.commit = 0
         elif 'commit' in event:
             if not event['base']:
                 self.layers = {}
+                self.tokens.clear()
+                self.generation = event['commit']
             else:
                 assert event['base'] == self.commit
             self.commit = event['commit']
+            ids = []
             for key, asset in event['assets'].items():
                 if asset[0] in ('pending', 'image', 'static', 'video-zlib'):
                     assert IDS.get(key) in self.allowed, key
+                if asset[0] == 'pending':
+                    assert len(asset) == 4 and asset[3] not in self.tokens
+                    self.tokens[asset[3]] = key
+                    ids.append(asset[3])
             self.order = event.get('order', self.order)
             for layer in event['layers']:
                 if 'ops' in layer:
                     count = layer.get('suffix', 0)
                     tail = self.layers.get(layer['id'], [])[-count:] if count else []
                     self.layers[layer['id']] = layer['ops'] + tail
+            if ids:
+                assert {self.tokens[token] for token in ids} <= {op[5] for op in self.ops('image')}
+                self.peer.command('need', self.view, generation=self.generation, ids=ids)
         return event
 
     def wait(self, ready):

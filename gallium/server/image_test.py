@@ -33,18 +33,22 @@ def check(host, build, page='first'):
         claim = state['claim']
         peer.command('navigate', view, claim=claim,
                      url='http://127.0.0.1:38794/' + page)
-        pending = set()
-        first = None
-        while not first or pending != expected.keys():
+        pending = {}
+        while set(pending.values()) != expected.keys():
             event = peer.until(view=view)
-            if event.get('kind') == 'images':
-                assert not first and event['chunks'].keys() <= pending
-                first = event
-                assert sum(map(len, first['chunks'].values())) == 65536
+            assert event.get('kind') != 'images'
+            if event.get('base') == 0:
+                generation = event['commit']
+                pending.clear()
             for key, asset in event.get('assets', {}).items():
                 if asset[0] == 'pending':
-                    assert key in expected and asset == ['pending', 512, 512]
-                    pending.add(key)
+                    assert key in expected and asset[:3] == ['pending', 512, 512]
+                    assert len(asset) == 4 and asset[3] not in pending
+                    pending[asset[3]] = key
+        peer.command('need', view, generation=generation, ids=list(pending))
+        first = peer.until(kind='images', view=view)
+        assert first['generation'] == generation and first['chunks'].keys() <= pending.keys()
+        assert sum(map(len, first['chunks'].values())) == 65536
 
         # Withhold credit. Input and its resulting paint must pass the image.
         for action in ('down', 'up'):
@@ -61,17 +65,24 @@ def check(host, build, page='first'):
         peer.command('reset', view)
         reset = peer.until(view=view, base=0)
         assert reset['commit'] > first['commit']
+        tokens = {}
         for image in expected:
-            assert reset['assets'][image] == ['pending', 512, 512]
+            asset = reset['assets'][image]
+            assert asset[:3] == ['pending', 512, 512] and asset[3] not in pending
+            tokens[asset[3]] = image
+        peer.command('need', view, generation=generation, ids=list(pending))
+        peer.command('need', view, generation=reset['commit'], ids=list(tokens))
+        packet = first
         remaining = sum(map(len, expected.values()))
         offsets = dict.fromkeys(expected, 0)
         while remaining:
-            peer.command('imageAck', view)
+            peer.command('imageAck', view, receipt=packet['receipt'])
             packet = peer.until(kind='images', view=view)
-            assert packet['commit'] == reset['commit']
+            assert packet['generation'] == packet['commit'] == reset['commit']
             count = sum(map(len, packet['chunks'].values()))
             assert count == min(65536, remaining)
-            for image, part in packet['chunks'].items():
+            for token, part in packet['chunks'].items():
+                image = tokens[token]
                 start = offsets[image]
                 offsets[image] += len(part)
                 assert part == expected[image][start:offsets[image]]

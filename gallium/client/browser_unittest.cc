@@ -249,12 +249,53 @@ TEST(BrowserTest, ImageCreditIsViewScopedAndDoesNotRequireControl) {
   BrowserStream stream;
   auto observer =
       std::get<BrowserState>(stream.Apply(State("1", "0", "false")));
-  EXPECT_EQ(EncodeCommand(observer, "imageAck"),
-            R"({"op":"imageAck","view":1})");
+  EXPECT_FALSE(EncodeCommand(observer, "imageAck"));
+  EXPECT_FALSE(EncodeCommand(observer, "need"));
+  ImageChunks batch{
+      {1, "r0123456789abcdef0123456789abcdef"},
+      1,
+      1,
+      base::DictValue().Set("t0123456789abcdef0123456789abcdef", "AAAA")};
+  auto json = *batch.Encode();
+  auto duplicate = "{\"commit\":1," + json.substr(1);
+  stream.Reset(1);
+  EXPECT_EQ(std::get<PageResult>(stream.Apply(duplicate)).error(),
+            PageError::kInvalid);
+  auto drained = std::get<ImageProgress>(stream.Apply(json));
+  EXPECT_FALSE(drained.page);
+  EXPECT_EQ(drained.credit.Encode(), batch.credit.Encode());
+  EXPECT_EQ(std::get<PageResult>(stream.Apply(json)).error(),
+            PageError::kInvalid);
   stream.Apply(State("2"));
+  batch.credit.receipt.back() = '0';
+  auto late = std::get<ImageProgress>(stream.Apply(*batch.Encode()));
+  EXPECT_FALSE(late.page);
+  EXPECT_EQ(late.credit.Encode(), batch.credit.Encode());
   auto stale =
       stream.Apply(R"({"kind":"images","view":1,"commit":1,"chunks":{}})");
   EXPECT_EQ(std::get<PageResult>(stale).error(), PageError::kInvalid);
+}
+
+TEST(BrowserTest, ClaimAndBaselineChangesDrainOnlyOldDelivery) {
+  BrowserStream stream;
+  stream.Apply(State("1"));
+  ASSERT_TRUE(std::get<PageResult>(stream.Apply(kFirst)).has_value());
+  stream.Apply(State("1", "0", "false"));
+  ImageChunks old{
+      {1, "r0123456789abcdef0123456789abcdef"},
+      1,
+      1,
+      base::DictValue().Set("t0123456789abcdef0123456789abcdef", "AAAA")};
+  EXPECT_FALSE(std::get<ImageProgress>(stream.Apply(*old.Encode())).page);
+  auto full = std::string(kFirst);
+  full.replace(full.find("commit\":1"), 9, "commit\":2");
+  ASSERT_TRUE(std::get<PageResult>(stream.Apply(full)).has_value());
+  old.credit.receipt.back() = '1';
+  EXPECT_FALSE(std::get<ImageProgress>(stream.Apply(*old.Encode())).page);
+  old.credit.receipt.back() = '2';
+  old.generation = old.commit = 2;
+  EXPECT_EQ(std::get<PageResult>(stream.Apply(*old.Encode())).error(),
+            PageError::kInvalid);
 }
 
 TEST(BrowserTest, EmptySessionDropsPageAndAllowsOnlySessionCommands) {

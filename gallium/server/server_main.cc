@@ -269,8 +269,7 @@ void Stream(int socket, SessionServer& server, SocketStream& stream) {
   int base_id = 0;
   int view = 0;
   int video_layer = 0;
-  // Switch only with the coordinated client and session version bump.
-  ImageGrants images(ImageGrants::Wire::kPush13);
+  ImageGrants images;
   using Result = ImageGrants::Result;
   auto live = [&]() -> ImagePublication::Ptr {
     if (client->closed ||
@@ -349,9 +348,7 @@ void Stream(int socket, SessionServer& server, SocketStream& stream) {
       break;
     }
     const auto turn = base::TimeTicks::Now();
-    if (images.wire == ImageGrants::Wire::kDemand) {
-      stream.deadline = std::min(images.deadline, turn + ImageGrants::kTimeout);
-    }
+    stream.deadline = std::min(images.deadline, turn + ImageGrants::kTimeout);
     if (images.Expired(turn) || (fds[0].revents && !read_command())) {
       break;
     }

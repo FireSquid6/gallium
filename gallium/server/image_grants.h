@@ -35,9 +35,8 @@ struct ImageGrants {
   using Write = base::FunctionRef<bool(std::string_view)>;
   enum class Result { kSent, kCancelled, kFailed };
 
-  enum class Wire { kPush13, kDemand };
   static constexpr auto kTimeout = base::Seconds(30);
-  explicit ImageGrants(Wire wire);
+  ImageGrants();
   ~ImageGrants();
   ImageGrants& operator=(ImageGrants&&);
 
@@ -53,7 +52,6 @@ struct ImageGrants {
   bool Ready() const { return !credit && !ready.empty(); }
   bool Expired(base::TimeTicks now) const { return now >= deadline; }
 
-  Wire wire;
   ImagePublication::Ptr sent;
   int generation = 0;
   Offers tokens;
