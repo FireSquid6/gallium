@@ -17,6 +17,8 @@ buildflag_header("buildflags") {
 
 source_set("protocol") {
   sources = [
+    "asset_wire.cc",
+    "asset_wire.h",
     "scroll.cc",
     "scroll.h",
     "session.cc",
@@ -31,7 +33,10 @@ source_set("protocol") {
 }
 
 test("gallium_protocol_unittests") {
-  sources = [ "session_unittest.cc" ]
+  sources = [
+    "asset_wire_unittest.cc",
+    "session_unittest.cc",
+  ]
   deps = [
     ":protocol",
     "//base",

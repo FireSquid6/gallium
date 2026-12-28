@@ -326,6 +326,37 @@ connection.
   draw, including crops and cache hits, even after deferred completion. Up to eight nested groups and 32 Mi pixels of
   cumulative device clips for groups and shadows. Coordinates within ±262144.
 
+## Proposed static delivery (not deployed)
+
+`asset_wire.h` defines codecs only. The current endpoints still use the
+formats above. Switch both together with a protocol version bump. No
+transport command or source lookup is added by these codecs.
+
+* `assets[H] = ["pending",w,h,T]` retains the content hash H for verification.
+  T is `t` followed by 32 lowercase hex digits (fresh random 128 bits per
+  grant). Dimensions are positive integers ≤1024, at most 1 MiB RGBA.
+* `{"op":"need","view":V,"generation":G,"ids":[T,...]}` requests 1–128
+  distinct IDs. G is the successful base-zero commit, retained across deltas.
+* `{"kind":"images","view":V,"generation":G,"commit":N,"receipt":R,"chunks":{T:part,...}}`
+  carries 1–128 distinct IDs with nonempty canonical base64 parts (complete
+  quartets, ≤64 KiB combined). N ≥ G is the current sent commit. R is `r`
+  plus 32 lowercase hex digits, independently random for each message.
+* `{"op":"imageAck","view":V,"receipt":R}` returns one credit only.
+
+Use positive signed 32-bit counters and exact fields. Parse original JSON
+(not a reserialized dictionary) to reject duplicate keys. Cap whole commands
+at 8 KiB and whole image messages at 72 KiB including metadata. The enclosing
+render still needs its own size, duplicate introduction and draw-budget checks.
+
+Parsing does not authorize delivery. Ignore well-formed stale view/generation
+requests and unknown IDs; resolve each survivor only against this attachment's
+successfully sent, still authorized live references. Never accept a URL or
+source selector. The client must check current view, generation, exact applied
+commit, pending token, cumulative encoded length, final padding, decoded RGBA
+length and H before use. Discard obsolete data but echo its credit. Match
+view and receipt once against the sole outstanding slot on this connection,
+even when draining after reset; close on mismatched or unsolicited ACK.
+
 ## Build and check
 
 `gallium_build_id` is a shared GN string argument. Empty defaults to `m8-`
