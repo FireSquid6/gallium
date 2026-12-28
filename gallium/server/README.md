@@ -253,6 +253,26 @@ runtime, delayed-reply method, fixtures and limits.
   a tab switch, a requested reset (`reset`) or recovery after unsupported
   content starts from base zero. See the [protocol](../protocol/README.md).
 
+### Staged image sender (not live)
+
+`Stream` still selects `ImageGrants::Wire::kPush13`: three-field pending
+images, automatic transfer, view-only ACK. There is no peer switch. With the
+client cache, request batching, receipt echo and coordinated session version
+bump, select `kDemand` there and remove the `kPush13` branches in
+`image_grants.cc` (pending encoding, initial enqueue, chunk encoding and ACK).
+Keep the demand deadlines in `Stream` and `SocketStream`.
+
+`Update` stages random delivery IDs for new static references. Only a
+successful, still-current paint write installs them. `need` runs on the socket
+worker against that attachment's surviving sources. Each turn admits at most
+one input, drains one coalesced outbox and can write one 64 KiB / 128-entry
+batch; unfinished IDs rotate behind survivors. A reset drops requests but
+retains the single outstanding receipt and its original 30-second deadline.
+Demand mode also caps a turn's partial socket I/O at 30 seconds. A bad ACK,
+timeout or failed write closes the stream, never retries a partial frame.
+Revocation suppresses work before transport handoff; a call already handed to
+`SendSnapshot` may disclose bytes even if it subsequently fails.
+
 ## Contribution inventory
 
 This is a fixture subset. Picture, solid-color and themed painted scrollbar

@@ -314,10 +314,14 @@ class ComposeTest : public testing::Test {
   }
 };
 
-std::string AddStatic(Frame& frame, const viz::SurfaceId& surface) {
+std::string AddStatic(Frame& frame,
+                      const viz::SurfaceId& surface,
+                      char fill = 'a',
+                      int edge = 128) {
   auto id = AddAsset(
-      frame, base::ListValue().Append("static").Append(128).Append(128).Append(
-                 base::Base64Encode(std::string(128 * 128 * 4, 'a'))));
+      frame,
+      base::ListValue().Append("static").Append(edge).Append(edge).Append(
+          base::Base64Encode(std::string(edge * edge * 4, fill))));
   frame.state.FindListByDottedPath("layers.1.ops")
       ->Append(base::ListValue()
                    .Append("image")
@@ -328,8 +332,8 @@ std::string AddStatic(Frame& frame, const viz::SurfaceId& surface) {
                    .Append(id)
                    .Append(0)
                    .Append(0)
-                   .Append(128)
-                   .Append(128)
+                   .Append(edge)
+                   .Append(edge)
                    .Append(1)
                    .Append(0)
                    .Append(true)
@@ -391,7 +395,7 @@ TEST_F(ComposeTest, StaticGrantRequiresSuccessfulCurrentHandoff) {
   };
   auto fail = [](std::string_view) { return false; };
   using Result = ImageGrants::Result;
-  ImageGrants grants;
+  ImageGrants grants(ImageGrants::Wire::kPush13);
   EXPECT_EQ(grants.SendImages(current, write), Result::kCancelled);
   EXPECT_EQ(grants.Introduce(first, true, "paint", current, fail),
             Result::kFailed);
@@ -411,13 +415,14 @@ TEST_F(ComposeTest, StaticGrantRequiresSuccessfulCurrentHandoff) {
             Result::kSent);
   EXPECT_EQ(grants.SendImages(current, fail), Result::kFailed);
   EXPECT_EQ(grants.offsets.at(id), 0u);
-  auto forged = grants;
-  forged.offsets.emplace("unlisted", 0);
-  forged.offsets.erase(id);
-  EXPECT_EQ(forged.SendImages(current, write), Result::kFailed);
+  grants.ready.front() = "unlisted";
+  EXPECT_EQ(grants.SendImages(current, write), Result::kFailed);
+  grants.ready.front() = id;
   EXPECT_EQ(writes, 1);
   ASSERT_EQ(grants.SendImages(current, write), Result::kSent);
   EXPECT_EQ(grants.offsets.at(id), kImageChunkBytes);
+  EXPECT_TRUE(
+      grants.Ack(R"({"op":"imageAck","view":1})", base::TimeTicks::Now()));
   live = ImagePublication::Publish(frame, 1, 2, 11, first);
   ASSERT_EQ(grants.Introduce(live, false, "delta", current, write),
             Result::kSent);
@@ -453,6 +458,227 @@ TEST_F(ComposeTest, StaticGrantRequiresSuccessfulCurrentHandoff) {
             Result::kSent);
   EXPECT_EQ(grants.SendImages(current, write), Result::kCancelled);
   EXPECT_EQ(writes, 4);
+}
+
+class DemandTest : public ComposeTest {
+ protected:
+  using Result = ImageGrants::Result;
+  ImageGrants grants{ImageGrants::Wire::kDemand};
+  ImagePublication::Ptr live;
+  base::TimeTicks now = base::TimeTicks() + base::Seconds(1);
+  std::optional<ImageChunks> batch;
+
+  void Paint(bool baseline) {
+    ImageGrants::Offers offers;
+    base::DictValue pending;
+    for (const auto& [hash, sources] : live->sources) {
+      if (baseline || !grants.tokens.contains(hash)) {
+        const auto* body =
+            live->frame->state.FindDict("assets")->FindList(hash);
+        auto asset = grants.Pending(offers, hash, (*body)[1].GetInt(),
+                                    (*body)[2].GetInt());
+        ASSERT_TRUE(asset && PendingImage::Parse(*asset));
+        pending.Set(hash, std::move(*asset));
+      }
+    }
+    auto current = [&](const ImagePublication::Ptr& candidate) {
+      return candidate == live;
+    };
+    ASSERT_EQ(grants.Introduce(
+                  live, baseline, *base::WriteJson(pending), current,
+                  [](std::string_view) { return true; }, std::move(offers)),
+              Result::kSent);
+  }
+
+  Result Turn() {
+    batch.reset();
+    return grants.SendImages(
+        [&](const ImagePublication::Ptr& candidate) {
+          return candidate == live;
+        },
+        [&](std::string_view json) {
+          batch = ImageChunks::Parse(json);
+          return batch.has_value();
+        },
+        now);
+  }
+};
+
+TEST_F(DemandTest, OnlySuccessfulLiveOffersCanScheduleAndAdvance) {
+  const auto hash = AddStatic(child, surface);
+  auto frame = std::make_shared<Frame>(std::move(child));
+  live = ImagePublication::Publish(frame, 1, 0, 10, nullptr);
+  ImageGrants::Offers offers;
+  auto asset = grants.Pending(offers, hash, 128, 128);
+  ASSERT_TRUE(asset);
+  const auto unsent = offers.at(hash);
+  auto current = [&](const ImagePublication::Ptr& candidate) {
+    return candidate == live;
+  };
+  auto fail = [](std::string_view) { return false; };
+  EXPECT_EQ(grants.Introduce(live, true, *base::WriteJson(*asset), current,
+                             fail, std::move(offers)),
+            Result::kFailed);
+  EXPECT_FALSE(grants.sent);
+  Paint(true);
+  const auto id = grants.tokens.at(hash);
+  EXPECT_NE(id, unsent);
+  const auto request = *ImageNeed{1, 10, {id}}.Encode();
+  EXPECT_FALSE(grants.Need("{}", live));
+  EXPECT_FALSE(grants.Need(
+      R"({"op":"need","view":1,"generation":10,"ids":[")" + hash + R"("]})",
+      live));
+  EXPECT_TRUE(grants.Need(*ImageNeed{2, 10, {id}}.Encode(), live));
+  EXPECT_TRUE(grants.Need(*ImageNeed{1, 11, {id}}.Encode(), live));
+  EXPECT_TRUE(grants.Need(*ImageNeed{1, 10, {unsent}}.Encode(), live));
+  EXPECT_TRUE(grants.Need(request,
+                          ImagePublication::Publish(frame, 1, 0, 10, nullptr)));
+  EXPECT_TRUE(grants.Need(request, nullptr));
+  EXPECT_EQ(Turn(), Result::kCancelled);
+  EXPECT_TRUE(grants.offsets.empty());
+  live = ImagePublication::Publish(frame, 1, 0, 11, live);
+  ASSERT_TRUE(grants.Need(*ImageNeed{1, 10, {unsent, id}}.Encode(), live));
+  EXPECT_EQ(Turn(), Result::kCancelled);
+  Paint(false);
+  ASSERT_TRUE(grants.Need(request, live));
+  ASSERT_EQ(grants.ready.size(), 1u);
+  int checks = 0;
+  EXPECT_EQ(grants.SendImages(
+                [&](const ImagePublication::Ptr&) { return ++checks == 1; },
+                fail, now),
+            Result::kCancelled);
+  EXPECT_FALSE(grants.credit);
+  EXPECT_EQ(grants.offsets.at(hash), 0u);
+  ASSERT_EQ(Turn(), Result::kSent);
+  EXPECT_EQ(batch->generation, 10);
+  EXPECT_EQ(batch->commit, 11);
+  ASSERT_TRUE(batch->chunks.FindString(id));
+  EXPECT_EQ(batch->chunks.FindString(id)->size(), kImageChunkBytes);
+  auto first = *batch->credit.Encode();
+  EXPECT_TRUE(grants.Need(request, live));
+  EXPECT_EQ(grants.offsets.at(hash), kImageChunkBytes);
+  EXPECT_EQ(Turn(), Result::kCancelled);
+  EXPECT_FALSE(grants.Ack(R"({"op":"imageAck","view":1})", now));
+  EXPECT_FALSE(grants.Ack(*ImageAck{2, grants.credit->receipt}.Encode(), now));
+  ASSERT_TRUE(grants.Ack(first, now));
+  EXPECT_FALSE(grants.Ack(first, now));
+  ASSERT_EQ(Turn(), Result::kSent);
+  EXPECT_NE(*batch->credit.Encode(), first);
+  EXPECT_FALSE(grants.Ack(first, now));
+  ASSERT_TRUE(grants.Ack(*batch->credit.Encode(), now));
+  EXPECT_TRUE(grants.Need(request, live));
+  EXPECT_EQ(Turn(), Result::kCancelled);
+}
+
+TEST_F(DemandTest, RemovedGrantCannotReturnAndPartialWriteFailsClosed) {
+  const auto hash = AddStatic(child, surface);
+  auto frame = std::make_shared<Frame>(std::move(child));
+  live = ImagePublication::Publish(frame, 1, 1, 10, nullptr);
+  Paint(true);
+  const auto old = *ImageNeed{1, 10, {grants.tokens.at(hash)}}.Encode();
+  ASSERT_TRUE(grants.Need(old, live));
+  live = ImagePublication::Publish(std::make_shared<Frame>(Example()), 1, 1, 11,
+                                   live);
+  Paint(false);
+  live = ImagePublication::Publish(frame, 1, 1, 12, live);
+  Paint(false);
+  ASSERT_TRUE(grants.Need(old, live));
+  EXPECT_EQ(Turn(), Result::kCancelled);
+  ASSERT_TRUE(
+      grants.Need(*ImageNeed{1, 10, {grants.tokens.at(hash)}}.Encode(), live));
+  std::string prefix;
+  auto partial = [&](std::string_view json) {
+    prefix = json.substr(0, 8);
+    now += ImageGrants::kTimeout;
+    return false;
+  };
+  EXPECT_EQ(grants.SendImages([](const ImagePublication::Ptr&) { return true; },
+                              partial, now),
+            Result::kFailed);
+  EXPECT_FALSE(prefix.empty());
+  EXPECT_FALSE(ImageChunks::Parse(prefix));
+  EXPECT_FALSE(grants.credit);
+  EXPECT_EQ(grants.offsets.at(hash), 0u);
+}
+
+TEST_F(DemandTest, ResetDrainsExactlyOneReceiptWithoutExtendingDeadline) {
+  const auto hash = AddStatic(child, surface);
+  auto frame = std::make_shared<Frame>(std::move(child));
+  live = ImagePublication::Publish(frame, 1, 1, 10, nullptr);
+  Paint(true);
+  auto old = grants.tokens.at(hash);
+  ASSERT_TRUE(grants.Need(*ImageNeed{1, 10, {old}}.Encode(), live));
+  ASSERT_EQ(Turn(), Result::kSent);
+  auto drain = *batch->credit.Encode();
+  grants.Reset();
+  live = ImagePublication::Publish(frame, 2, 0, 12, nullptr);
+  Paint(true);
+  auto fresh = grants.tokens.at(hash);
+  EXPECT_NE(fresh, old);
+  EXPECT_TRUE(grants.Need(*ImageNeed{2, 12, {old}}.Encode(), live));
+  EXPECT_TRUE(grants.offsets.empty());
+  ASSERT_TRUE(grants.Need(*ImageNeed{2, 12, {fresh}}.Encode(), live));
+  EXPECT_EQ(Turn(), Result::kCancelled);
+  ASSERT_TRUE(grants.Ack(drain, now));
+  ASSERT_EQ(Turn(), Result::kSent);
+  EXPECT_FALSE(grants.Ack(drain, now));
+  auto ack = *batch->credit.Encode();
+  grants.Reset();
+  now += ImageGrants::kTimeout;
+  EXPECT_EQ(Turn(), Result::kFailed);
+  EXPECT_FALSE(grants.Ack(ack, now));
+}
+
+TEST_F(DemandTest, RepeatedCommandsAndPaintPreserveRoundRobin) {
+  auto first = AddStatic(child, surface);
+  auto second = AddStatic(child, surface, 'b');
+  auto frame = std::make_shared<Frame>(std::move(child));
+  live = ImagePublication::Publish(frame, 1, 1, 10, nullptr);
+  Paint(true);
+  auto first_id = grants.tokens.at(first);
+  auto second_id = grants.tokens.at(second);
+  auto need = *ImageNeed{1, 10, {first_id, second_id}}.Encode();
+  for (int commit = 11; commit <= 13; ++commit) {
+    ASSERT_TRUE(grants.Need(need, live));
+    live = ImagePublication::Publish(frame, 1, 1, commit, live);
+    Paint(false);
+    ASSERT_EQ(Turn(), Result::kSent);
+    EXPECT_EQ(batch->commit, commit);
+    EXPECT_TRUE(batch->chunks.contains(commit == 12 ? second_id : first_id));
+    ASSERT_TRUE(grants.Ack(*batch->credit.Encode(), now));
+  }
+  EXPECT_EQ(Turn(), Result::kCancelled);
+}
+
+TEST_F(DemandTest, CapDemandAndChunkFanoutIndependently) {
+  for (size_t index = 0; index <= kMaxDeliveryIds; ++index) {
+    AddStatic(child, surface, static_cast<char>(index), 1);
+  }
+  live = ImagePublication::Publish(std::make_shared<Frame>(std::move(child)), 1,
+                                   1, 10, nullptr);
+  Paint(true);
+  base::ListValue ids;
+  for (const auto& [hash, id] : grants.tokens) {
+    ids.Append(id);
+  }
+  auto need = base::DictValue()
+                  .Set("op", "need")
+                  .Set("view", 1)
+                  .Set("generation", 10)
+                  .Set("ids", std::move(ids));
+  EXPECT_FALSE(grants.Need(*base::WriteJson(need), live));
+  EXPECT_TRUE(grants.ready.empty());
+  auto* list = need.FindList("ids");
+  const auto last = list->back().GetString();
+  list->erase(list->end() - 1);
+  ASSERT_TRUE(grants.Need(*base::WriteJson(need), live));
+  ASSERT_TRUE(grants.Need(*ImageNeed{1, 10, {last}}.Encode(), live));
+  ASSERT_EQ(Turn(), Result::kSent);
+  EXPECT_EQ(batch->chunks.size(), kMaxDeliveryIds);
+  ASSERT_TRUE(grants.Ack(*batch->credit.Encode(), now));
+  ASSERT_EQ(Turn(), Result::kSent);
+  EXPECT_EQ(batch->chunks.size(), 1u);
+  EXPECT_TRUE(batch->chunks.contains(last));
 }
 
 TEST_F(ComposeTest, ScrollStampRejectsStaleWidgetAndReusedSurface) {

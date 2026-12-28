@@ -88,10 +88,17 @@ class SocketStream final : public SessionStream {
  public:
   explicit SocketStream(int fd) : fd_(fd) {}
 
+  // One absolute bound across partial frames, not a fresh timeout per byte.
+  base::TimeTicks deadline = base::TimeTicks::Max();
+
   size_t Read(base::span<char> buffer) override {
     base::ScopedBlockingCall blocking(FROM_HERE,
                                       base::BlockingType::WILL_BLOCK);
-    ssize_t count = HANDLE_EINTR(recv(fd_, buffer.data(), buffer.size(), 0));
+    if (!Wait(POLLIN)) {
+      return 0;
+    }
+    ssize_t count = HANDLE_EINTR(recv(fd_, buffer.data(), buffer.size(),
+                                      deadline.is_max() ? 0 : MSG_DONTWAIT));
     return count > 0 ? static_cast<size_t>(count) : 0;
   }
 
@@ -99,8 +106,12 @@ class SocketStream final : public SessionStream {
     base::ScopedBlockingCall blocking(FROM_HERE,
                                       base::BlockingType::WILL_BLOCK);
     while (!bytes.empty()) {
+      if (!Wait(POLLOUT)) {
+        return false;
+      }
+      int flags = MSG_NOSIGNAL | (deadline.is_max() ? 0 : MSG_DONTWAIT);
       ssize_t count =
-          HANDLE_EINTR(send(fd_, bytes.data(), bytes.size(), MSG_NOSIGNAL));
+          HANDLE_EINTR(send(fd_, bytes.data(), bytes.size(), flags));
       if (count <= 0) {
         return false;
       }
@@ -110,6 +121,17 @@ class SocketStream final : public SessionStream {
   }
 
  private:
+  bool Wait(short events) const {
+    if (deadline.is_max()) {
+      return true;
+    }
+    pollfd fd{fd_, events, 0};
+    const auto left = deadline - base::TimeTicks::Now();
+    return left.is_positive() &&
+           poll(&fd, 1, left.InMillisecondsRoundedUp()) > 0 &&
+           base::TimeTicks::Now() < deadline;
+  }
+
   const int fd_;
 };
 
@@ -144,8 +166,11 @@ std::string Update(const Frame& frame,
                    const Frame* previous,
                    int base_id,
                    int view,
+                   const ImageGrants& images,
+                   ImageGrants::Offers& offers,
                    int video_layer = 0,
                    std::optional<ScrollGrant> grant = std::nullopt) {
+  offers.clear();
   base::DictValue message;
   message.Set("view", view);
   message.Set("commit", commit);
@@ -214,8 +239,11 @@ std::string Update(const Frame& frame,
               (size_t{4} * width * height + 2) / 3 * 4) {
         return {};
       }
-      assets.Set(key, base::ListValue().Append("pending").Append(width).Append(
-                          height));
+      auto pending = images.Pending(offers, key, width, height);
+      if (!pending) {
+        return {};
+      }
+      assets.Set(key, std::move(*pending));
     } else {
       assets.Set(key, value.Clone());
     }
@@ -229,7 +257,7 @@ std::string Update(const Frame& frame,
   return base::WriteJson(message).value_or("");
 }
 
-void Stream(int socket, SessionServer& server) {
+void Stream(int socket, SessionServer& server, SocketStream& stream) {
   auto client = std::make_shared<Attachment>(server);
   auto ui = content::GetUIThreadTaskRunner();
   if (!client->event.is_valid() ||
@@ -241,80 +269,94 @@ void Stream(int socket, SessionServer& server) {
   int base_id = 0;
   int view = 0;
   int video_layer = 0;
-  ImageGrants images;
+  // Switch only with the coordinated client and session version bump.
+  ImageGrants images(ImageGrants::Wire::kPush13);
   using Result = ImageGrants::Result;
-  auto current = [&](const ImagePublication::Ptr& render) {
+  auto live = [&]() -> ImagePublication::Ptr {
     if (client->closed ||
         !Directory().Current(client->reconnect_id, client->generation)) {
-      return false;
+      return nullptr;
     }
     base::AutoLock lock(client->lock);
-    return render && render == client->live;
+    return client->live;
+  };
+  auto current = [&](const ImagePublication::Ptr& render) {
+    return render && render == live();
   };
   auto write = [&](std::string_view json) { return server.SendSnapshot(json); };
-  int in_flight_view = 0;
   std::deque<int> audio_views;
   std::deque<SentGrant> baselines;
   size_t audio_dropped = 0;
-  auto send_images = [&] {
-    const auto result = images.SendImages(current, write);
-    if (result == Result::kSent) {
-      in_flight_view = view;
+  auto read_command = [&]() -> bool {
+    auto json = server.ReadCommand();
+    if (!json) {
+      return false;
     }
-    return result != Result::kFailed;
+    auto command = base::JSONReader::ReadDict(*json, base::JSON_PARSE_RFC, 3);
+    const auto* op = command ? command->FindString("op") : nullptr;
+    if (op && *op == "need") {
+      return images.Need(*json, live());
+    }
+    if (op && *op == "imageAck") {
+      return images.Ack(*json, base::TimeTicks::Now());
+    }
+    if (command &&
+        (command->contains("epoch") || command->contains("window") ||
+         command->contains("ahead") || command->contains("seq")) &&
+        !std::ranges::any_of(baselines, [&](const SentGrant& sent) {
+          return sent.Matches(*command);
+        })) {
+      // A revocation can cross a wheel in flight. Never accept the stale
+      // baseline or disconnect the new owner. Reset only the current lease.
+      if (baselines.empty() ||
+          command->FindInt("epoch") != baselines.back().epoch) {
+        return true;
+      }
+      command = base::DictValue()
+                    .Set("op", "reset")
+                    .Set("view", baselines.back().view)
+                    .Set("epoch", baselines.back().epoch);
+    }
+    if (command && command->FindString("op") &&
+        *command->FindString("op") == "audioAck") {
+      if (audio_views.empty() || command->size() != 2 ||
+          command->FindInt("view") != audio_views.front()) {
+        return false;
+      }
+      audio_views.pop_front();
+    } else if (!command || ++client->queued > 128 ||
+               !ui->PostTask(FROM_HERE, base::BindOnce(&Dispatch, client,
+                                                       std::move(*command)))) {
+      return false;
+    }
+    return true;
   };
   while (!client->closed) {
-    const bool ready = !in_flight_view && !images.offsets.empty();
-    const int timeout = ready && current(images.sent) ? 0 : -1;
-    if (HANDLE_EINTR(poll(fds, 2, timeout)) < 0) {
+    const auto now = base::TimeTicks::Now();
+    if (images.Expired(now)) {
       break;
     }
-    if (fds[0].revents) {
-      auto json = server.ReadCommand();
-      if (!json) {
-        break;
+    int timeout = images.deadline.is_max()
+                      ? -1
+                      : (images.deadline - now).InMillisecondsRoundedUp();
+    if (images.Ready() && current(images.sent)) {
+      timeout = 0;
+    }
+    if (poll(fds, 2, timeout) < 0) {
+      if (errno == EINTR) {
+        continue;
       }
-      auto command = base::JSONReader::ReadDict(*json, base::JSON_PARSE_RFC, 3);
-      if (command &&
-          (command->contains("epoch") || command->contains("window") ||
-           command->contains("ahead") || command->contains("seq")) &&
-          !std::ranges::any_of(baselines, [&](const SentGrant& sent) {
-            return sent.Matches(*command);
-          })) {
-        // A revocation can cross a wheel in flight. Never accept the stale
-        // baseline or disconnect the new owner. Reset only the current lease.
-        if (baselines.empty() ||
-            command->FindInt("epoch") != baselines.back().epoch) {
-          continue;
-        }
-        command = base::DictValue()
-                      .Set("op", "reset")
-                      .Set("view", baselines.back().view)
-                      .Set("epoch", baselines.back().epoch);
-      }
-      if (command && command->FindString("op") &&
-          *command->FindString("op") == "imageAck") {
-        if (!in_flight_view || command->size() != 2 ||
-            command->FindInt("view") != in_flight_view) {
-          break;
-        }
-        in_flight_view = 0;
-      } else if (command && command->FindString("op") &&
-                 *command->FindString("op") == "audioAck") {
-        if (audio_views.empty() || command->size() != 2 ||
-            command->FindInt("view") != audio_views.front()) {
-          break;
-        }
-        audio_views.pop_front();
-      } else if (!command || ++client->queued > 128 ||
-                 !ui->PostTask(
-                     FROM_HERE,
-                     base::BindOnce(&Dispatch, client, std::move(*command)))) {
-        break;
-      }
+      break;
+    }
+    const auto turn = base::TimeTicks::Now();
+    if (images.wire == ImageGrants::Wire::kDemand) {
+      stream.deadline = std::min(images.deadline, turn + ImageGrants::kTimeout);
+    }
+    if (images.Expired(turn) || (fds[0].revents && !read_command())) {
+      break;
     }
     if (!fds[1].revents) {
-      if (ready && !send_images()) {
+      if (images.SendImages(current, write) == Result::kFailed) {
         break;
       }
       continue;
@@ -351,7 +393,7 @@ void Stream(int socket, SessionServer& server) {
           previous->state.FindInt("height") !=
               frame->state.FindInt("height")))) {
       previous.reset();
-      images = {};
+      images.Reset();
       base_id = 0;
     }
     if (!next.audio.empty()) {
@@ -372,24 +414,29 @@ void Stream(int socket, SessionServer& server) {
       }
     }
     if (!frame) {
+      if (images.SendImages(current, write) == Result::kFailed) {
+        break;
+      }
       continue;
     }
     const int commit = next.render->commit;
+    ImageGrants::Offers offers;
     auto json = Update(*frame, commit, previous.get(), base_id, next.view,
-                       next.video_layer, next.scroll);
+                       images, offers, next.video_layer, next.scroll);
     if (previous && json.size() > kMaxSnapshotBytes) {
       base_id = 0;
-      json = Update(*frame, commit, nullptr, 0, next.view, next.video_layer,
-                    next.scroll);
+      json = Update(*frame, commit, nullptr, 0, next.view, images, offers,
+                    next.video_layer, next.scroll);
     }
     if (json.empty() || json.size() > kMaxSnapshotBytes) {
       frame = Unsupported();
-      json = Update(*frame, commit, nullptr, 0, next.view);
+      json = Update(*frame, commit, nullptr, 0, next.view, images, offers);
     }
     const bool error = frame->state.contains("error");
     auto result = Result::kCancelled;
     if (!error) {
-      result = images.Introduce(next.render, !base_id, json, current, write);
+      result = images.Introduce(next.render, !base_id, json, current, write,
+                                std::move(offers));
     } else if (current(next.render) && !write(json)) {
       break;
     }
@@ -403,7 +450,7 @@ void Stream(int socket, SessionServer& server) {
               << " error=" << error << " view=" << next.view;
     if (result == Result::kCancelled) {
       previous.reset();
-      images = {};
+      images.Reset();
       base_id = 0;
     } else {
       view = next.view;
@@ -411,7 +458,7 @@ void Stream(int socket, SessionServer& server) {
       previous = std::move(frame);
       base_id = commit;
       // Continuous paint must not starve a still-referenced image.
-      if (ready && !send_images()) {
+      if (images.SendImages(current, write) == Result::kFailed) {
         break;
       }
     }
@@ -615,7 +662,7 @@ void Serve(base::ScopedFD client) {
   SessionServer server(stream, SessionBuildId());
   while (server.ServeOne(Directory()) == SessionStatus::kOk) {
     if (!server.selected().empty()) {
-      Stream(client.get(), server);
+      Stream(client.get(), server, stream);
       Directory().Release(server.reconnect_id(), server.generation());
       break;
     }
