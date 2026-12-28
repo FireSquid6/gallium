@@ -174,7 +174,10 @@ class Tab final : public content::WebContentsObserver,
               InputSlots slots = {},
               const Capture* candidate = nullptr);
   void Receive(Host* host, Capture capture);
-  bool OwnsAudio(content::ChildProcessId process, Video video, bool stop);
+  std::optional<Video> AudioOwner(content::ChildProcessId process,
+                                  int layer,
+                                  int player,
+                                  bool stop);
   void Refresh(Host* deleted = nullptr);
   void Copy(const Client& client, int intent, bool cut);
   void Release(const Client& client);
@@ -1244,15 +1247,26 @@ bool Tab::CurrentVideo(bool pcm) {
   auto root = captures_.find(main->GetGlobalId());
   return latest_ && latest_->video.layer && navigating_.empty() &&
          main->IsActive() && Live(root_) == main && root != captures_.end() &&
+         root->second.document == main->GetDocumentToken() &&
          root->second.frame->video == latest_->video &&
-         players_.Allows(latest_->video, pcm);
+         players_.Allows(latest_->video, pcm) &&
+         (latest_->video.request == -1 ||
+          ApprovedVideoLoad(*main, latest_->video.request,
+                            latest_->video.player));
 }
 
-bool Tab::OwnsAudio(content::ChildProcessId process, Video video, bool stop) {
-  return latest_ && latest_->video == video && CurrentVideo(!stop) &&
-         !web_contents()->IsAudioMuted() &&
-         web_contents()->GetPrimaryMainFrame()->GetProcess()->GetID() ==
-             process;
+std::optional<Video> Tab::AudioOwner(content::ChildProcessId process,
+                                     int layer,
+                                     int player,
+                                     bool stop) {
+  // A player cannot change load or layer. PCM can only use the existing pin.
+  if (!latest_ || latest_->video.layer != layer ||
+      latest_->video.player != player || !CurrentVideo(!stop) ||
+      web_contents()->IsAudioMuted() ||
+      web_contents()->GetPrimaryMainFrame()->GetProcess()->GetID() != process) {
+    return std::nullopt;
+  }
+  return latest_->video;
 }
 
 void Tab::MediaMetadataChanged(const MediaPlayerInfo& info,
@@ -1834,9 +1848,11 @@ int PublishAudio(content::ChildProcessId process,
     return 0;
   }
   Tab* owner = nullptr;
+  Video video;
   for (auto& [name, session] : Sessions()) {
     for (auto& [id, tab] : session.tabs) {
-      if (tab->OwnsAudio(process, {layer, player}, stop)) {
+      if (auto current = tab->AudioOwner(process, layer, player, stop)) {
+        video = *current;
         if (owner) {
           return 0;
         }
@@ -1853,7 +1869,7 @@ int PublishAudio(content::ChildProcessId process,
   base::AutoLock lock(client->lock);
   if (!client->live || client->live->claim != owner->claim ||
       client->live->view != owner->view ||
-      client->live->frame->video != Video{layer, player}) {
+      client->live->frame->video != video) {
     return 0;
   }
   if (samples.empty() && !stop) {

@@ -199,6 +199,7 @@ void ResourceMultiBufferDataProvider::Start() {
   }
 
   // Prepare the request.
+  url_data_->StartDirectLoad();
   WebURLRequest request(url_data_->request_url());
   if (url_data_->service_worker_mode() == UrlData::ServiceWorkerMode::kSkip) {
     request.SetSkipServiceWorker(true);
@@ -311,6 +312,7 @@ bool ResourceMultiBufferDataProvider::WillFollowRedirect(
     const WebURL& new_url,
     const WebURLResponse& redirect_response) {
   DVLOG(1) << "willFollowRedirect";
+  url_data_->InvalidateDirectLoad();
   if (url_data_->HasFailed()) {
     FailForInvalidResponse(/*cross_origin_failure=*/false);
     return false;  // "this" may be deleted now.
@@ -375,6 +377,16 @@ void ResourceMultiBufferDataProvider::DidSendData(
 
 void ResourceMultiBufferDataProvider::DidReceiveResponse(
     const WebURLResponse& response) {
+  if (!byte_pos() && !HasBufferedData() &&
+      response.GetType() == network::mojom::FetchResponseType::kCors &&
+      !response.RequestIncludeCredentials() &&
+      !response.WasFetchedViaServiceWorker() &&
+      !response.HasUrlListViaServiceWorker()) {
+    direct_request_ = response.RequestId();
+    direct_length_ = response.ExpectedContentLength();
+  } else {
+    url_data_->InvalidateDirectLoad();
+  }
 #if DCHECK_IS_ON()
   std::string version;
   switch (response.HttpVersion()) {
@@ -862,6 +874,8 @@ void ResourceMultiBufferDataProvider::DidFinishLoading() {
   url_data_->set_length(size);
   fifo_.push_back(media::DataBuffer::CreateEOSBuffer());
   url_data_->url_index()->TryInsert(url_data_.get());
+  url_data_->FinishDirectLoad(
+      size > 0 && size == direct_length_ ? direct_request_ : -1);
 
   DCHECK(Available());
   url_data_->multibuffer()->OnDataProviderEvent(this);
@@ -870,6 +884,7 @@ void ResourceMultiBufferDataProvider::DidFinishLoading() {
 }
 
 void ResourceMultiBufferDataProvider::DidFail(const WebURLError& error) {
+  url_data_->InvalidateDirectLoad();
   DVLOG(1) << "didFail: reason=" << error.reason();
   DCHECK(active_loader_.get());
   active_loader_.reset();

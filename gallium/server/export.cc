@@ -236,6 +236,7 @@ struct Commit {
   size_t canvas_bytes = 0;
   int video_layer = 0;
   int player = -1;
+  int video_request = -1;
   ImageFrames frames = {};
   base::flat_map<int, viz::SurfaceId> slots = {};
   cc::ExportPaint paint = {};
@@ -474,6 +475,7 @@ Commit Capture(cc::LayerTreeImpl& tree) {
         commit.video_layer =
             commit.video_layer || !*item.media ? -1 : layer->id();
         commit.player = surface->video_player();
+        commit.video_request = surface->video_request();
       }
     } else if (layer->GetLayerType() != cc::mojom::LayerType::kSolidColor) {
       LOG(ERROR) << "gallium unsupported layer type="
@@ -520,6 +522,7 @@ Commit Capture(cc::LayerTreeImpl& tree) {
     }
     commit.video_layer = 0;
     commit.player = -1;
+    commit.video_request = -1;
   }
   if (commit.supported && !commit.layers.empty() && commit.layers.size() <= 2 &&
       commit.layers.back().isolated_picture && commit.layers.back().display &&
@@ -2176,8 +2179,8 @@ void EncodeLatest() {
         band.max, band.lo, band.hi, band.mover, std::move(commit.draws));
   }
   queue.sink->Snapshot(commit.surface, commit.number, json, commit.slots,
-                       commit.video_layer, commit.player, std::move(stamp),
-                       base::BindOnce(&EncodeLatest));
+                       commit.video_layer, commit.player, commit.video_request,
+                       std::move(stamp), base::BindOnce(&EncodeLatest));
 }
 
 bool EnqueueAudio(int layer,

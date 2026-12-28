@@ -33,6 +33,17 @@
     video.play();
   };
   redirect.onclick = () => { video.src = 'redirect'; video.play(); };
-  video.src = 'clear.webm';
+  const direct = new URLSearchParams(location.search).get('direct');
+  if (direct) {
+    const source = new URL(`direct/${direct}.webm`, location.href);
+    source.hostname = 'localhost';
+    if (direct !== 'absent') {
+      video.crossOrigin = direct === 'credentials' ? 'use-credentials' : 'anonymous';
+    }
+    if (direct === 'small') video.width = 160;
+    video.src = source.href;
+  } else {
+    video.src = 'clear.webm';
+  }
 </script>
 </html>

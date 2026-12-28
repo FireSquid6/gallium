@@ -998,6 +998,8 @@ TEST(MediaExport, CurrentPlayerOnly) {
   EXPECT_FALSE(players.Allows(initial, true));
   players.Playing(0, true);
   EXPECT_TRUE(players.Allows(initial, true));
+  EXPECT_FALSE(players.Allows({4, 0, 22}, true));
+  EXPECT_FALSE(players.Allows({4, 0, 22}, false));
   EXPECT_FALSE(players.Allows({5, 0}, true));
   EXPECT_FALSE(players.Allows({5, 0}, false));
   players.Metadata(1, true, true);
@@ -1013,6 +1015,53 @@ TEST(MediaExport, CurrentPlayerOnly) {
   EXPECT_FALSE(players.Allows({5, 1}, true));
   players = {};
   EXPECT_FALSE(players.Allows({5, 1}, false));
+}
+
+TEST_F(ComposeTest, DirectVideoRequiresVisibleNativeResolution) {
+  auto* layers = root.state.FindDict("layers");
+  auto video = layers->FindDict("1")->Clone();
+  video.Set("id", 2);
+  const auto id = AddAsset(
+      root,
+      base::ListValue().Append("image").Append(1).Append(1).Append("AAD//w=="));
+  video.FindList("ops")->Append(base::ListValue()
+                                    .Append("image")
+                                    .Append(0)
+                                    .Append(0)
+                                    .Append(1)
+                                    .Append(1)
+                                    .Append(id));
+  layers->Set("2", std::move(video));
+  root.state.FindList("order")->Append(2);
+  Video selected{1, 3, 77};
+  auto parse = [&] {
+    return ParseCapture(1, *base::WriteJson(root.state), 0, selected);
+  };
+  ASSERT_TRUE(parse());
+  EXPECT_EQ(parse()->video, selected);
+  auto& draw = layers->FindDict("2")->FindList("ops")->back().GetList();
+  draw[3] = base::Value(2);
+  EXPECT_EQ(parse()->video, Video());
+  draw[3] = base::Value(1);
+  draw[1] = base::Value(-1);
+  EXPECT_EQ(parse()->video, Video());
+  draw[1] = base::Value(0);
+  auto cover = layers->FindDict("1")->Clone();
+  cover.Set("id", 3);
+  cover.FindList("ops")->Append(base::ListValue()
+                                    .Append("rect")
+                                    .Append(0)
+                                    .Append(0)
+                                    .Append(1)
+                                    .Append(1)
+                                    .Append("FF000000")
+                                    .Append(false));
+  layers->Set("3", std::move(cover));
+  root.state.FindList("order")->Append(3);
+  auto hidden = parse();
+  ASSERT_TRUE(hidden);
+  EXPECT_EQ(hidden->video, Video());
+  EXPECT_FALSE(hidden->state.FindDict("assets")->contains(id));
 }
 
 TEST_F(ComposeTest, ObserverRetiresVideoButKeepsIndependentRawDraw) {

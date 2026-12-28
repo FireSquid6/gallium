@@ -1000,13 +1000,19 @@ void WebMediaPlayerImpl::DoLoad(LoadType load_type,
     return;
   }
 
+  auto data = url_index_->GetByUrl(
+      url, static_cast<UrlData::CorsMode>(cors_mode),
+      is_cache_disabled ? UrlData::kCacheDisabled : UrlData::kNormal,
+      security_origin_);
+  if (cc::GetLayerTreeExport() && cors_mode == kCorsModeAnonymous &&
+      !security_origin_->ToUrlOrigin().IsSameOriginWith(GURL(url))) {
+    direct_request_ = kPendingDirectLoad;
+    data->WatchDirectLoad(
+        blink::BindRepeating(&WebMediaPlayerImpl::OnDirectLoad, weak_this_));
+  }
   auto data_source = std::make_unique<MultiBufferDataSource>(
-      main_task_runner_,
-      url_index_->GetByUrl(
-          url, static_cast<UrlData::CorsMode>(cors_mode),
-          is_cache_disabled ? UrlData::kCacheDisabled : UrlData::kNormal,
-          security_origin_),
-      media_log_.get(), buffered_data_source_host_.get(),
+      main_task_runner_, std::move(data), media_log_.get(),
+      buffered_data_source_host_.get(),
       blink::BindRepeating(&WebMediaPlayerImpl::NotifyDownloading, weak_this_));
 
   auto* mb_data_source = data_source.get();
@@ -2258,6 +2264,18 @@ void WebMediaPlayerImpl::RevokeVideoExport(VideoExport state) {
   }
 }
 
+void WebMediaPlayerImpl::OnDirectLoad(int request) {
+  if (request < 0 || direct_request_ != kPendingDirectLoad) {
+    RevokeVideoExport();
+    return;
+  }
+  direct_request_ = request;
+  // Completion can follow the only frame of a paused player.
+  main_task_runner_->PostTask(
+      FROM_HERE,
+      blink::BindOnce(&WebMediaPlayerImpl::UpdateVideoExport, weak_this_));
+}
+
 bool WebMediaPlayerImpl::CanExportMedia() {
   const auto& config = pipeline_metadata_.video_decoder_config;
   const auto& audio = pipeline_metadata_.audio_decoder_config;
@@ -2278,7 +2296,8 @@ bool WebMediaPlayerImpl::CanExportMedia() {
                                  demuxer_manager_->HasUnredirectedDataSource(),
                                  WouldTaintOrigin()) ||
       GetSrcAfterRedirects() != source ||
-      !security_origin_->ToUrlOrigin().IsSameOriginWith(source) ||
+      (!security_origin_->ToUrlOrigin().IsSameOriginWith(source) &&
+       (direct_request_ < 0 || cors_mode_ != kCorsModeAnonymous)) ||
       IsStreaming() || is_encrypted_ || cdm_config_ || cdm_context_ref_ ||
       pending_cdm_context_ref_ || set_cdm_result_ || !HasVideo() ||
       !config.IsValidConfig() || config.is_encrypted() ||
@@ -2337,7 +2356,8 @@ void WebMediaPlayerImpl::DrainAudioExport() {
 
 void WebMediaPlayerImpl::UpdateVideoExport() {
   DCHECK(main_task_runner_->BelongsToCurrentThread());
-  if (video_export_ != VideoExport::kClear || !cc::GetLayerTreeExport() ||
+  if (direct_request_ == kPendingDirectLoad ||
+      video_export_ != VideoExport::kClear || !cc::GetLayerTreeExport() ||
       !bridge_ || !bridge_->GetSurfaceLayer()) {
     return;
   }
@@ -2395,7 +2415,7 @@ void WebMediaPlayerImpl::UpdateVideoExport() {
       /*disable_threading=*/true);
   bridge_->GetSurfaceLayer()->SetVideoExport(
       SkImages::RasterFromData(info, std::move(pixels), info.minRowBytes()),
-      player_id_);
+      player_id_, direct_request_);
   exported_frame_id_ = frame->unique_id();
   UpdateAudioExport();
 }

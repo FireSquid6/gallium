@@ -603,11 +603,12 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
                 const base::flat_map<int32_t, viz::SurfaceId>& slots,
                 int32_t video_layer,
                 int32_t player,
+                int32_t video_request,
                 mojom::PaintStampPtr stamp,
                 SnapshotCallback receipt) override {
     base::ScopedClosureRunner received(std::move(receipt));
-    auto frame =
-        ParseCapture(commit, json, slots.size(), {video_layer, player});
+    auto frame = ParseCapture(commit, json, slots.size(),
+                              {video_layer, player, video_request});
     if (!frame) {
       Publish(receivers_.current_context().process, surface, Unsupported(), {},
               0, std::move(stamp));

@@ -669,14 +669,13 @@ bool MediaPlayers::Allows(Video video, bool pcm) {
   }
   auto& player = players_.begin()->second;
   // PCM cannot establish or move the layer binding.
-  if (!player.layer && !pcm) {
-    player.layer = video.layer;
+  if (!player.bound.layer && !pcm) {
+    player.bound = video;
   }
-  return player.layer == video.layer &&
-         (!pcm || (player.audio && player.playing));
+  return player.bound == video && (!pcm || (player.audio && player.playing));
 }
 
-std::shared_ptr<const Frame> WithoutVideo(const Frame& frame) {
+std::shared_ptr<Frame> WithoutVideo(const Frame& frame) {
   auto state = frame.state.Clone();
   auto* layers = state.FindDict("layers");
   auto* ops = layers->FindDict(base::NumberToString(frame.video.layer + 1))
@@ -717,16 +716,21 @@ std::shared_ptr<Frame> ParseCapture(int source,
   }
   auto state = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC, 12);
   if (!state || !ValidCapture(*state, json.size()) || video.layer < 0 ||
-      video.layer == INT_MAX ||
+      video.layer == INT_MAX || video.request < -1 ||
+      (!video.layer && video.request != -1) ||
       (video.layer ? video.player < 0 : video.player != -1)) {
     return nullptr;
   }
   int draws = 0;
-  for (auto [key, layer] : *state->FindDict("layers")) {
-    const bool selected =
-        video.layer && layer.GetDict().FindInt("id") == video.layer + 1;
-    const auto& ops = *layer.GetDict().FindList("ops");
+  uint32_t ordinal = 0;
+  bool visible = true;
+  for (const auto& id : *state->FindList("order")) {
+    const bool selected = video.layer && id.GetInt() == video.layer + 1;
+    const auto& ops = *state->FindDict("layers")
+                           ->FindDict(base::NumberToString(id.GetInt()))
+                           ->FindList("ops");
     for (const auto& item : ops) {
+      ++ordinal;
       const auto& op = item.GetList();
       if (op[0] != "image") {
         continue;
@@ -737,6 +741,13 @@ std::shared_ptr<Frame> ParseCapture(int source,
         if (&item != &ops.back() || op.size() != 6 ||
             (kind != "image" && kind != "video-zlib")) {
           return nullptr;
+        }
+        if (video.request >= 0) {
+          const auto& asset =
+              *state->FindDict("assets")->FindList(op[5].GetString());
+          visible = !slots && op[3].GetDouble() == asset[1].GetInt() &&
+                    op[4].GetDouble() == asset[2].GetInt() &&
+                    Visible(*state, ordinal - 1);
         }
         ++draws;
       } else if (kind == "video-zlib") {
@@ -749,7 +760,7 @@ std::shared_ptr<Frame> ParseCapture(int source,
   }
   auto frame = std::make_shared<Frame>(source, std::move(*state));
   frame->video = video;
-  return frame;
+  return visible ? frame : WithoutVideo(*frame);
 }
 
 std::shared_ptr<Frame> Unsupported() {

@@ -191,6 +191,8 @@ class PLATFORM_EXPORT ResourceMultiBufferDataProvider
   // True if the current request received any payload bytes past
   // `bytes_to_discard_`. Reset on `Start()`.
   bool received_data_ = false;
+  int direct_request_ = -1;
+  int64_t direct_length_ = 0;
 
   size_t total_bytes_received_ = 0;
 

@@ -22,6 +22,7 @@ void ObserveImageLoads(content::RenderFrameHost& host,
                        int64_t page,
                        const url::Origin& origin,
                        network::URLLoaderFactoryBuilder& builder);
+bool ApprovedVideoLoad(content::RenderFrameHost& host, int request, int player);
 bool ApprovedImageLoad(content::RenderFrameHost& host,
                        int request,
                        int bytes,

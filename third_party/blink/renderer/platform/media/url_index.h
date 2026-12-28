@@ -321,6 +321,12 @@ class PLATFORM_EXPORT UrlData : public RefCounted<UrlData> {
   // has been destroyed.
   bool HasFailed() const;
 
+  // Only the first player on a fresh entry can attest a single network load.
+  void WatchDirectLoad(base::RepeatingCallback<void(int)> notify);
+  void StartDirectLoad();
+  void FinishDirectLoad(int request);
+  void InvalidateDirectLoad();
+
   // Virtual so we can override it for testing.
   virtual ResourceMultiBuffer* multibuffer();
 
@@ -342,6 +348,8 @@ class PLATFORM_EXPORT UrlData : public RefCounted<UrlData> {
  private:
   friend class ResourceMultiBuffer;
   friend class RefCounted<UrlData>;
+  bool direct_started_ = false;
+  base::RepeatingCallback<void(int)> direct_notify_;
   friend class UrlIndex;
 
   void OnEmpty();

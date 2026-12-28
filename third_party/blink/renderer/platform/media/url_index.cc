@@ -152,7 +152,36 @@ void UrlData::set_valid_until(base::Time valid_until) {
   valid_until_ = valid_until;
 }
 
+void UrlData::WatchDirectLoad(base::RepeatingCallback<void(int)> notify) {
+  if (!direct_started_ && !direct_notify_) {
+    direct_notify_ = std::move(notify);
+  }
+}
+
+void UrlData::StartDirectLoad() {
+  if (direct_started_) {
+    InvalidateDirectLoad();
+  }
+  direct_started_ = true;
+}
+
+void UrlData::FinishDirectLoad(int request) {
+  if (direct_notify_) {
+    direct_notify_.Run(request);
+  }
+}
+
+void UrlData::InvalidateDirectLoad() {
+  direct_started_ = true;
+  if (direct_notify_) {
+    auto notify = std::move(direct_notify_);
+    notify.Run(-1);
+  }
+}
+
 bool UrlData::MergeFrom(const scoped_refptr<UrlData>& other) {
+  InvalidateDirectLoad();
+  other->InvalidateDirectLoad();
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
   if (HasFailed() || other->HasFailed()) {
     return false;
@@ -299,6 +328,8 @@ void UrlData::set_passed_timing_allow_origin_check(
 }
 
 void UrlData::RedirectTo(const scoped_refptr<UrlData>& url_data) {
+  InvalidateDirectLoad();
+  url_data->InvalidateDirectLoad();
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
   CHECK(length_ == kPositionNotSpecified ||
         url_data->HasCompatibleLength(length_));
@@ -342,6 +373,7 @@ void UrlData::RedirectTo(const scoped_refptr<UrlData>& url_data) {
 }
 
 void UrlData::Fail() {
+  InvalidateDirectLoad();
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
   scoped_refptr<UrlData> self(this);
   has_failed_ = true;
@@ -610,6 +642,7 @@ scoped_refptr<UrlData> UrlIndex::GetByUrl(
         url, security_origin, cors_mode, encoding_mode, service_worker_mode));
     if (i != indexed_data_.end() && i->value->Valid() &&
         !ShouldSkipOpaqueSharing(*i->value)) {
+      i->value->InvalidateDirectLoad();
       return i->value;
     }
   }

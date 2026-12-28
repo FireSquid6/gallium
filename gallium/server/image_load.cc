@@ -8,6 +8,7 @@
 #include <memory>
 
 #include "base/no_destructor.h"
+#include "base/strings/string_number_conversions.h"
 #include "content/public/browser/render_frame_host.h"
 #include "mojo/public/cpp/bindings/remote.h"
 #include "mojo/public/cpp/bindings/self_owned_receiver.h"
@@ -35,18 +36,49 @@ struct Loads {
   struct Load {
     int bytes = 0;
     bool webp = false;
+    int player = -1;
   };
   std::map<int, Load> entries;
+  std::map<int, Load> videos;
   ~Loads() { Pages().erase(key); }
 };
+
+bool CompleteVideo(const URLResponseHead& head) {
+  const auto& headers = *head.headers;
+  const int64_t size = head.content_length;
+  if (head.response_type != FetchResponseType::kCors ||
+      head.request_include_credentials || head.mime_type != "video/webm" ||
+      !head.network_accessed || head.was_fetched_via_service_worker ||
+      head.was_fetched_via_cache || head.is_validated ||
+      head.async_revalidation_requested || head.was_in_prefetch_cache ||
+      head.is_signed_exchange_inner_response ||
+      head.is_web_bundle_inner_response || head.did_use_shared_dictionary ||
+      !head.client_side_content_decoding_types.empty() ||
+      headers.HasHeader("Content-Encoding") ||
+      headers.HasHeader("Transfer-Encoding") || size <= 0 ||
+      size > 4 * 1024 * 1024 ||
+      headers.GetNormalizedHeader("Content-Length") !=
+          base::NumberToString(size)) {
+    return false;
+  }
+  if (headers.response_code() == 200) {
+    return !headers.HasHeader("Content-Range");
+  }
+  return headers.response_code() == 206 &&
+         headers.GetNormalizedHeader("Content-Range") ==
+             "bytes 0-" + base::NumberToString(size - 1) + "/" +
+                 base::NumberToString(size);
+}
 
 class Response final : public URLLoaderClient {
  public:
   Response(std::shared_ptr<Loads> loads,
            int request,
+           bool video,
            mojo::PendingRemote<URLLoaderClient> client)
       : loads_(std::move(loads)),
         request_(request),
+        video_(video),
         client_(std::move(client)) {}
 
  private:
@@ -58,16 +90,24 @@ class Response final : public URLLoaderClient {
       mojo::ScopedDataPipeConsumerHandle body,
       std::optional<mojo_base::BigBuffer> metadata) override {
     const auto& headers = head->headers;
-    if (!redirected_ && body && headers && headers->response_code() == 200 &&
-        head->response_type == FetchResponseType::kOpaque &&
-        (head->mime_type == "image/jpeg" || head->mime_type == "image/webp") &&
-        head->network_accessed && !head->was_fetched_via_service_worker &&
-        !head->was_fetched_via_cache && !head->is_validated &&
-        !head->was_in_prefetch_cache && !headers->HasHeader("Content-Range") &&
-        !headers->HasHeader("Content-Encoding") &&
-        !headers->HasHeaderValue("Cache-Control", "no-store") &&
-        !headers->HasHeaderValue("Cache-Control", "private") &&
-        head->content_length > 0 && head->content_length <= 512 * 1024) {
+    if (video_) {
+      if (!redirected_ && body && headers && CompleteVideo(*head)) {
+        length_ = head->content_length;
+      }
+    } else if (!redirected_ && body && headers &&
+               headers->response_code() == 200 &&
+               head->response_type == FetchResponseType::kOpaque &&
+               (head->mime_type == "image/jpeg" ||
+                head->mime_type == "image/webp") &&
+               head->network_accessed &&
+               !head->was_fetched_via_service_worker &&
+               !head->was_fetched_via_cache && !head->is_validated &&
+               !head->was_in_prefetch_cache &&
+               !headers->HasHeader("Content-Range") &&
+               !headers->HasHeader("Content-Encoding") &&
+               !headers->HasHeaderValue("Cache-Control", "no-store") &&
+               !headers->HasHeaderValue("Cache-Control", "private") &&
+               head->content_length > 0 && head->content_length <= 512 * 1024) {
       length_ = head->content_length;
       webp_ = head->mime_type == "image/webp";
     }
@@ -89,17 +129,23 @@ class Response final : public URLLoaderClient {
   }
   void OnComplete(const network::URLLoaderCompletionStatus& status) override {
     // Blink cannot attest a completed resource until we forward completion.
-    auto& entry = loads_->entries.at(request_);
+    auto& entry = (video_ ? loads_->videos : loads_->entries).at(request_);
     if (!entry.bytes && length_ && status.error_code == net::OK &&
+        (!video_ || !status.exists_in_cache) &&
         status.encoded_body_length.InBytes() ==
             static_cast<uint64_t>(length_) &&
         status.decoded_body_length == status.encoded_body_length) {
       entry = {length_, webp_};
     }
+    if (video_) {
+      VLOG(1) << "gallium direct request=" << request_
+              << " bytes=" << entry.bytes;
+    }
     client_->OnComplete(status);
   }
   std::shared_ptr<Loads> loads_;
   const int request_;
+  const bool video_;
   mojo::Remote<URLLoaderClient> client_;
   bool redirected_ = false;
   int length_ = 0;
@@ -128,20 +174,30 @@ class Factory final : public network::SelfDeletingURLLoaderFactory {
       const network::ResourceRequest& request,
       mojo::PendingRemote<URLLoaderClient> client,
       const net::MutableNetworkTrafficAnnotationTag& tag) override {
-    auto& entries = loads_->entries;
-    if (entries.contains(id)) {
-      entries[id].bytes = -1;
-    } else if (id >= 0 && entries.size() < 256 && request.method == "GET" &&
-               request.mode == RequestMode::kNoCors &&
-               request.destination == RequestDestination::kImage &&
+    const bool video =
+        request.destination == RequestDestination::kVideo &&
+        request.mode == RequestMode::kCors &&
+        request.credentials_mode == CredentialsMode::kSameOrigin &&
+        request.url.SchemeIs("https") && !request.IsRevalidating() &&
+        request.headers.GetHeader("Range") == "bytes=0-";
+    const bool image = request.destination == RequestDestination::kImage &&
+                       request.mode == RequestMode::kNoCors &&
+                       !request.headers.HasHeader("Range");
+    auto& entries = video ? loads_->videos : loads_->entries;
+    if (loads_->videos.contains(id)) {
+      loads_->videos[id].bytes = -1;
+    } else if (loads_->entries.contains(id)) {
+      loads_->entries[id].bytes = -1;
+    } else if ((video || image) && id >= 0 && entries.size() < 256 &&
+               request.method == "GET" &&
                request.request_initiator == loads_->origin &&
                request.url.SchemeIsHTTPOrHTTPS() &&
                !loads_->origin.IsSameOriginWith(request.url) &&
                !request.url.has_username() && !request.url.has_password() &&
-               !request.headers.HasHeader("Range") &&
                !request.headers.HasHeader("Authorization")) {
       entries.try_emplace(id);
-      auto response = std::make_unique<Response>(loads_, id, std::move(client));
+      auto response =
+          std::make_unique<Response>(loads_, id, video, std::move(client));
       mojo::MakeSelfOwnedReceiver(std::move(response),
                                   client.InitWithNewPipeAndPassReceiver());
     }
@@ -174,6 +230,29 @@ void ObserveImageLoads(content::RenderFrameHost& host,
     base::MakeSelfDeleting<Factory>(std::move(loads), std::move(receiver),
                                     std::move(target));
   }
+}
+
+bool ApprovedVideoLoad(content::RenderFrameHost& host,
+                       int request,
+                       int player) {
+  auto it =
+      Pages().find({host.GetFrameToken().value(), host.GetPageUkmSourceId()});
+  if (it == Pages().end() || !host.IsInPrimaryMainFrame() || !host.IsActive()) {
+    return false;
+  }
+  auto loads = it->second.lock();
+  if (!loads || loads->origin != host.GetLastCommittedOrigin() ||
+      !loads->videos.contains(request)) {
+    return false;
+  }
+  auto& entry = loads->videos.at(request);
+  if (entry.bytes <= 0) {
+    return false;
+  }
+  if (entry.player == -1) {
+    entry.player = player;
+  }
+  return entry.player == player;
 }
 
 bool ApprovedImageLoad(content::RenderFrameHost& host,

@@ -90,9 +90,10 @@ For [clear VP8](../fixtures/media-rendering/CLEAR.md),
 the player supplies an immutable image only to its own surface layer. An
 independent one-shot frame notification coalesces updates; the main sequence
 samples at most once per 1/30 second during playback and requests a commit
-without a page repaint. Only same-origin, unredirected HTTPS (or loopback HTTP)
-non-streaming URLs with explicit clear libvpx decoding and unprotected owned
-I420 CPU frames qualify. The coded size is limited to 1024 per axis and 262144
+without a page repaint. Eligible inputs are unredirected same-origin HTTPS
+(or loopback HTTP) and the [single-response anonymous HTTPS CORS case](../fixtures/media-rendering/DIRECT-CORS.md).
+Both require non-streaming URLs, explicit clear libvpx decoding and unprotected
+owned I420 CPU frames. The coded size is limited to 1024 per axis and 262144
 pixels. These images share the canvas budgets above. Each video image can use
 one independent fast zlib stream, never a page or cross-frame dictionary.
 Missing or revoked bridge images fail visibly, never as child-frame slots or
@@ -112,19 +113,15 @@ baseline. The worker rechecks the current publication before writing and the
 connection and audio epoch before PCM. Already handed-off bytes cannot be
 recalled.
 
-These are **lifetime checks**, not an independent attestation of media.
-Chromium's player metadata also originates in the renderer. A compromised
-renderer can fabricate metadata, relabel a draw or invent PCM. Do not grant
-new sources on those signals. The direct FFmpeg path still requires Blink's
-same-origin and taint checks. A CORS extension needs trusted binding of every
-response (including ranges and cache reuse) to that player and document,
-excluding redirects, SW substitutions and opaque no-CORS responses. MSE
-`appendBuffer` supplies mutable JS bytes, not a network identity; a blob URL
-cannot certify the segments. Enforcing content provenance against a hostile
-renderer would require trusted input tracking and decode/output outside its
-control. See the [direct CORS design checkpoint](../fixtures/media-rendering/DIRECT-CORS.md)
-for the loader and service boundaries. Chunk, manifest and unknown demuxers
-stay denied.
+For cross-origin video the browser also requires its own successful CORS
+receipt for the original request in this frame and page. It pins the load to
+one player and checks the whole draw at native resolution against the viewport,
+clip and later paint. The native player attests the single source, decode and
+output, **not** page JS. A compromised renderer is outside this model. No
+second range, cache reuse, SW substitution, redirect or opaque media qualifies.
+MSE `appendBuffer` supplies mutable JS bytes, not a network identity; a blob
+URL cannot certify the segments. Chunk, manifest and unknown demuxers stay
+denied.
 
 The optional audio track is clear mono/stereo 48 kHz Opus on that main-frame
 video, normal speed only. Chromium drives the media clock through a fake

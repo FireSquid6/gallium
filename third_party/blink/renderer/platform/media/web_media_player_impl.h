@@ -719,6 +719,7 @@ class PLATFORM_EXPORT WebMediaPlayerImpl
   // Switch to SurfaceLayer, either initially or from VideoLayer.
   void ActivateSurfaceLayerForVideo();
   enum class VideoExport { kWaitingForDecoder, kClear, kRevoked };
+  void OnDirectLoad(int request);
   bool CanExportMedia();
   void UpdateVideoExport();
   void UpdateAudioExport();
@@ -1015,6 +1016,8 @@ class PLATFORM_EXPORT WebMediaPlayerImpl
   // Owns the weblayer and obtains/maintains SurfaceIds.
   std::unique_ptr<WebSurfaceLayerBridge> bridge_;
   VideoExport video_export_ = VideoExport::kWaitingForDecoder;
+  static constexpr int kPendingDirectLoad = -2;
+  int direct_request_ = -1;
   std::optional<media::VideoFrame::ID> exported_frame_id_;
   bool clear_audio_decoder_ = false;
   bool export_authorized_ = false;

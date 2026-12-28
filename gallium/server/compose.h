@@ -39,6 +39,7 @@ using ImageRefs = std::map<std::string, ImageSources>;
 struct Video {
   int layer = 0;
   int player = -1;
+  int request = -1;  // -1 for the existing same-origin path.
   bool operator==(const Video&) const = default;
 };
 
@@ -54,7 +55,7 @@ struct MediaPlayers {
   struct Player {
     bool audio;
     bool playing = false;
-    int layer = 0;
+    Video bound;
   };
   std::map<int, Player> players_;
   bool overflow_ = false;
@@ -201,7 +202,7 @@ std::shared_ptr<Frame> ParseCapture(int source,
                                     std::string_view json,
                                     size_t slots,
                                     Video video);
-std::shared_ptr<const Frame> WithoutVideo(const Frame& frame);
+std::shared_ptr<Frame> WithoutVideo(const Frame& frame);
 std::shared_ptr<Frame> Unsupported();
 std::shared_ptr<const Frame> Waiting();
 std::shared_ptr<const Frame> Compose(
