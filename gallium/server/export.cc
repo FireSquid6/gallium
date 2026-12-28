@@ -904,7 +904,8 @@ class Encoder {
         image.animation_type() != cc::PaintImage::AnimationType::kStatic ||
         image.completion_state() != cc::PaintImage::CompletionState::kDone ||
         image.FrameCount() != 1 || !image.GetImageHeaderMetadata() ||
-        image.GetImageHeaderMetadata()->image_type != cc::ImageType::kJPEG ||
+        (image.GetImageHeaderMetadata()->image_type != cc::ImageType::kJPEG &&
+         image.GetImageHeaderMetadata()->image_type != cc::ImageType::kWEBP) ||
         image.width() <= 0 || image.height() <= 0 || image.width() > 512 ||
         image.height() > 512 || image.GetSkImageInfo().bytesPerPixel() != 4) {
       return false;
@@ -914,6 +915,16 @@ class Encoder {
     const auto full = SkRect::MakeWH(image.width(), image.height());
     const auto crop = draw.src.round();
     const auto dst = draw.dst.round();
+    const bool webp =
+        image.GetImageHeaderMetadata()->image_type == cc::ImageType::kWEBP;
+    if (webp && (draw.src != full ||
+                 draw.constraint != SkCanvas::kStrict_SrcRectConstraint ||
+                 draw.sampling != SkSamplingOptions(SkFilterMode::kLinear,
+                                                    SkMipmapMode::kLinear) ||
+                 !WebpThumbnail(gfx::Size(image.width(), image.height()),
+                                gfx::Size(dst.width(), dst.height())))) {
+      return false;
+    }
     const bool half = draw.src.width() == 2 * draw.dst.width() &&
                       draw.src.height() == 2 * draw.dst.height();
     if (!witness || witness->document != document_ || !draw.IsValid() ||
@@ -922,7 +933,8 @@ class Encoder {
         // marker.
         witness->dst != draw.dst || !full.contains(draw.src) ||
         draw.src != SkRect::Make(crop) || draw.dst.isEmpty() ||
-        draw.dst != SkRect::Make(dst) || (!half && crop.size() != dst.size()) ||
+        draw.dst != SkRect::Make(dst) ||
+        (!webp && !half && crop.size() != dst.size()) ||
         ((half || draw.src != full) &&
          draw.constraint != SkCanvas::kStrict_SrcRectConstraint) ||
         !flags.CanConvertToCorePaintFlags() || flags.getAlphaf() != 1 ||
@@ -934,7 +946,7 @@ class Encoder {
              SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear))) {
       return false;
     }
-    // Integer 1:1 has LOD zero. At 2:1 require strict: SkCanvas's
+    // Integer 1:1 has LOD zero. All reductions require strict: SkCanvas's
     // clean_sampling_for_constraint uses the filter without mipmaps.
     const auto source =
         SkImageInfo::Make(image.width(), image.height(), kRGBA_8888_SkColorType,
@@ -959,7 +971,7 @@ class Encoder {
     draws_.push_back(mojom::DisplayDraw::New(
         index, witness->request, witness->bytes, witness->frame.content_id(),
         image.width(), image.height(), crop.x(), crop.y(), crop.width(),
-        crop.height()));
+        crop.height(), webp));
     return true;
   }
 

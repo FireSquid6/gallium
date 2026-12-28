@@ -57,10 +57,43 @@ IMAGES = {name: jpeg(name, color) for name, color in [
     ('sprite', 'yellow'), ('hidden', 'orange'), ('replace', 'cyan'), ('control', 'purple')]}
 
 
+def webp(animated=False):
+    edge = SIZE * 3 // 2
+    image = Image.new('RGB', (edge, edge), 'lime')
+    image.paste('navy', (0, 0, edge // 2, edge))
+    output = io.BytesIO()
+    frames = [Image.new('RGB', image.size, 'red')] if animated else []
+    image.save(output, 'WEBP', lossless=True, save_all=True, append_images=frames, duration=100)
+    expected = image.resize((SIZE, SIZE), Image.Resampling.NEAREST).convert('RGBA')
+    rgba = base64.b64encode(expected.tobytes()).decode()
+    body = json.dumps(['static', SIZE, SIZE, rgba], separators=(',', ':'))
+    return output.getvalue(), hashlib.sha256(body.encode()).hexdigest()
+
+
+IMAGES['thumb'] = webp()
+
+
 class Handler(Fixture):
     def do_GET(self):
         if self.path == '/fixture':
             self.reply(PAGE.replace('SIZE', str(SIZE)).replace('CDN', self.server.cdn).encode())
+        elif self.path == '/thumbnail':
+            self.reply(b'''<!doctype html><style>body{margin:0;padding-top:0.125px}
+            div{overflow:hidden;width:32px;height:34px}img{display:block;width:32px;height:32px}</style>
+            <div><img src="CDN/thumb.webp"></div><div><img src="CDN/wrong.webp"></div>
+            <div style="width:31px"><img src="CDN/clipped.webp"></div>
+            <div><img style="width:30px" src="CDN/distorted.webp"></div>
+            <script>onload=()=>{const ctx=document.createElement('canvas').getContext('2d');
+            ctx.drawImage(document.images[0],0,0);try{ctx.getImageData(0,0,1,1)}
+            catch(e){document.title=e.name}}</script>'''.replace(b'CDN', self.server.cdn.encode()))
+        elif self.path == '/animation':
+            self.reply(b'''<!doctype html><title>animated</title><div style="width:32px;overflow:hidden">
+            <img width=32 height=32 src="CDN/animated.webp"></div>'''.replace(b'CDN', self.server.cdn.encode()))
+        elif self.path.endswith('.webp'):
+            name = self.path[1:-5]
+            self.server.loads.append((name, self.headers.get('Sec-Fetch-Mode')))
+            data = webp(animated=True)[0] if name == 'animated' else IMAGES['thumb'][0]
+            self.reply(data, 'image/jpeg' if name == 'wrong' else 'image/webp', Cache_Control='public')
         elif self.path == '/denied':
             self.reply(b'''<!doctype html><style>body{margin:0}img{display:block}
             div{background:black;width:1px;height:1px;margin-top:-1px;position:relative}</style>
@@ -159,6 +192,18 @@ def check(bridge, build):
         page.peer.command('reset', page.view)
         page.wait(lambda: page.chunks == {'control'})
         print('PASS cross-document cache, no-store, redirect and one-pixel occlusion denied')
+        page.allowed.add('thumb')
+        page.chunks.clear()
+        page.peer.command('navigate', page.view, claim=page.claim, url=site.origin+'/thumbnail')
+        page.wait(lambda: page.state['title'] == 'SecurityError' and not page.state['loading'] and
+                  'thumb' in page.chunks and len(page.ops('protected-image')) == 3)
+        assert [op[2] for op in page.ops('image')] == [0]
+        assert cdn.loads.count(('thumb', 'no-cors')) == 1
+        page.errors.clear()
+        page.peer.command('navigate', page.view, claim=page.claim, url=site.origin+'/animation')
+        page.wait(lambda: page.state['title'] == 'animated' and not page.state['loading'] and
+                  'unsupported' in page.errors)
+        print('PASS WebP thumbnail, wrong MIME, fractional clip, distortion and animation denial')
         page.peer.command('destroySession', page.view)
         page.peer.destroyed()
 

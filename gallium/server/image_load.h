@@ -22,6 +22,9 @@ void ObserveImageLoads(content::RenderFrameHost& host,
                        int64_t page,
                        const url::Origin& origin,
                        network::URLLoaderFactoryBuilder& builder);
-bool ApprovedImageLoad(content::RenderFrameHost& host, int request, int bytes);
+bool ApprovedImageLoad(content::RenderFrameHost& host,
+                       int request,
+                       int bytes,
+                       bool webp);
 }  // namespace gallium
 #endif  // GALLIUM_SERVER_IMAGE_LOAD_H_

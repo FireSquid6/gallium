@@ -21,6 +21,7 @@ struct DisplayDraw {
   int32 y;
   int32 w;
   int32 h;
+  bool webp;
 };
 
 struct PaintStamp {

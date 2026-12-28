@@ -69,7 +69,8 @@ ReportPaintTiming ComputeReportPaintTiming(
 
 bool SimpleImageProperties(const LayoutBox& layout,
                            const PaintController& controller,
-                           const gfx::Rect& dst) {
+                           const gfx::Rect& dst,
+                           const PhysicalRect* thumbnail = nullptr) {
   const auto& fragment = layout.FirstFragment();
   const auto& state = controller.CurrentPaintChunkProperties();
   const auto& view = layout.GetDocument().GetLayoutView()->FirstFragment();
@@ -79,12 +80,24 @@ bool SimpleImageProperties(const LayoutBox& layout,
   const auto root = view.ContentsProperties();
   if (layout.PhysicalFragmentCount() != 1 ||
       layout.PhysicalContentBoxRect() + fragment.PaintOffset() !=
-          PhysicalRect(dst) ||
+          (thumbnail ? *thumbnail : PhysicalRect(dst)) ||
       (fragment.HasLocalBorderBoxProperties() &&
        state != fragment.ContentsProperties()) ||
       &state.Effect() != &root.Effect() ||
       &state.Transform() != &root.Transform()) {
     return false;
+  }
+  if (thumbnail) {
+    // The layout box and its pixel-snapped draw must each be fully clipped in.
+    const auto& clip = state.Clip().Unalias();
+    return &clip == &state.Clip() && clip.Parent() == &root.Clip() &&
+           &clip.LocalTransformSpace() == &root.Transform() &&
+           !clip.ClipPath() && !clip.PixelMovingFilter() &&
+           !clip.IsForCompositeClipPathAnimation() &&
+           !clip.PaintClipRect().IsRounded() &&
+           clip.PreciseLayoutClipRect().IsTight() &&
+           clip.PaintClipRect().Rect().Contains(gfx::RectF(dst)) &&
+           clip.PreciseLayoutClipRect().Rect().Contains(gfx::RectF(*thumbnail));
   }
   if (&state.Clip() == &root.Clip()) {
     return true;
@@ -123,7 +136,8 @@ const ImageResource* SelectedResource(HTMLImageElement& element,
   const auto* resource = CurrentGalliumImageResource(element, content);
   if (!resource || !resource->IsLoaded() || resource->ErrorOccurred() ||
       !resource->EncodedSize() || resource->EncodedSize() > 512 * 1024 ||
-      content.GetResponse().MimeType() != "image/jpeg") {
+      (content.GetResponse().MimeType() != "image/jpeg" &&
+       content.GetResponse().MimeType() != "image/webp")) {
     return nullptr;
   }
   const Document& document = element.GetDocument();
@@ -140,7 +154,9 @@ const ImageResource* SelectedResource(HTMLImageElement& element,
   return resource;
 }
 
-bool MatchesCurrentFrame(BitmapImage& bitmap, const cc::PaintImage& image) {
+bool MatchesCurrentFrame(BitmapImage& bitmap,
+                         const cc::PaintImage& image,
+                         bool webp = false) {
   if (!image || !image.is_read_back_disallowed() ||
       (image.gallium_hint && image.gallium_hint->image) ||
       !image.IsLazyGenerated() || image.IsTextureBacked() ||
@@ -149,7 +165,8 @@ bool MatchesCurrentFrame(BitmapImage& bitmap, const cc::PaintImage& image) {
       image.completion_state() != cc::PaintImage::CompletionState::kDone ||
       image.animation_type() != cc::PaintImage::AnimationType::kStatic ||
       !image.GetImageHeaderMetadata() ||
-      image.GetImageHeaderMetadata()->image_type != cc::ImageType::kJPEG ||
+      image.GetImageHeaderMetadata()->image_type !=
+          (webp ? cc::ImageType::kWEBP : cc::ImageType::kJPEG) ||
       image.FrameCount() != 1 || image.stable_id() != bitmap.paint_image_id()) {
     return false;
   }
@@ -169,8 +186,11 @@ void BindDraw(const Document& document,
               const cc::GalliumImageHint& marker) {
   const auto& response = resource.GetResponse();
   if (resource.IsLoaded() && !resource.ErrorOccurred() &&
-      response.MimeType() == "image/jpeg" && response.RequestId() >= 0 &&
-      resource.EncodedSize() && resource.EncodedSize() <= 512 * 1024) {
+      (response.MimeType() == "image/jpeg" ||
+       (response.MimeType() == "image/webp" &&
+        image.GetImageHeaderMetadata()->image_type == cc::ImageType::kWEBP)) &&
+      response.RequestId() >= 0 && resource.EncodedSize() &&
+      resource.EncodedSize() <= 512 * 1024) {
     cc::BindGalliumDraw(marker, {document.Token().value(), response.RequestId(),
                                  static_cast<int>(resource.EncodedSize()),
                                  image.GetKeyForFrame(0), src, dst});
@@ -261,13 +281,17 @@ class ImagePainter::Observation final : public DrawingRecorder::Observer {
     LocalFrame* frame = document.GetFrame();
     const auto& controller = info_.context.GetPaintController();
     const gfx::Rect dst = ToPixelSnappedRect(rect_);
+    const bool webp = content->GetResponse().MimeType() == "image/webp";
     if (!frame || frame->GetDocument() != &document || document.Printing() ||
         !document.IsInOutermostMainFrame() || !document.GetLayoutView() ||
         !document.View() || !document.View()->LayoutViewport() ||
         controller.IsSkippingCache() || controller.CurrentFragment() ||
         controller.CurrentEffectivelyInvisible() ||
-        !SimpleImageProperties(layout_, controller, dst) || dst.IsEmpty() ||
-        dst.width() > 512 || dst.height() > 512 || PhysicalRect(dst) != rect_ ||
+        !SimpleImageProperties(layout_, controller, dst,
+                               webp ? &rect_ : nullptr) ||
+        dst.IsEmpty() || dst.width() > 512 || dst.height() > 512 ||
+        PhysicalRect(dst).size != rect_.size ||
+        (!webp && PhysicalRect(dst) != rect_) ||
         !info_.GetCullRect().Rect().Contains(dst) ||
         !document.View()
              ->LayoutViewport()
@@ -285,12 +309,12 @@ class ImagePainter::Observation final : public DrawingRecorder::Observer {
     if (!bitmap || !bitmap->IsAllDataReceived() ||
         !bitmap->FirstFrameIsComplete() || !bitmap->HasDefaultOrientation() ||
         bitmap->width() > 512 || bitmap->height() > 512 ||
-        (bitmap->Size() != dst.size() &&
+        (!webp && bitmap->Size() != dst.size() &&
          bitmap->Size() != gfx::Size(2 * dst.width(), 2 * dst.height())) ||
         bitmap->DensityCorrectedSize() != bitmap->Size() ||
         bitmap->MaybeAnimated() || bitmap->FrameCount() != 1 ||
         !SimpleImageDraw(draw, dst) ||
-        !MatchesCurrentFrame(*bitmap, draw.image)) {
+        !MatchesCurrentFrame(*bitmap, draw.image, webp)) {
       return;
     }
     visitor_(StaticDraw(document, *frame, *element, *resource, draw));

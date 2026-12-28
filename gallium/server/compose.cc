@@ -15,6 +15,7 @@
 #include "base/strings/string_number_conversions.h"
 #include "gallium/client/snapshot.h"
 #include "gallium/protocol/session.h"
+#include "gallium/server/export.h"
 #include "ui/gfx/geometry/rect_f.h"
 #include "ui/gfx/geometry/transform.h"
 
@@ -427,6 +428,7 @@ namespace {
 struct DisplayState {
   gfx::Vector2d offset;
   gfx::Rect clip;
+  bool later_group = false;
 };
 
 bool Integral(const List& values, size_t first, size_t end) {
@@ -442,6 +444,42 @@ bool Integral(const List& values, size_t first, size_t end) {
 gfx::Rect Bounds(const List& values, size_t i) {
   return gfx::Rect(values[i].GetDouble(), values[i + 1].GetDouble(),
                    values[i + 2].GetDouble(), values[i + 3].GetDouble());
+}
+
+// ValidCapture accepts only non-inverse paths with positive conic weights.
+// Every control point must lie on the same side of the inflated footprint.
+bool DisjointPath(const Dict& state,
+                  const List& op,
+                  gfx::Vector2d offset,
+                  gfx::Rect footprint) {
+  const bool text = op[0] == "path";
+  const auto& path =
+      *state.FindDict("assets")->FindList(op[text ? 4 : 1].GetString());
+  double x = offset.x(), y = offset.y();
+  footprint.Outset(2);  // Float rounding and antialiasing.
+  if (text) {
+    x += op[1].GetDouble();
+    y += op[2].GetDouble();
+  } else if (op[3] != 0) {
+    if (op[3] != 1 || op[4].GetDouble() != 1 || op[5] != 0 || op[6] != 0 ||
+        op[7].GetDouble() != 4) {
+      return false;
+    }
+    footprint.Outset(4);  // One-pixel butt/miter stroke, miter limit four.
+  }
+  bool left = true, right = true, above = true, below = true;
+  for (const auto& item : path[1].GetList()) {
+    const auto& verb = item.GetList();
+    for (size_t i = 1; i + 1 < verb.size(); i += 2) {
+      const double px = x + verb[i].GetDouble();
+      const double py = y + verb[i + 1].GetDouble();
+      left &= px < footprint.x();
+      right &= px > footprint.right();
+      above &= py < footprint.y();
+      below &= py > footprint.bottom();
+    }
+  }
+  return left || right || above || below;
 }
 
 // Walk validated paint in replay order. Unknown bounds invalidate the proof,
@@ -470,11 +508,38 @@ bool Visible(const Dict& state, uint32_t index) {
     for (const auto& item : *layer.FindList("ops")) {
       const auto& op = item.GetList();
       const bool selected = ordinal++ == index;
+      const bool later = !footprint.IsEmpty();
+      const bool outside = later && !current.clip.Intersects(footprint);
       if (op[0] == "save") {
         saved.push_back(current);
+      } else if (later && op[0] == "layer" &&
+                 (op[2] == 3 || (op[2] == 6 && current.later_group))) {
+        // A later SrcOver group starts transparent. Nested DstIn can only
+        // remove its pixels. Still require disjoint draws inside both.
+        saved.push_back(current);
+        current.later_group = true;
       } else if (op[0] == "restore" && !saved.empty()) {
         current = saved.back();
         saved.pop_back();
+      } else if (later && op[0] == "clipPath") {
+        continue;  // Difference and intersection can only narrow later draws.
+      } else if (outside &&
+                 (op[0] == "clip" || op[0] == "matrix" || op[0] == "shape" ||
+                  op[0] == "path" || op[0] == "linear" || op[0] == "rect")) {
+        continue;  // The hard device clip persists until restore.
+      } else if (!later && (op[0] == "clipPath" || op[0] == "layer")) {
+        // No candidate inside this state; only a restore can recover it.
+        if (op[0] == "layer") {
+          saved.push_back(current);
+        }
+        current.clip = gfx::Rect();
+      } else if (op[0] == "path" || op[0] == "shape") {
+        if (!footprint.IsEmpty() &&
+            !DisjointPath(state, op, current.offset, footprint)) {
+          return false;
+        }
+      } else if (footprint.IsEmpty() && op[0] == "shadow") {
+        continue;
       } else if (op[0] == "matrix" && Integral(op, 1, 7) &&
                  op[1].GetDouble() == 1 && !op[2].GetDouble() &&
                  !op[3].GetDouble() && op[4].GetDouble() == 1) {
@@ -507,7 +572,7 @@ bool Visible(const Dict& state, uint32_t index) {
 }  // namespace
 
 bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
-                       base::FunctionRef<bool(int, int)> approved) {
+                       base::FunctionRef<bool(int, int, bool)> approved) {
   if (draws.empty()) {
     return true;
   }
@@ -538,9 +603,14 @@ bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
           draw.height > 512 || draw.x < 0 || draw.y < 0 || draw.w <= 0 ||
           draw.h <= 0 || draw.width < draw.w || draw.height < draw.h ||
           draw.x > draw.width - draw.w || draw.y > draw.height - draw.h ||
-          !((asset[1].GetInt() == draw.w && asset[2].GetInt() == draw.h) ||
-            (2 * asset[1].GetInt() == draw.w &&
-             2 * asset[2].GetInt() == draw.h)) ||
+          !(draw.webp ? (draw.w == draw.width && draw.h == draw.height &&
+                         WebpThumbnail(
+                             gfx::Size(draw.w, draw.h),
+                             gfx::Size(asset[1].GetInt(), asset[2].GetInt())))
+                      : ((asset[1].GetInt() == draw.w &&
+                          asset[2].GetInt() == draw.h) ||
+                         (2 * asset[1].GetInt() == draw.w &&
+                          2 * asset[2].GetInt() == draw.h))) ||
           op[3].GetDouble() != asset[1].GetInt() ||
           op[4].GetDouble() != asset[2].GetInt() || op[6].GetDouble() ||
           op[7].GetDouble() || op[8].GetDouble() != asset[1].GetInt() ||
@@ -548,7 +618,8 @@ bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
           op[11] != 0 || !op[12].GetBool() || op[13].GetBool()) {
         return false;
       }
-      if (approved(draw.request, draw.bytes) && Visible(state, index)) {
+      if (approved(draw.request, draw.bytes, draw.webp) &&
+          Visible(state, index)) {
         auto grant = origin;
         grant.request = draw.request;
         grant.version = draw.version;

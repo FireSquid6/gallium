@@ -392,14 +392,14 @@ TEST_F(ComposeTest, DisplayRequiresLiveLoadAndUnoccludedExactCrop) {
     }
     auto id = AddStatic(frame, main, 'a', 1);
     std::vector<mojom::DisplayDrawPtr> draws;
-    draws.push_back(
-        mojom::DisplayDraw::New(before ? 1 : 0, 7, 123, 9, 2, 1, 1, 0, 1, 1));
+    draws.push_back(mojom::DisplayDraw::New(before ? 1 : 0, 7, 123, 9, 2, 1, 1,
+                                            0, 1, 1, false));
     if (after) {
       ops->Append(*base::JSONReader::Read(after, base::JSON_PARSE_RFC));
     }
     ASSERT_TRUE(ValidCapture(frame.state, 0));
-    ASSERT_TRUE(frame.AdmitDraws(draws, [&](int request, int bytes) {
-      return approved && request == 7 && bytes == 123;
+    ASSERT_TRUE(frame.AdmitDraws(draws, [&](int request, int bytes, bool webp) {
+      return !webp && approved && request == 7 && bytes == 123;
     }));
     EXPECT_EQ(frame.state.FindDict("assets")->contains(id), visible);
     EXPECT_EQ(frame.images.contains(id), visible);
@@ -418,6 +418,125 @@ TEST_F(ComposeTest, DisplayRequiresLiveLoadAndUnoccludedExactCrop) {
   run(true, R"(["matrix",1,0,0,1,40,0])", nullptr, false);
   run(true, nullptr, R"(["rect",0,0,1,1,"FF000000",false])", false);
   run(true, nullptr, R"(["rect",1,0,1,1,"FF000000",false])", true);
+}
+
+TEST_F(ComposeTest, DisplayChecksTranslatedPathHullAndRestoredClips) {
+  auto run = [&](int origin, bool restore, bool visible) {
+    Frame frame = Example();
+    auto* ops = frame.state.FindListByDottedPath("layers.1.ops");
+    auto path =
+        AddAsset(frame, std::move(*base::JSONReader::ReadList(
+                            R"(["path",[["M",5,0],["K",0,1,5,2,0.75],["Z"]]])",
+                            base::JSON_PARSE_RFC)));
+    ops->Append(base::ListValue().Append("save"));
+    ops->Append(base::ListValue()
+                    .Append("clipPath")
+                    .Append(path)
+                    .Append(false)
+                    .Append(true));
+    ops->Append(base::ListValue().Append("restore"));
+    const auto index = ops->size() - (restore ? 0 : 1);
+    const auto id = AddStatic(frame, main, 'a', 1);
+    if (!restore) {
+      std::swap((*ops)[index], (*ops)[index + 1]);
+    }
+    ops->Append(*base::JSONReader::Read(R"(["matrix",1,0,0,1,-5,0])",
+                                        base::JSON_PARSE_RFC));
+    ops->Append(base::ListValue()
+                    .Append("path")
+                    .Append(origin)
+                    .Append(0)
+                    .Append("FF000000")
+                    .Append(path));
+    ASSERT_TRUE(ValidCapture(frame.state, 0));
+    std::vector<mojom::DisplayDrawPtr> draws;
+    draws.push_back(
+        mojom::DisplayDraw::New(index, 7, 123, 9, 1, 1, 0, 0, 1, 1, false));
+    ASSERT_TRUE(frame.AdmitDraws(draws, [](int, int, bool) { return true; }));
+    EXPECT_EQ(frame.images.contains(id), visible);
+  };
+  run(10, true, true);
+  run(10, false, false);
+  run(5, true, false);
+  run(7, true, false);
+}
+
+TEST_F(ComposeTest, DisplayRejectsInfluenceAfterDraw) {
+  auto run = [&](const char* paint, bool separate_layer, bool visible) {
+    SCOPED_TRACE(paint);
+    Frame frame = Example();
+    const auto id = AddStatic(frame, main, 'a', 1);
+    auto* layers = frame.state.FindDict("layers");
+    auto* layer = layers->FindDict("1");
+    if (separate_layer) {
+      auto next = layer->Clone();
+      next.Set("id", 2);
+      next.Set("ops", base::ListValue());
+      layers->Set("2", std::move(next));
+      frame.state.FindList("order")->Append(2);
+      layer = layers->FindDict("2");
+    }
+    auto ops = base::JSONReader::ReadList(paint, base::JSON_PARSE_RFC);
+    ASSERT_TRUE(ops);
+    for (auto& item : *ops) {
+      auto& op = item.GetList();
+      if (op[0] == "shadow" || op[0] == "shape") {
+        auto path = base::JSONReader::ReadList(
+            R"(["path",[["M",5,0],["L",6,0],["L",6,1],["Z"]]])",
+            base::JSON_PARSE_RFC);
+        op[1] = base::Value(AddAsset(frame, std::move(*path)));
+      }
+      layer->FindList("ops")->Append(std::move(item));
+    }
+    ASSERT_TRUE(ValidCapture(frame.state, 0));
+    std::vector<mojom::DisplayDrawPtr> draws;
+    draws.push_back(
+        mojom::DisplayDraw::New(0, 7, 123, 9, 1, 1, 0, 0, 1, 1, false));
+    ASSERT_TRUE(frame.AdmitDraws(draws, [](int, int, bool) { return true; }));
+    EXPECT_EQ(frame.images.contains(id), visible);
+  };
+  run(R"([["layer",1,3],["rect",10,0,1,1,"FF000000",true],["layer",1,6],
+         ["rect",10,0,1,1,"FF000000",true],["restore"],["restore"]])",
+      false, true);
+  run(R"([["layer",1,3],["layer",1,6],["rect",0,0,1,1,"FF000000",true],
+         ["restore"],["restore"]])",
+      false, false);
+  run(R"([["layer",1,6],["rect",10,0,1,1,"FF000000",true],["restore"]])", false,
+      false);
+  run(R"([["layer",1,3],["restore"],["layer",1,6],["restore"]])", false, false);
+  run(R"([["save"],["clip",10,0,1,1,true],["matrix",0.9,0,0,0.9,0,0],
+         ["rect",0,0,1,1,"FF000000",true],["restore"]])",
+      false, true);
+  run(R"([["save"],["clip",10,0,1,1,true],["restore"],
+         ["rect",0,0,1,1,"FF000000",true]])",
+      false, false);
+  run(R"([["shadow","","FF000000",4]])", false, false);
+  run(R"([["invert"],["restore"]])", false, false);
+  run(R"([["shape","","FF000000",1,1,0,0,4,3,true]])", false, false);
+  run(R"([["rect",10,0,1,1,"FF000000",true]])", true, true);
+  run(R"([["rect",0,0,1,1,"FF000000",true]])", true, false);
+}
+
+TEST_F(ComposeTest, WebpRequiresFullAspectPreservingReduction) {
+  auto run = [&](int width, int height, int crop, bool valid) {
+    Frame frame = Example();
+    AddStatic(frame, main, 'a', 4);
+    auto& op =
+        frame.state.FindListByDottedPath("layers.1.ops")->front().GetList();
+    op[3] = base::Value(4);
+    op[4] = base::Value(4);
+    ASSERT_TRUE(ValidCapture(frame.state, 0));
+    std::vector<mojom::DisplayDrawPtr> draws;
+    draws.push_back(mojom::DisplayDraw::New(0, 7, 123, 9, width, height, 0, 0,
+                                            crop, height, true));
+    EXPECT_EQ(frame.AdmitDraws(draws, [](int, int, bool webp) { return webp; }),
+              valid);
+  };
+  run(6, 6, 6, true);
+  run(7, 6, 6, false);
+  run(7, 5, 7, false);
+  run(4, 4, 4, false);
+  run(8, 8, 8, false);
 }
 
 TEST_F(ComposeTest, EqualBodiesKeepOnlyFinalApprovedSources) {

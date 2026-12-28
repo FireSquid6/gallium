@@ -125,6 +125,7 @@ test("gallium_client_unittests") {
     "//components/viz/common",
     "//crypto",
     "//gallium/protocol",
+    "//gallium/server:export",
     "//gallium/server:page_export",
     "//testing/gtest",
     "//ui/gfx/geometry",

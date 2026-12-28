@@ -5,6 +5,8 @@
 #ifndef GALLIUM_SERVER_EXPORT_H_
 #define GALLIUM_SERVER_EXPORT_H_
 
+#include <algorithm>
+#include <cstdlib>
 #include <set>
 #include <string>
 
@@ -24,6 +26,19 @@ class TransformTree;
 
 namespace gallium {
 void StartExport(mojo::PendingRemote<mojom::PageExport> remote);
+
+// Full-image reduction only, less than 2:1 on both axes. Preserve the
+// aspect ratio to within half a destination pixel on the shorter axis.
+inline bool WebpThumbnail(gfx::Size src, gfx::Size dst) {
+  if (dst.IsEmpty() || src.width() > 512 || src.height() > 512 ||
+      dst.width() >= src.width() || dst.height() >= src.height() ||
+      2 * dst.width() <= src.width() || 2 * dst.height() <= src.height()) {
+    return false;
+  }
+  return 2 * std::abs(src.width() * dst.height() -
+                      src.height() * dst.width()) <=
+         std::max(src.width(), src.height());
+}
 
 bool FlatRoot(const cc::ScrollNode& outer,
               size_t scroll_nodes,

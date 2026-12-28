@@ -32,7 +32,11 @@ auto& Pages() {
 struct Loads {
   Key key;
   url::Origin origin;
-  std::map<int, int> lengths;
+  struct Load {
+    int bytes = 0;
+    bool webp = false;
+  };
+  std::map<int, Load> entries;
   ~Loads() { Pages().erase(key); }
 };
 
@@ -56,15 +60,16 @@ class Response final : public URLLoaderClient {
     const auto& headers = head->headers;
     if (!redirected_ && body && headers && headers->response_code() == 200 &&
         head->response_type == FetchResponseType::kOpaque &&
-        head->mime_type == "image/jpeg" && head->network_accessed &&
-        !head->was_fetched_via_service_worker && !head->was_fetched_via_cache &&
-        !head->is_validated && !head->was_in_prefetch_cache &&
-        !headers->HasHeader("Content-Range") &&
+        (head->mime_type == "image/jpeg" || head->mime_type == "image/webp") &&
+        head->network_accessed && !head->was_fetched_via_service_worker &&
+        !head->was_fetched_via_cache && !head->is_validated &&
+        !head->was_in_prefetch_cache && !headers->HasHeader("Content-Range") &&
         !headers->HasHeader("Content-Encoding") &&
         !headers->HasHeaderValue("Cache-Control", "no-store") &&
         !headers->HasHeaderValue("Cache-Control", "private") &&
         head->content_length > 0 && head->content_length <= 512 * 1024) {
       length_ = head->content_length;
+      webp_ = head->mime_type == "image/webp";
     }
     client_->OnReceiveResponse(std::move(head), std::move(body),
                                std::move(metadata));
@@ -84,12 +89,12 @@ class Response final : public URLLoaderClient {
   }
   void OnComplete(const network::URLLoaderCompletionStatus& status) override {
     // Blink cannot attest a completed resource until we forward completion.
-    auto& bytes = loads_->lengths.at(request_);
-    if (!bytes && length_ && status.error_code == net::OK &&
+    auto& entry = loads_->entries.at(request_);
+    if (!entry.bytes && length_ && status.error_code == net::OK &&
         status.encoded_body_length.InBytes() ==
             static_cast<uint64_t>(length_) &&
         status.decoded_body_length == status.encoded_body_length) {
-      bytes = length_;
+      entry = {length_, webp_};
     }
     client_->OnComplete(status);
   }
@@ -98,6 +103,7 @@ class Response final : public URLLoaderClient {
   mojo::Remote<URLLoaderClient> client_;
   bool redirected_ = false;
   int length_ = 0;
+  bool webp_ = false;
 };
 
 class Factory final : public network::SelfDeletingURLLoaderFactory {
@@ -122,9 +128,9 @@ class Factory final : public network::SelfDeletingURLLoaderFactory {
       const network::ResourceRequest& request,
       mojo::PendingRemote<URLLoaderClient> client,
       const net::MutableNetworkTrafficAnnotationTag& tag) override {
-    auto& entries = loads_->lengths;
+    auto& entries = loads_->entries;
     if (entries.contains(id)) {
-      entries[id] = -1;
+      entries[id].bytes = -1;
     } else if (id >= 0 && entries.size() < 256 && request.method == "GET" &&
                request.mode == RequestMode::kNoCors &&
                request.destination == RequestDestination::kImage &&
@@ -134,7 +140,7 @@ class Factory final : public network::SelfDeletingURLLoaderFactory {
                !request.url.has_username() && !request.url.has_password() &&
                !request.headers.HasHeader("Range") &&
                !request.headers.HasHeader("Authorization")) {
-      entries.emplace(id, 0);
+      entries.try_emplace(id);
       auto response = std::make_unique<Response>(loads_, id, std::move(client));
       mojo::MakeSelfOwnedReceiver(std::move(response),
                                   client.InitWithNewPipeAndPassReceiver());
@@ -170,7 +176,10 @@ void ObserveImageLoads(content::RenderFrameHost& host,
   }
 }
 
-bool ApprovedImageLoad(content::RenderFrameHost& host, int request, int bytes) {
+bool ApprovedImageLoad(content::RenderFrameHost& host,
+                       int request,
+                       int bytes,
+                       bool webp) {
   if (!host.IsInPrimaryMainFrame() || !host.IsActive() || bytes <= 0) {
     return false;
   }
@@ -181,7 +190,8 @@ bool ApprovedImageLoad(content::RenderFrameHost& host, int request, int bytes) {
   }
   auto loads = it->second.lock();
   return loads && loads->origin == host.GetLastCommittedOrigin() &&
-         loads->lengths.contains(request) &&
-         loads->lengths.at(request) == bytes;
+         loads->entries.contains(request) &&
+         loads->entries.at(request).bytes == bytes &&
+         loads->entries.at(request).webp == webp;
 }
 }  // namespace gallium

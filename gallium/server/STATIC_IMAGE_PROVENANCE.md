@@ -1,4 +1,4 @@
-# Static JPEG display grants
+# Static JPEG and WebP thumbnail display grants
 
 Gallium trusts Chromium's native Blink and cc code to attest a real selected
 resource, generator version, sampled rectangle and complete ordered root capture.
@@ -19,7 +19,9 @@ opaque response, untaint a canvas, or extract a backing image. The separate
   inspector ID or capability. Duplicate IDs poison the entry. No entry beyond
   256 candidates per page. The last factory/response releases the ledger.
 * Only ordinary cross-origin no-CORS image GET, matching initiator, fresh
-  opaque HTTP(S) 200 JPEG with known positive length up to 512 KiB. No redirect,
+  opaque HTTP(S) 200 JPEG or WebP with known positive length up to 512 KiB.
+  The ledger checks the completed MIME kind as well as the byte count against
+  the native decoder type in the browser-only draw stamp. No redirect,
   range, validation, SW, prefetch, HTTP cache, private/no-store or encoded
   transport. Require terminal network success and equal encoded/decoded lengths
   **before forwarding completion** to Blink. This orders the join without an
@@ -35,15 +37,31 @@ opaque response, untaint a canvas, or extract a backing image. The separate
   destruction erases it and paint serialization does not carry it. The encoder
   checks the resulting `DrawImageRectOp`, exact src/dst, frame key and current
   document on every export. Readback restrictions remain set.
+* WebP is HTML-only, not a CSS sprite or generic format fallback. Require
+  `image/webp` and the current generator's `kWEBP` metadata, complete static
+  single frame, no animation, default orientation and no density adjustment.
+  The layout box may have a fractional origin but must have integral size.
+  Require a single tight, non-rounded rectangular clip directly under the root
+  in root transform space: its precise rect contains the whole physical box
+  and its paint rect contains the whole snapped draw. Neither proof replaces
+  the other. The final replay also has to pass browser visibility checks.
 
 ## Disclosure boundary
 
 `Encoder::Display` requires the active tree, device scale 1, isolated root
-pictures, no slots/video/effects, a completed static CPU JPEG up to 512 per
-axis and simple opaque flags. Integer 1:1 samples have LOD zero; a crop or
-exact 2:1 reduction requires strict source constraint. As in SkCanvas's
-`clean_sampling_for_constraint`, strict sampling uses the filter without
-mipmaps. No other scale, anisotropy or cubic. Decode scratch is charged before
+pictures, no slots/video/effects on the candidate, a completed static CPU
+image up to 512 per axis and simple opaque flags. JPEG integer 1:1 samples
+have LOD zero; a crop or exact 2:1 reduction requires strict source constraint.
+WebP requires the entire source, both axes strictly between 1:1 and 2:1
+reduction, aspect preserved to half a pixel on the shorter axis, and exactly
+strict linear sampling with linear mipmaps. No other scale, anisotropy or cubic.
+`SkCanvas::clean_sampling_for_constraint` removes mipmaps for strict sampling;
+`SkPixmap::scalePixels` uses the resulting linear filter, clamped to the
+source with the same rect-to-rect map in output-local coordinates. Integer
+translations preserve pixel centers. There are no adjacent sprite pixels,
+partial output pixels or additional client-side reductions. This proves the
+Gallium rendition of the native op, not equivalence to a GPU mip cache.
+Decode scratch is charged before
 decode (2 MiB cumulative per capture, 32 candidates). Check full alpha, extract
 the subset, then use `PackRendition` to encode only the tightly packed displayed
 RGBA. The existing static draw and transport budgets still apply. A candidate
@@ -55,8 +73,26 @@ active primary frame, matching browser load and byte count, bounded crop, output
 size and exact full-asset replay op. `Visible` intersects the viewport, layer
 clip/bounds and saved rectangular clips under integer translations. It refuses
 partial coverage and any later potentially overlapping draw, even transparent.
-**Any** unknown command, including text paths anywhere in any layer, declines
-all such grants in that capture. Denial restores `protected-image` and removes
+Only validated paint is walked. Earlier path, shape and shadow draws do not
+change state. An earlier path clip or group invalidates the candidate's clip
+until a matching restore. A candidate cannot be inside a group or path clip.
+Each layer begins with a fresh viewport scissor intersected with its device
+clip and translated local bounds, just as in `Layer::Paint`. Later intersect
+or difference path clips are ignored (never used to prove disjointness).
+Once an integral device clip is disjoint, nested transforms and clips cannot
+expand it; restore reinstates the saved proof. Otherwise require integer
+translations and separate the entire later path control hull, including text
+origin and positive-weight conics, from the footprint inflated by two pixels
+for rounding and AA. Only the one-pixel butt/miter stroke with limit four is
+supported, with four more pixels of margin.
+
+A later SrcOver saveLayer starts transparent. Its draws must independently
+pass the same disjointness checks. DstIn can clear even outside its source,
+so it is allowed only **inside** such a later group: it can remove group
+pixels but cannot add any or reach the underlying destination. Restoring the
+outer SrcOver therefore leaves the selected pixels unchanged. Group state
+cannot cross a layer boundary. Later shadow, filter, unknown state or
+unproved overlap denies the grant. Denial restores `protected-image` and removes
 unreferenced bodies before composition. Unsupported proofs fail closed.
 
 The browser pins request, content version and crop in addition to host,
@@ -70,4 +106,5 @@ and `python3 -B gallium/server/static_image_test.py BRIDGE BUILD_ID` (Pillow)
 with an isolated server and bridge on the same host. The live probe checks
 selected pixels against independently decoded JPEGs, a hidden sprite half,
 2x picture selection, canvas SecurityErrors, demand/reset/replacement and
-cross-document cache, no-store, redirect and occlusion denial.
+cross-document cache, no-store, redirect and occlusion denial. It also checks
+an opaque WebP thumbnail, wrong MIME, clipping, distortion and animation.
