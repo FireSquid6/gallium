@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVG loading</title>
+<style>body { margin: 48px; background: white; }</style>
+<svg width="96" height="80" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <clipPath id="crop"><rect x="24" y="20" width="48" height="40"/></clipPath>
+    <linearGradient id="split">
+      <stop offset="50%" stop-color="#ffb435"/>
+      <stop offset="50%" stop-color="#6535cc"/>
+    </linearGradient>
+    <filter id="blur"><feGaussianBlur stdDeviation="3"/></filter>
+    <mask id="hole"><circle cx="48" cy="40" r="16" fill="url(#split)"/></mask>
+  </defs>
+  <rect x="4" y="4" width="88" height="72" fill="#166ab6"/>
+  <image x="16" y="8" width="64" height="64" clip-path="url(#crop)"/>
+  <rect x="40" y="32" width="48" height="16" fill="url(#split)"/>
+</svg>
+<script>
+  const variant = location.search.slice(1);
+  const image = document.querySelector('image');
+  if (variant === 'filter') image.setAttribute('filter', 'url(#blur)');
+  if (variant === 'mask') image.setAttribute('mask', 'url(#hole)');
+  image.onload = () => document.title = `SVG ready ${variant || 'clean'}`;
+  image.setAttribute('href', variant === 'opaque' ? 'http://127.0.0.1:38784/opaque.png' : 'split.png');
+</script>
