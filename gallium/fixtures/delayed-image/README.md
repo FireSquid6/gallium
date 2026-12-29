@@ -33,9 +33,15 @@ addition to the first image, overlay and yellow click result. Navigate to
 The credit probe checks the click before returning the first credit, resets
 mid-transfer and compares both complete content IDs and every encoded byte.
 
-Each distinct PNG costs 1 MiB decoded, the per-image cap. The two together
-fill the 2 MiB deferred draw allowance. Repeats and crops still cost the full
-source on every draw. Inline assets have their own unchanged 1 MiB budget.
+The 512² originals are sampled at 200². The first contains a sentinel inside
+the opaque overlay: the corresponding 40² output is zero, including alpha.
+After the first yellow click, click again with credit withheld to see orange.
+The two final bodies together cost 320,000 bytes. For the full 2 MiB delivery
+check, leave `/heavy` released and run the same probe with `capacity`: two
+natural-size 512² draws, one with the same size opaque hole. `markers` tests
+two different 32² crops of one sprite, a translucent neighbor, removal and
+replacement of the opaque overlay, and rejection of retired tokens. It needs
+no gate release. Repeats and crops still charge the decode budget per draw. Inline assets have their own unchanged 1 MiB budget.
 Only static bodies can extend internal JSON (4 MiB hard cap); paint stays
 within the original 2 MiB wire envelope. Large mixed captures can still fail.
 

@@ -15,21 +15,26 @@ def chunk(kind, data):
             struct.pack('>I', zlib.crc32(kind + data)))
 
 
-def split_png(left, right):
-    row = b'\0' + left * 256 + right * 256
+def png(width, height, rows):
     return (b'\x89PNG\r\n\x1a\n' +
-            chunk(b'IHDR', struct.pack('>IIBBBBB', 512, 512, 8, 2, 0, 0, 0)) +
-            chunk(b'IDAT', zlib.compress(row * 512)) + chunk(b'IEND', b''))
+            chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0)) +
+            chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))
 
 
-IMAGE = split_png(b'\xff\0\0', b'\0\xff\0')
+def split_png(left, right, marker=False):
+    row = b'\0' + left * 256 + right * 256
+    middle = b'\0' + left * 240 + b'\x1b\x37\x93' * 32 + right * 240
+    return png(512, 512, row * 240 + (middle if marker else row) * 32 + row * 240)
+
+
+IMAGE = split_png(b'\xff\0\0', b'\0\xff\0', marker=True)
 SECOND = split_png(b'\xff\0\xff', b'\0\xff\xff')
 GATES = {path: threading.Event() for path in ('/first', '/stale', '/heavy')}
 PAGE = b'''<!doctype html><title>Delayed image</title>
 <style>body{margin:0;font:24px sans-serif} button,img{display:block}
 button{width:240px;height:64px;font:inherit} b{position:absolute;left:80px;
  top:144px;width:40px;height:40px;background:blue}</style>
-<button onclick="this.textContent='Clicked';this.style.background='yellow'">Click me</button>
+<button onclick="this.textContent='Clicked';this.style.background=this.style.background==='yellow'?'orange':'yellow'">Click me</button>
 <img width=200 height=200 src="%s.png"><b></b>Reserved space'''
 
 
@@ -48,6 +53,25 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/heavy':
                 page += b'<img style="position:absolute;left:220px;top:64px" width=200 height=200 src="/second.png">'
             self.reply(page)
+        elif self.path == '/capacity':
+            self.reply(PAGE % b'/heavy' + b'''<style>img{width:512px;height:512px}
+            b{left:236px;top:300px}</style>
+            <img style="position:absolute;left:532px;top:64px" src="/second.png">''')
+        elif self.path == '/markers':
+            self.reply(b'''<!doctype html><title>Markers</title><style>
+            body{margin:0}div{height:32px;width:32px;background:url(/sprite.png) -8px 0 no-repeat}
+            b,i{position:absolute;left:8px;top:8px;width:8px;height:8px;background:blue}
+            i{left:16px;background:rgba(0,0,255,.5)}</style>
+            <div></div><div style="background-position:-40px 0"></div><b></b><i></i>
+            <script>onclick=()=>{let b=document.querySelector('b');
+            b.hidden=!b.hidden}</script>''')
+        elif self.path == '/sprite.png':
+            edge = b'\x73\x13\x92' * 8
+            left = b'\xff\0\0' * 32
+            covered = b'\xff\0\0' * 8 + b'\x1b\x37\x93' * 8 + b'\xff\0\0' * 16
+            self.reply(png(80, 32, b''.join(
+                b'\0' + edge + (covered if 8 <= y < 16 else left) + b'\0\xff\0' * 32 + edge
+                for y in range(32))), 'image/png')
         elif self.path == '/reset':
             self.reply(b'<!doctype html><title>Reset</title>New document')
         elif self.path == '/second.png':

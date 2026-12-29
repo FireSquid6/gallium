@@ -382,6 +382,76 @@ std::string AddStatic(Frame& frame,
   return id;
 }
 
+TEST_F(ComposeTest, ReadableCoverageIsFinalAndPerDraw) {
+  const auto original = AddStatic(root, main, 'a', 4);
+  auto& ops = *root.state.FindListByDottedPath("layers.1.ops");
+  auto image = ops.front().Clone();
+  image.GetList()[3] = base::Value(4);
+  image.GetList()[4] = base::Value(4);
+  ops.clear();
+  auto append = [&](const char* command) {
+    ops.Append(*base::JSONReader::Read(command, base::JSON_PARSE_RFC));
+  };
+  append(R"(["save"])");
+  append(R"(["matrix",1,0,0,1,2,3])");
+  append(R"(["clip",1,0,3,4,false])");
+  ops.Append(image.Clone());
+  append(R"(["restore"])");
+  image.GetList()[1] = base::Value(12);
+  ops.Append(std::move(image));
+  append(R"(["rect",4,3,1,4,"FF0000FF",false])");
+  append(R"(["rect",5,3,1,4,"800000FF",false])");
+  ASSERT_TRUE(ValidCapture(root.state, 0));
+  std::vector<mojom::DisplayDrawPtr> draws;
+  for (int index : {3, 5}) {
+    draws.push_back(mojom::DisplayDraw::New(
+        index, -1, 0, 19, 8, 4, index == 3 ? 0 : 4, 0, 4, 4, false));
+  }
+  ASSERT_TRUE(root.AdmitDraws(draws, [](int, int, bool) { return false; }));
+  const auto& masked = ops[3].GetList()[5].GetString();
+  EXPECT_NE(masked, original);
+  EXPECT_EQ(ops[5].GetList()[5], original);
+  EXPECT_EQ(root.images.size(), 2u);
+  EXPECT_TRUE(root.images.at(original).back().back().crop ==
+              gfx::Rect(4, 0, 4, 4));
+  EXPECT_TRUE(root.images.at(masked).back().back().crop ==
+              gfx::Rect(0, 0, 4, 4));
+  const auto& body = *root.state.FindDict("assets")->FindList(masked);
+  std::string row =
+      std::string(4, '\0') + "aaaa" + std::string(4, '\0') + "aaaa";
+  EXPECT_EQ(body[3], base::Base64Encode(row + row + row + row));
+}
+
+TEST_F(ComposeTest, NoReadableFallbackWithoutProof) {
+  auto run = [&](const char* after, bool standalone, bool stamped) {
+    auto frame = Example();
+    AddStatic(frame, main, 'a', 1);
+    auto& ops = *frame.state.FindListByDottedPath("layers.1.ops");
+    if (after) {
+      ops.Append(*base::JSONReader::Read(after, base::JSON_PARSE_RFC));
+    }
+    ASSERT_TRUE(ValidCapture(frame.state, 0));
+    std::vector<mojom::DisplayDrawPtr> draws;
+    if (stamped) {
+      draws.push_back(
+          mojom::DisplayDraw::New(0, -1, 0, 1, 1, 1, 0, 0, 1, 1, false));
+    }
+    ASSERT_EQ(frame.AdmitDraws(
+                  draws, [](int, int, bool) { return true; }, standalone),
+              stamped);
+    if (stamped) {
+      EXPECT_TRUE(frame.images.empty());
+      EXPECT_TRUE(frame.state.FindDict("assets")->empty());
+      EXPECT_EQ(ops.front().GetList()[0], "protected-image");
+    }
+  };
+  run(nullptr, true, false);
+  run(nullptr, false, true);
+  run(R"(["rect",0,0,1,1,"FF000000",false])", true, true);
+  run(R"(["rect",0.5,0,1,1,"FF000000",true])", true, true);
+  run(R"(["matrix",2,0,0,2,0,0])", true, true);
+}
+
 TEST_F(ComposeTest, DisplayRequiresLiveLoadAndUnoccludedExactCrop) {
   auto run = [&](bool approved, const char* before, const char* after,
                  bool visible) {

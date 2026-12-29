@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""After releasing /first or /heavy: image_test.py HOST BUILD_ID [heavy]."""
+"""image_test.py HOST BUILD_ID [first|heavy|capacity|markers]; see delayed-image."""
 
 import base64
 import hashlib
@@ -14,15 +14,56 @@ from contextlib import ExitStack
 from lifecycle_test import Peer
 
 
+def rendition(size, pixels):
+    encoded = base64.b64encode(pixels).decode()
+    asset = json.dumps(['static', size, size, encoded], separators=(',', ':'))
+    return hashlib.sha256(asset.encode()).hexdigest(), encoded
+
+
+def markers(peer, view, claim):
+    red = b'\xff\0\0\xff'
+    green = b'\0\xff\0\xff'
+    previous = set()
+    for step, middle in enumerate((bytes(4), b'\x1b\x37\x93\xff', bytes(4))):
+        stripe = red * 8 + middle * 8 + red * 16
+        expected = dict([rendition(32, red * 256 + stripe * 8 + red * 512)])
+        if not step:
+            expected.update([rendition(32, green * 1024)])
+        offers = {}
+        while set(offers.values()) != expected.keys():
+            event = peer.until(view=view)
+            assert event.get('kind') != 'images' and 'error' not in event
+            if event.get('base') == 0:
+                generation = event['commit']
+            for key, asset in event.get('assets', {}).items():
+                assert asset[0] not in ('static', 'image', 'video-zlib')
+                if asset[0] == 'pending':
+                    assert key in expected and asset[1:3] == [32, 32]
+                    assert asset[3] not in previous
+                    offers[asset[3]] = key
+        peer.command('need', view, generation=generation, ids=list(previous | offers.keys()))
+        packet = peer.until(kind='images', view=view)
+        assert packet['chunks'] == {token: expected[key] for token, key in offers.items()}
+        peer.command('imageAck', view, receipt=packet['receipt'])
+        previous.update(offers)
+        if step < 2:
+            for action in ('down', 'up'):
+                peer.command('mouse', view, claim=claim, x=10, y=10, type=action,
+                             button=1, clicks=1, mods=0, presented=packet['commit'])
+    print('PASS sprite crops, opaque hole, translucent neighbor, fresh re-cover token')
+
+
 def check(host, build, page='first'):
-    rows = [b'\xff\0\0\xff' * 256 + b'\0\xff\0\xff' * 256]
-    if page == 'heavy':
-        rows.append(b'\xff\0\xff\xff' * 256 + b'\0\xff\xff\xff' * 256)
-    expected = {}
-    for row in rows:
-        encoded = base64.b64encode(row * 512).decode()
-        asset = json.dumps(['static', 512, 512, encoded], separators=(',', ':'))
-        expected[hashlib.sha256(asset.encode()).hexdigest()] = encoded
+    red, green = b'\xff\0\0\xff', b'\0\xff\0\xff'
+    size = 512 if page == 'capacity' else 200
+    half = size // 2
+    margin = half - 20
+    row = red * half + green * half
+    masked = red * margin + bytes(40 * 4) + green * margin
+    expected = dict([rendition(size, row * margin + masked * 40 + row * margin)])
+    if page in ('heavy', 'capacity'):
+        second = b'\xff\0\xff\xff' * half + b'\0\xff\xff\xff' * half
+        expected.update([rendition(size, second * size)])
     name = 'image-' + uuid.uuid4().hex
     with ExitStack() as stack:
         peer = Peer(stack, host, build)
@@ -31,8 +72,16 @@ def check(host, build, page='first'):
         state = peer.until(kind='state', control=True)
         view = state['view']
         claim = state['claim']
+        if page == 'capacity':
+            peer.command('resize', view, claim=claim, width=1264, height=640)
+            peer.until(view=view, width=1264, height=640)
         peer.command('navigate', view, claim=claim,
                      url='http://127.0.0.1:38794/' + page)
+        if page == 'markers':
+            markers(peer, view, claim)
+            peer.command('destroySession', view)
+            peer.destroyed()
+            return
         pending = {}
         while set(pending.values()) != expected.keys():
             event = peer.until(view=view)
@@ -42,7 +91,7 @@ def check(host, build, page='first'):
                 pending.clear()
             for key, asset in event.get('assets', {}).items():
                 if asset[0] == 'pending':
-                    assert key in expected and asset[:3] == ['pending', 512, 512]
+                    assert key in expected and asset[:3] == ['pending', size, size]
                     assert len(asset) == 4 and asset[3] not in pending
                     pending[asset[3]] = key
         peer.command('need', view, generation=generation, ids=list(pending))
@@ -68,7 +117,7 @@ def check(host, build, page='first'):
         tokens = {}
         for image in expected:
             asset = reset['assets'][image]
-            assert asset[:3] == ['pending', 512, 512] and asset[3] not in pending
+            assert asset[:3] == ['pending', size, size] and asset[3] not in pending
             tokens[asset[3]] = image
         peer.command('need', view, generation=generation, ids=list(pending))
         peer.command('need', view, generation=reset['commit'], ids=list(tokens))
@@ -87,7 +136,7 @@ def check(host, build, page='first'):
                 offsets[image] += len(part)
                 assert part == expected[image][start:offsets[image]]
             remaining -= count
-        print('PASS exact static RGBA bytes:', len(expected) * 512 * 512 * 4)
+        print('PASS exact static RGBA bytes:', len(expected) * size * size * 4)
         peer.command('destroySession', view)
         peer.destroyed()
         print('PASS reset restarted transfer, exact RGBA, destroy bypassed credit')

@@ -864,7 +864,8 @@ TEST(ExportTest, ShrinksOversizedStaticImagesWithinTheTotalBudget) {
     draw(SkRect::MakeLTRB(512, 0, 1024, 1024), 32);
     draw(SkRect::MakeWH(1024, 1024), 64);
   });
-  EXPECT_NE(json.find(R"(["static",512,512,)"), std::string::npos);
+  EXPECT_NE(json.find(R"(["static",96,32,)"), std::string::npos);
+  EXPECT_EQ(json.find(R"(["static",512,512,)"), std::string::npos);
   auto page = Replay(json);
   ASSERT_TRUE(page.has_value());
   EXPECT_EQ(page->bitmap.getColor(46, 16), SK_ColorGREEN);

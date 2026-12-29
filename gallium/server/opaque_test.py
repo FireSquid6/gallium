@@ -22,12 +22,13 @@ sys.path.insert(0, str(Path(__file__).parents[1] / 'fixtures/opaque-image'))
 from server import COLORS, PORT, SIZE  # noqa: E402
 
 ORIGIN = f'http://127.0.0.1:{PORT}/'
-# Chromium's 14x16 broken-image icon for the denied and truncated requests.
-IDS = {'cd40fe5635bd49d1030b908134993e03748f2a69f46c4b6ebeb5cb0eb06f07f3': 'broken'}
+# Chromium's broken-image icon at the actual 16x16 destination.
+IDS = {'095a5c5990601919267f570d6c86d6d9271c0b55007f646e7e0d6ba17f04a4a6': 'broken'}
 for color_name, rgb in COLORS.items():
-    pixels = base64.b64encode((rgb + b'\xff') * SIZE * SIZE).decode()
-    body = json.dumps(['static', SIZE, SIZE, pixels], separators=(',', ':'))
-    IDS[hashlib.sha256(body.encode()).hexdigest()] = color_name
+    for width in (32, 64) if color_name == 'granted' else (64,):
+        pixels = base64.b64encode((rgb + b'\xff') * width * 64).decode()
+        body = json.dumps(['static', width, 64, pixels], separators=(',', ':'))
+        IDS[hashlib.sha256(body.encode()).hexdigest()] = color_name
 
 
 class Page:
@@ -44,6 +45,7 @@ class Page:
         self.allowed = set()
         self.chunks = set()
         self.tokens = {}
+        self.dimensions = {}
         self.commit = 0
         self.errors = []
 
@@ -57,7 +59,7 @@ class Page:
                 key = self.tokens.pop(token)
                 assert IDS.get(key) in self.allowed, key
                 name = IDS[key]
-                width, height = (14, 16) if name == 'broken' else (SIZE, SIZE)
+                width, height = self.dimensions[key]
                 body = json.dumps(['static', width, height, chunk], separators=(',', ':'))
                 assert hashlib.sha256(body.encode()).hexdigest() == key
                 self.chunks.add(name)
@@ -80,6 +82,7 @@ class Page:
                 if asset[0] == 'pending':
                     assert len(asset) == 4 and asset[3] not in self.tokens
                     self.tokens[asset[3]] = key
+                    self.dimensions[key] = asset[1:3]
                     ids.append(asset[3])
             self.order = event.get('order', self.order)
             for layer in event['layers']:

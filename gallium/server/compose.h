@@ -74,7 +74,8 @@ struct Frame {
   Video video = {};
   void PinImages(ImageOrigin source_frame);
   bool AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
-                  base::FunctionRef<bool(int, int, bool)> approved);
+                  base::FunctionRef<bool(int, int, bool)> approved,
+                  bool standalone = true);
 };
 
 // Wire baselines, not captures. A continuation can still refer to the

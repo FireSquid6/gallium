@@ -8,15 +8,20 @@
 #include <cmath>
 #include <set>
 
+#include "base/base64.h"
+#include "base/containers/span.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
 #include "base/memory/raw_ref.h"
 #include "base/strings/string_number_conversions.h"
+#include "crypto/hash.h"
 #include "gallium/client/snapshot.h"
 #include "gallium/protocol/session.h"
 #include "gallium/server/export.h"
+#include "third_party/skia/include/core/SkRegion.h"
 #include "ui/gfx/geometry/rect_f.h"
+#include "ui/gfx/geometry/skia_conversions.h"
 #include "ui/gfx/geometry/transform.h"
 
 namespace gallium {
@@ -489,9 +494,16 @@ bool DisjointPath(const Dict& state,
   return left || right || above || below;
 }
 
-// Walk validated paint in replay order. Unknown bounds invalidate the proof,
-// not ordinary paint. Later draws count even when translucent or clipped.
-bool Visible(const Dict& state, uint32_t index) {
+// Readable static draws alone may subtract exact rectangular coverage.
+// Opaque-resource and video grants still require full, unobstructed replay.
+struct Coverage {
+  gfx::Point origin;
+  SkRegion visible;
+  int rectangles = 0;
+  bool translucent = false;
+};
+
+bool Visible(const Dict& state, uint32_t index, Coverage* coverage = nullptr) {
   const gfx::Rect viewport(*state.FindInt("width"), *state.FindInt("height"));
   gfx::Rect footprint;
   uint32_t ordinal = 0;
@@ -529,6 +541,9 @@ bool Visible(const Dict& state, uint32_t index) {
         current = saved.back();
         saved.pop_back();
       } else if (later && op[0] == "clipPath") {
+        if (coverage && !outside) {
+          return false;
+        }
         continue;  // Difference and intersection can only narrow later draws.
       } else if (outside &&
                  (op[0] == "clip" || op[0] == "matrix" || op[0] == "shape" ||
@@ -570,12 +585,45 @@ bool Visible(const Dict& state, uint32_t index) {
         if (op[0] == "clip") {
           current.clip.Intersect(bounds);
         } else if (selected) {
-          if (!current.clip.Contains(bounds)) {
+          if (coverage) {
+            coverage->origin = bounds.origin();
+            bounds.Intersect(current.clip);
+            if (bounds.IsEmpty()) {
+              return false;
+            }
+            coverage->visible.setRect(gfx::RectToSkIRect(bounds));
+          } else if (!current.clip.Contains(bounds)) {
             return false;
           }
           footprint = bounds;
         } else if (footprint.Intersects(bounds)) {
-          return false;
+          if (!coverage) {
+            return false;
+          }
+          bounds.Intersect(current.clip);
+          if (!footprint.Intersects(bounds)) {
+            continue;
+          }
+          if (op[0] != "rect" || current.later_group ||
+              ++coverage->rectangles > 32) {
+            return false;
+          }
+          unsigned color;
+          if (!base::HexStringToUInt(op[5].GetString(), &color)) {
+            return false;
+          }
+          if ((color >> 24) == 255) {
+            if (!coverage->visible.op(gfx::RectToSkIRect(bounds),
+                                      SkRegion::kDifference_Op)) {
+              return false;
+            }
+          } else if (color >> 24) {
+            // Multiple translucent passes can round accumulated alpha to one.
+            if (coverage->translucent) {
+              return false;
+            }
+            coverage->translucent = true;
+          }
         }
       } else {
         return false;
@@ -584,12 +632,49 @@ bool Visible(const Dict& state, uint32_t index) {
   }
   return !footprint.IsEmpty();
 }
+
+// The renderer already sampled the native crop at exact display resolution.
+// Leave transparent black outside the proof; 1:1 nearest cannot bleed padding.
+std::string MaskedAsset(Dict& assets, const List& asset, Coverage& coverage) {
+  auto pixels = base::Base64Decode(asset[3].GetString());
+  if (!pixels) {
+    return {};
+  }
+  const int width = asset[1].GetInt(), height = asset[2].GetInt();
+  coverage.visible.translate(-coverage.origin.x(), -coverage.origin.y());
+  std::vector<uint8_t> output(pixels->size());
+  for (SkRegion::Iterator it(coverage.visible); !it.done(); it.next()) {
+    const auto rect = it.rect();
+    if (!SkIRect::MakeWH(width, height).contains(rect)) {
+      return {};
+    }
+    for (int y = rect.top(); y < rect.bottom(); ++y) {
+      const size_t offset = (y * width + rect.left()) * 4;
+      const size_t bytes = rect.width() * 4;
+      base::span(output)
+          .subspan(offset, bytes)
+          .copy_from(base::span(*pixels).subspan(offset, bytes));
+    }
+  }
+  auto body = List().Append("static").Append(width).Append(height).Append(
+      base::Base64Encode(output));
+  auto json = base::WriteJson(body);
+  if (!json) {
+    return {};
+  }
+  auto id = base::HexEncodeLower(crypto::hash::Sha256(*json));
+  if (!assets.contains(id)) {
+    assets.Set(id, std::move(body));
+  }
+  return id;
+}
 }  // namespace
 
 bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
-                       base::FunctionRef<bool(int, int, bool)> approved) {
+                       base::FunctionRef<bool(int, int, bool)> approved,
+                       bool standalone) {
   if (draws.empty()) {
-    return true;
+    return images.empty();
   }
   if (draws.size() > 32 || state.contains("error")) {
     return false;
@@ -607,25 +692,30 @@ bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
       if (op[0] != "image") {
         continue;
       }
-      const auto& hash = op[5].GetString();
-      if (next == draws.size() || draws[next]->index != index) {
-        retained.insert(hash);
+      const auto hash = op[5].GetString();
+      const auto& asset = *assets->FindList(hash);
+      if (asset[0] != "static") {
         continue;
       }
+      if (next == draws.size() || draws[next]->index != index) {
+        return false;
+      }
       const auto& draw = *draws[next++];
-      const auto& asset = *assets->FindList(hash);
-      if (op.size() != 14 || asset[0] != "static" || draw.width > 512 ||
-          draw.height > 512 || draw.x < 0 || draw.y < 0 || draw.w <= 0 ||
+      const bool readable = draw.request == -1 && draw.bytes == 0 && !draw.webp;
+      const int limit = readable ? 1024 : 512;
+      if (op.size() != 14 || draw.version < 0 || draw.width > limit ||
+          draw.height > limit || draw.x < 0 || draw.y < 0 || draw.w <= 0 ||
           draw.h <= 0 || draw.width < draw.w || draw.height < draw.h ||
           draw.x > draw.width - draw.w || draw.y > draw.height - draw.h ||
-          !(draw.webp ? (draw.w == draw.width && draw.h == draw.height &&
-                         WebpThumbnail(
-                             gfx::Size(draw.w, draw.h),
-                             gfx::Size(asset[1].GetInt(), asset[2].GetInt())))
-                      : ((asset[1].GetInt() == draw.w &&
-                          asset[2].GetInt() == draw.h) ||
-                         (2 * asset[1].GetInt() == draw.w &&
-                          2 * asset[2].GetInt() == draw.h))) ||
+          !(readable ||
+            (draw.webp ? (draw.w == draw.width && draw.h == draw.height &&
+                          WebpThumbnail(
+                              gfx::Size(draw.w, draw.h),
+                              gfx::Size(asset[1].GetInt(), asset[2].GetInt())))
+                       : ((asset[1].GetInt() == draw.w &&
+                           asset[2].GetInt() == draw.h) ||
+                          (2 * asset[1].GetInt() == draw.w &&
+                           2 * asset[2].GetInt() == draw.h)))) ||
           op[3].GetDouble() != asset[1].GetInt() ||
           op[4].GetDouble() != asset[2].GetInt() || op[6].GetDouble() ||
           op[7].GetDouble() || op[8].GetDouble() != asset[1].GetInt() ||
@@ -633,14 +723,26 @@ bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
           op[11] != 0 || !op[12].GetBool() || op[13].GetBool()) {
         return false;
       }
-      if (approved(draw.request, draw.bytes, draw.webp) &&
-          Visible(state, index)) {
+      Coverage coverage;
+      if (standalone &&
+          (readable || approved(draw.request, draw.bytes, draw.webp)) &&
+          Visible(state, index, readable ? &coverage : nullptr)) {
         auto grant = origin;
         grant.request = draw.request;
         grant.version = draw.version;
         grant.crop = gfx::Rect(draw.x, draw.y, draw.w, draw.h);
-        images.at(hash).push_back({grant});
-        retained.insert(hash);
+        const auto result =
+            readable ? MaskedAsset(*assets, asset, coverage) : hash;
+        if (result.empty()) {
+          return false;
+        }
+        if (result != hash) {
+          removed.insert(hash);
+          op[5] = base::Value(result);
+          images.try_emplace(result, ImageSources{{origin}});
+        }
+        images.at(result).push_back({grant});
+        retained.insert(result);
       } else {
         removed.insert(hash);
         op[0] = base::Value("protected-image");

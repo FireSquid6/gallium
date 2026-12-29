@@ -1051,9 +1051,62 @@ class Encoder {
     if (!generator) {
       return false;
     }
+    if (is_static) {
+      const auto& readable = *source_image;
+      if (mask_depth_ || readable.is_multipart() || readable.HasGainmapInfo() ||
+          readable.completion_state() !=
+              cc::PaintImage::CompletionState::kDone ||
+          readable.FrameCount() != 1 || draws_.size() >= 32 || alpha != 1 ||
+          draw.flags.useDarkModeForImage() || draw.flags.isDither() ||
+          src != SkRect::Make(src.round()) ||
+          dst != SkRect::Make(dst.round()) ||
+          (src != SkRect::MakeWH(image.width(), image.height()) &&
+           constraint != SkCanvas::kStrict_SrcRectConstraint)) {
+        return Placeholder("protected-image", dst, alpha, true);
+      }
+      const auto crop = src.round();
+      const auto key = readable.GetKeyForFrame(0);
+      const auto source = SkImageInfo::Make(
+          image.width(), image.height(), kRGBA_8888_SkColorType,
+          kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
+      const auto target = source.makeDimensions(dst.round().size());
+      const size_t cost =
+          std::max(target.computeMinByteSize(),
+                   std::min(source.computeMinByteSize(), kMaxImageBytes));
+      if (target.width() > 1024 || target.height() > 1024 ||
+          cost > kMaxImageBytes ||
+          cost > kStaticDrawBytes - static_draw_bytes_) {
+        return Placeholder("budget-image", dst, alpha);
+      }
+      std::vector<uint8_t> pixels(source.computeMinByteSize());
+      SkPixmap decoded(source, pixels.data(), source.minRowBytes()), subset;
+      if (key.content_id() == cc::PaintImage::kInvalidContentId ||
+          !readable.Decode(decoded, 0, cc::AuxImage::kDefault,
+                           cc::PaintImage::kDefaultGeneratorClientId) ||
+          key != readable.GetKeyForFrame(0) ||
+          (source_image != &image && image.gallium_hint->revoked.IsSet()) ||
+          !decoded.extractSubset(&subset, crop)) {
+        return Placeholder("protected-image", dst, alpha, true);
+      }
+      // As in client replay, strict subrects clamp without mipmaps. Only a
+      // full image can sample a mip chain; never resize a sprite before crop.
+      auto filter = sampling;
+      if (crop.size() != source.dimensions()) {
+        filter = SkSamplingOptions(sampling.filter);
+      } else if (Draw::kType == cc::PaintOpType::kDrawImageRect &&
+                 sampling.mipmap != SkMipmapMode::kNone) {
+        filter = SkSamplingOptions(sampling.filter, SkMipmapMode::kLinear);
+      }
+      static_draw_bytes_ += cost - target.computeMinByteSize();
+      draws_.push_back(mojom::DisplayDraw::New(
+          op_count_ + ops_.size(), -1, 0, key.content_id(), image.width(),
+          image.height(), crop.x(), crop.y(), crop.width(), crop.height(),
+          false));
+      return PackRendition(subset, target, filter, dst, alpha);
+    }
     size_t frame = 0;
     std::optional<SelectedFrame> selected;
-    if (!is_static) {
+    {
       // Disabled or single-frame animations use Chromium's default frame.
       const auto it = frames_.find({picture_id_, image.stable_id()});
       if (image.ShouldAnimate() != (it != frames_.end())) {
@@ -1070,54 +1123,19 @@ class Encoder {
     auto info =
         SkImageInfo::Make(image.width(), image.height(), kRGBA_8888_SkColorType,
                           kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
-    const bool deferred = is_static && !mask_depth_;
-    size_t& used = deferred ? static_draw_bytes_ : image_bytes_;
-    const size_t limit = deferred ? kStaticDrawBytes : kMaxImageBytes;
-    const auto source = info;
-    if (deferred && source.computeMinByteSize() > kMaxImageBytes) {
-      const float scale = std::sqrt(static_cast<float>(kMaxImageBytes) /
-                                    source.computeMinByteSize());
-      info = info.makeWH(std::max(1, static_cast<int>(info.width() * scale)),
-                         std::max(1, static_cast<int>(info.height() * scale)));
-      src = SkRect::MakeLTRB(src.left() * info.width() / source.width(),
-                             src.top() * info.height() / source.height(),
-                             src.right() * info.width() / source.width(),
-                             src.bottom() * info.height() / source.height());
-      if (!src.intersect(SkRect::Make(info.dimensions()))) {
-        return false;
-      }
+    if (info.computeMinByteSize() > kMaxImageBytes - image_bytes_) {
+      return false;
     }
-    if (info.computeMinByteSize() > kMaxImageBytes ||
-        info.computeMinByteSize() > limit - used) {
-      LOG(INFO) << "gallium image byte budget used=" << used
-                << " size=" << image.width() << "x" << image.height();
-      return is_static && Placeholder("budget-image", dst, alpha);
-    }
-    used += info.computeMinByteSize();
-    std::vector<uint8_t> pixels(source.computeMinByteSize());
-    SkPixmap pixmap(source, pixels.data(), source.minRowBytes());
-    if (!source_image->Decode(pixmap, frame, cc::AuxImage::kDefault,
-                              cc::PaintImage::kDefaultGeneratorClientId)) {
-      if (source_image != &image) {
-        return Placeholder("protected-image", dst, alpha,
-                           /*allow_opacity=*/true);
-      }
+    image_bytes_ += info.computeMinByteSize();
+    std::vector<uint8_t> pixels(info.computeMinByteSize());
+    SkPixmap pixmap(info, pixels.data(), info.minRowBytes());
+    if (!image.Decode(pixmap, frame, cc::AuxImage::kDefault,
+                      cc::PaintImage::kDefaultGeneratorClientId)) {
       LOG(ERROR) << "gallium unsupported image decode";
       return false;
     }
     if (selected && ReadableFrame(image, frame) != selected) {
       return false;
-    }
-    if (info != source) {
-      std::vector<uint8_t> scaled(info.computeMinByteSize());
-      SkPixmap target(info, scaled.data(), info.minRowBytes());
-      if (!pixmap.scalePixels(target,
-                              {SkFilterMode::kLinear, SkMipmapMode::kLinear})) {
-        LOG(ERROR) << "gallium unsupported image scale";
-        return false;
-      }
-      pixels.swap(scaled);
-      pixmap = target;
     }
     if (!pixmap.computeIsOpaque()) {
       std::vector<uint8_t> rgba(pixels.size());
@@ -1136,12 +1154,9 @@ class Encoder {
                  ? 3
                  : 2;
     }
-    if (source_image != &image && image.gallium_hint->revoked.IsSet()) {
-      return Placeholder("protected-image", dst, alpha, /*allow_opacity=*/true);
-    }
-    return ImageAsset(info, dst, pixels, deferred ? "static" : "image",
-                      src.left(), src.top(), src.right(), src.bottom(), alpha,
-                      mode, constraint == SkCanvas::kStrict_SrcRectConstraint,
+    return ImageAsset(info, dst, pixels, "image", src.left(), src.top(),
+                      src.right(), src.bottom(), alpha, mode,
+                      constraint == SkCanvas::kStrict_SrcRectConstraint,
                       draw.flags.isAntiAlias());
   }
 

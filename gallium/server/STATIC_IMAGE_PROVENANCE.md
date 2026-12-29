@@ -7,6 +7,33 @@ covered. This is a permission to display a bounded rendition, not to read an
 opaque response, untaint a canvas, or extract a backing image. The separate
 [anonymous retry](IMAGE_RETRY.md) is not needed or enabled by this path.
 
+## Readable static images
+
+Readable does not mean exportable in full. For a completed, single-frame,
+CPU-backed ordinary generator, `Encoder::Image` relies on Chromium's native
+readback decision (or the existing separately authorized readable retry),
+not on a URL supplied by JS. This is **not** an independent network ledger for
+same-origin or CORS loads. A readable redirect may qualify. Require a stable
+native frame key across decode, integer source and destination, normal opaque
+paint, and strict sampling for a subrect. Extract the native premultiplied
+subset **before** scaling; strict crops clamp without mipmaps, full draws
+use the existing replay filter. `PackRendition` emits the draw's output size,
+not the backing resolution. Only a single asset is processed; no page raster.
+
+`DisplayDraw` request −1, bytes 0, non-WebP flag denotes this native readable
+attestation (not an opaque load). Browser admission requires a stamp for every
+static op, bounded original dimensions/crop, identical output and replay size,
+and the current primary document and surface with no child slots, scroll band
+or video. The ordered proof below also handles integral clipping and up to 32
+intersecting solid rectangles on this path. Subtract opaque coverage, retain
+one translucent SrcOver contribution, and reject ambiguous intersections,
+including groups, rounded clips and nontranslation transforms. A clipped or
+partially covered rendition keeps its draw dimensions with transparent black
+padding. Nearest 1:1 replay cannot sample that padding into adjacent pixels.
+Fully hidden or unproved draws get no asset. Only after this walk are final
+content hashes and source-version/crop chains eligible for publication.
+Opaque JPEG/WebP grants retain the stricter requirements below.
+
 ## Resource and draw
 
 * `BrowserClient::WillCreateURLLoaderFactory` attaches `image_load.cc` to the

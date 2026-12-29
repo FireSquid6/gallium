@@ -2125,11 +2125,13 @@ void Publish(content::ChildProcessId process,
   }
   frame->PinImages({Current(match), match->GetFrameToken().value(),
                     match->GetDocumentToken().value()});
-  if (!frame->AdmitDraws(stamp->draws, [&](int request, int length, bool webp) {
-        return match == main && slots.empty() && !stamp->mover &&
-               !frame->video.layer &&
-               ApprovedImageLoad(*match, request, length, webp);
-      })) {
+  if (!frame->AdmitDraws(
+          stamp->draws,
+          [&](int request, int length, bool webp) {
+            return ApprovedImageLoad(*match, request, length, webp);
+          },
+          match == main && slots.empty() && !stamp->mover &&
+              !frame->video.layer)) {
     frame = Unsupported();
     band.reset();
   }
