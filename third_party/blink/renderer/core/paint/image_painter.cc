@@ -212,7 +212,8 @@ void ImagePainter::ObserveReadable(Node& node,
                                    Image& image,
                                    const gfx::RectF& src,
                                    const gfx::RectF& dst,
-                                   ImageNodeAnimationInfo& animation) {
+                                   ImageNodeAnimationInfo& animation,
+                                   bool html_image) {
   if (!cc::GetLayerTreeExport() || animation.gallium_hint || !content ||
       !content->IsCorsSameOrigin() || !content->IsLoaded() ||
       content->ErrorOccurred() || content->GetImage() != &image ||
@@ -223,7 +224,7 @@ void ImagePainter::ObserveReadable(Node& node,
   auto* bitmap = DynamicTo<BitmapImage>(image);
   if (!document.IsActive() || !document.IsInOutermostMainFrame() || !bitmap ||
       !bitmap->IsAllDataReceived() || !bitmap->FirstFrameIsComplete() ||
-      bitmap->MaybeAnimated() || !bitmap->HasDefaultOrientation() ||
+      !bitmap->HasDefaultOrientation() ||
       bitmap->Size() != bitmap->DensityCorrectedSize()) {
     return;
   }
@@ -261,16 +262,24 @@ void ImagePainter::ObserveReadable(Node& node,
   auto current = bitmap->PaintImageForCurrentFrame();
   if (!current || current.gallium_hint || current.is_read_back_disallowed() ||
       !current.IsLazyGenerated() || !current.GetImageHeaderMetadata() ||
-      current.animation_type() != cc::PaintImage::AnimationType::kStatic ||
-      current.completion_state() != cc::PaintImage::CompletionState::kDone ||
-      current.FrameCount() != 1) {
+      current.completion_state() != cc::PaintImage::CompletionState::kDone) {
     return;
   }
   const auto type = current.GetImageHeaderMetadata()->image_type;
-  if (!((type == cc::ImageType::kPNG && response.MimeType() == "image/png") ||
-        (type == cc::ImageType::kJPEG && response.MimeType() == "image/jpeg") ||
-        (type == cc::ImageType::kWEBP &&
-         response.MimeType() == "image/webp"))) {
+  if (current.animation_type() == cc::PaintImage::AnimationType::kAnimated) {
+    if (!html_image || cors || current.FrameCount() < 2 ||
+        type != cc::ImageType::kGIF || response.MimeType() != "image/gif") {
+      return;
+    }
+  } else if (bitmap->MaybeAnimated() || current.FrameCount() != 1 ||
+             current.animation_type() !=
+                 cc::PaintImage::AnimationType::kStatic ||
+             !((type == cc::ImageType::kPNG &&
+                response.MimeType() == "image/png") ||
+               (type == cc::ImageType::kJPEG &&
+                response.MimeType() == "image/jpeg") ||
+               (type == cc::ImageType::kWEBP &&
+                response.MimeType() == "image/webp"))) {
     return;
   }
   animation.gallium_hint =
@@ -657,7 +666,8 @@ void ImagePainter::PaintIntoRect(GraphicsContext& context,
     if (image_element->CachedImage() == image_content &&
         image_element->complete()) {
       ObserveReadable(*image_element, image_content, *image, src_rect,
-                      gfx::RectF(pixel_snapped_dest_rect), image_animation);
+                      gfx::RectF(pixel_snapped_dest_rect), image_animation,
+                      /*html_image=*/true);
     }
     if (cc::GetLayerTreeExport() && !image_animation.gallium_hint &&
         !image_content->IsCorsSameOrigin()) {

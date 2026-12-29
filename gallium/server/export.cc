@@ -244,8 +244,10 @@ using ImageFrames = std::map<std::pair<int, cc::PaintImage::Id>, SelectedFrame>;
 
 std::optional<SelectedFrame> ReadableFrame(const cc::PaintImage& image,
                                            size_t index) {
-  if (image.is_read_back_disallowed() || image.gallium_hint ||
-      image.is_multipart() || !image.GetImageHeaderMetadata() ||
+  if (image.is_read_back_disallowed() || image.is_multipart() ||
+      !image.GetImageHeaderMetadata() ||
+      image.GetImageHeaderMetadata()->image_type != cc::ImageType::kGIF ||
+      image.FrameCount() < 2 || image.FrameCount() > 4096 ||
       image.completion_state() != cc::PaintImage::CompletionState::kDone ||
       image.animation_type() != cc::PaintImage::AnimationType::kAnimated ||
       image.stable_id() == cc::PaintImage::kInvalidId ||
@@ -1191,9 +1193,18 @@ class Encoder {
           crop.width(), crop.height(), input, nullptr));
       return PackRendition(subset, target, filter, dst, alpha);
     }
-    if (alpha != 1 || image.HasGainmapInfo() ||
-        draw.flags.useDarkModeForImage() || draw.flags.isDither() ||
-        src != SkRect::Make(src.round()) ||
+    const auto& hint = image.gallium_hint;
+    auto witness =
+        hint && !hint->image ? cc::FindGalliumDraw(*hint) : std::nullopt;
+    if (!witness || document_.is_empty() || witness->document != document_ ||
+        witness->cors || !witness->original || hint->revoked.IsSet() ||
+        witness->request < 0 || witness->bytes <= 0 ||
+        witness->original.stable_id() != image.stable_id() ||
+        witness->original.GetImageHeaderMetadata() !=
+            image.GetImageHeaderMetadata() ||
+        witness->src != src || witness->dst != dst || alpha != 1 ||
+        image.HasGainmapInfo() || draw.flags.useDarkModeForImage() ||
+        draw.flags.isDither() || src != SkRect::Make(src.round()) ||
         (src != SkRect::MakeWH(image.width(), image.height()) &&
          constraint != SkCanvas::kStrict_SrcRectConstraint)) {
       return false;
@@ -1201,7 +1212,7 @@ class Encoder {
     size_t frame = 0;
     std::optional<SelectedFrame> selected;
     {
-      // Disabled or single-frame animations use Chromium's default frame.
+      // Disabled animations use Chromium's default frame.
       const auto it = frames_.find({picture_id_, image.stable_id()});
       if (image.ShouldAnimate() != (it != frames_.end())) {
         return false;
@@ -1210,7 +1221,9 @@ class Encoder {
         frame = it->second.key.frame_index();
       }
       selected = ReadableFrame(image, frame);
-      if (!selected || (it != frames_.end() && *selected != it->second)) {
+      if (!selected || (it != frames_.end() && *selected != it->second) ||
+          witness->frame != image.GetKeyForFrame(0) ||
+          ReadableFrame(witness->original, frame) != selected) {
         return false;
       }
     }
@@ -1228,7 +1241,8 @@ class Encoder {
       LOG(ERROR) << "gallium unsupported image decode";
       return false;
     }
-    if (selected && ReadableFrame(image, frame) != selected) {
+    if (hint->revoked.IsSet() || ReadableFrame(image, frame) != selected ||
+        witness->frame != image.GetKeyForFrame(0)) {
       return false;
     }
     const auto crop = src.round();
@@ -1240,8 +1254,16 @@ class Encoder {
         !subset.readPixels(target, rgba.data(), target.minRowBytes())) {
       return false;
     }
-    return InlineDraw(mojom::kAnimationDraw, selected->key.content_id(), info,
-                      crop, dst, rgba);
+    if (!InlineDraw(witness->request, selected->key.content_id(), info, crop,
+                    dst, rgba)) {
+      return false;
+    }
+    auto& stamp = *draws_.back();
+    stamp.input = mojom::ImageInput::kBasicGif;
+    stamp.bytes = witness->bytes;
+    stamp.gif = mojom::GifFrame::New(frame, image.FrameCount(), dst.round().x(),
+                                     dst.round().y());
+    return true;
   }
 
   template <typename... Args>

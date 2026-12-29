@@ -165,7 +165,8 @@ ImageGrants::Result ImageGrants::Introduce(ImagePublication::Ptr next,
       candidate.offsets.emplace(hash, offsets.at(hash));
     }
   }
-  if (!current(next)) {
+  // Inline GIF bytes are in this snapshot, not a later demanded chunk.
+  if (!current(next) || next->frame->InlineRevoked()) {
     return Result::kCancelled;
   }
   if (!write(json)) {

@@ -718,6 +718,12 @@ std::string MaskedAsset(Dict& assets, const List& asset, Coverage& coverage) {
 }
 }  // namespace
 
+bool Frame::InlineRevoked() const {
+  return std::ranges::any_of(gifs, [](const GifGrant& gif) {
+    return !gif.origin.revoked || gif.origin.revoked->IsSet();
+  });
+}
+
 bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
                        ImageApproval approved,
                        bool standalone) {
@@ -756,7 +762,16 @@ bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
       }
       const auto& draw = *draws[next++];
       const bool webp = draw.input == mojom::ImageInput::kOpaqueWebp;
-      const bool readable = !webp &&
+      const bool gif = draw.input == mojom::ImageInput::kBasicGif;
+      if (gif != !!draw.gif ||
+          (gif &&
+           (draw.request < 0 || draw.bytes <= 0 || draw.gif->count < 2 ||
+            draw.gif->count > 4096 || draw.gif->index >= draw.gif->count ||
+            draw.gif->dst_x != op[1].GetDouble() ||
+            draw.gif->dst_y != op[2].GetDouble()))) {
+        return false;
+      }
+      const bool readable = !gif && !webp &&
                             draw.input != mojom::ImageInput::kOpaqueJpeg &&
                             draw.input != mojom::ImageInput::kInline;
       const bool glyph = draw.request == mojom::kBitmapGlyphDraw;
@@ -773,11 +788,12 @@ bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
           return false;
         }
       }
-      const bool inline_draw = glyph || draw.request == mojom::kCanvasDraw ||
-                               draw.request == mojom::kAnimationDraw;
+      const bool inline_draw =
+          gif || glyph || draw.request == mojom::kCanvasDraw;
       if (inline_draw) {
-        if (asset[0] != "image" || draw.bytes ||
-            draw.input != mojom::ImageInput::kInline ||
+        if (asset[0] != "image" ||
+            (!gif &&
+             (draw.bytes || draw.input != mojom::ImageInput::kInline)) ||
             draw.w != asset[1].GetInt() || draw.h != asset[2].GetInt() ||
             (draw.request == mojom::kCanvasDraw &&
              (draw.version || draw.width != draw.w || draw.height != draw.h))) {
@@ -813,7 +829,21 @@ bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
         coverage.inline_draw = true;
         coverage.bitmap_glyph = glyph;
         removed.insert(hash);
-        if (standalone && Visible(state, index, &coverage)) {
+        auto receipt = gif && standalone ? approved(draw) : nullptr;
+        if (standalone && (!gif || (receipt && !receipt->IsSet())) &&
+            Visible(state, index, &coverage)) {
+          if (gif) {
+            auto grant = origin;
+            grant.request = draw.request;
+            grant.version = draw.version;
+            grant.crop = gfx::Rect(draw.x, draw.y, draw.w, draw.h);
+            grant.revoked = std::move(receipt);
+            VLOG(1) << "gallium GIF request=" << draw.request
+                    << " version=" << draw.version << " slot=" << index
+                    << " frame=" << draw.gif->index << "/" << draw.gif->count
+                    << " crop=" << grant.crop.ToString();
+            gifs.push_back({std::move(grant), index, draw.gif->index});
+          }
           auto result = MaskedAsset(*assets, asset, coverage);
           if (result.empty()) {
             return false;

@@ -68,6 +68,13 @@ struct MediaPlayers {
   bool overflow_ = false;
 };
 
+struct GifGrant {
+  ImageOrigin origin;
+  uint32_t slot;
+  uint32_t index;
+  bool operator==(const GifGrant&) const = default;
+};
+
 struct Frame {
   int source;
   base::DictValue state;
@@ -77,6 +84,8 @@ struct Frame {
   ImageRefs images = {};
   Video video = {};
   bool has_inline_draw = false;
+  std::vector<GifGrant> gifs = {};
+  bool InlineRevoked() const;
   void PinImages(ImageOrigin source_frame);
   bool AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
                   ImageApproval approved,

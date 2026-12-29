@@ -70,7 +70,8 @@ class ImagePainter {
                               Image&,
                               const gfx::RectF& src,
                               const gfx::RectF& dst,
-                              ImageNodeAnimationInfo&);
+                              ImageNodeAnimationInfo&,
+                              bool html_image = false);
   static void ObserveBackground(Node&,
                                 GraphicsContext&,
                                 StyleImage&,

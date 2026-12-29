@@ -98,6 +98,9 @@ mojom::ImageInput ReadableInput(const URLResponseHead& head,
       headers.GetNormalizedHeader("Content-Type") != head.mime_type) {
     return Input::kInline;
   }
+  if (!cors && head.mime_type == "image/gif") {
+    return Input::kBasicGif;
+  }
   if (head.mime_type == "image/png") {
     return cors ? Input::kCorsPng : Input::kBasicPng;
   }

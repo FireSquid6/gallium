@@ -32,6 +32,7 @@
 
 #include "base/memory/scoped_refptr.h"
 #include "base/metrics/histogram_macros.h"
+#include "cc/paint/gallium_draw.h"
 #include "cc/paint/paint_flags.h"
 #include "cc/paint/paint_image.h"
 #include "third_party/blink/renderer/platform/graphics/bitmap_image_metrics.h"
@@ -337,6 +338,23 @@ void BitmapImage::Draw(cc::PaintCanvas* canvas,
       (image.is_read_back_disallowed() ||
        image.animation_type() == PaintImage::AnimationType::kStatic)) {
     image.gallium_hint = draw_options.image_node_animation_info->gallium_hint;
+  } else if (draw_options.image_node_animation_info &&
+             draw_options.image_node_animation_info->gallium_hint &&
+             image.animation_type() == PaintImage::AnimationType::kAnimated &&
+             image.FrameCount() > 1 && !image.gallium_hint) {
+    // WithInfo may select a node-specific generator. Pin the actual draw copy,
+    // never the cached image or the default timeline's generator.
+    const auto& marker = draw_options.image_node_animation_info->gallium_hint;
+    auto witness = cc::FindGalliumDraw(*marker);
+    if (witness && witness->original && !witness->cors &&
+        witness->original.animation_type() ==
+            PaintImage::AnimationType::kAnimated &&
+        witness->frame == image.GetKeyForFrame(0) && !marker->revoked.IsSet()) {
+      witness->original = image;
+      image.gallium_hint =
+          base::MakeRefCounted<cc::GalliumImageHint>(PaintImage());
+      cc::BindGalliumDraw(*image.gallium_hint, std::move(*witness));
+    }
   }
 
   gfx::RectF adjusted_src_rect = src_rect;

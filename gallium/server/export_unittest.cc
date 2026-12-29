@@ -373,7 +373,7 @@ class NoDecodeGenerator : public cc::PaintImageGenerator {
     return &metadata_;
   }
 
- private:
+ protected:
   cc::ImageHeaderMetadata metadata_;
 };
 
@@ -384,7 +384,9 @@ class SignalGenerator final : public NoDecodeGenerator {
             96,
             std::vector<cc::FrameMetadata>(3,
                                            {true, base::Milliseconds(1500)})),
-        codec_(std::move(codec)) {}
+        codec_(std::move(codec)) {
+    metadata_.image_type = cc::ImageType::kGIF;
+  }
 
   bool GetPixels(SkPixmap pixels,
                  size_t index,
@@ -422,6 +424,11 @@ class SignalGenerator final : public NoDecodeGenerator {
   std::unique_ptr<SkCodec> codec_;
 };
 
+cc::PaintImage MarkReadable(const cc::PaintImage& image,
+                            const base::UnguessableToken& document,
+                            SkRect src,
+                            SkRect dst);
+
 TEST(ExportTest, InlineAnimationBindsOnlySelectedReadableFrame) {
   base::TestDiscardableMemoryAllocator allocator;
   base::DiscardableMemoryAllocator::SetInstance(&allocator);
@@ -444,9 +451,12 @@ TEST(ExportTest, InlineAnimationBindsOnlySelectedReadableFrame) {
         .set_paint_image_generator(std::move(generator))
         .TakePaintImage();
   };
-  const auto image = make(signal);
-  auto encode = [](const Image& draw, const Image* captured, size_t index,
-                   int count = 1, const SkRRect* mask = nullptr) {
+  const auto original = make(signal);
+  const auto full = SkRect::MakeWH(96, 96);
+  const auto document = base::UnguessableToken::Create();
+  const auto image = MarkReadable(original, document, full, full);
+  auto encode = [&](const Image& draw, const Image* captured, size_t index,
+                    int count = 1, const SkRRect* mask = nullptr) {
     auto list = base::MakeRefCounted<cc::DisplayItemList>();
     list->StartPaint();
     cc::PaintFlags flags;
@@ -462,7 +472,8 @@ TEST(ExportTest, InlineAnimationBindsOnlySelectedReadableFrame) {
     }
     list->EndPaintOfUnpaired(gfx::Rect(96, 96));
     list->Finalize();
-    return EncodePictureForTesting(*list, mask, std::nullopt, captured, index);
+    return EncodePictureForTesting(*list, mask, std::nullopt, captured, index,
+                                   &document);
   };
   constexpr std::array<SkColor, 3> colors = {0xffe03040, 0xffffb435,
                                              0xff16b66a};
@@ -494,13 +505,13 @@ TEST(ExportTest, InlineAnimationBindsOnlySelectedReadableFrame) {
     const auto rect =
         cropped ? SkRect::MakeXYWH(32, 40, 2, 1) : SkRect::MakeWH(96, 96);
     list->push<cc::DrawImageRectOp>(
-        image, rect, rect,
+        MarkReadable(original, document, rect, rect), rect, rect,
         SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear), &flags,
         SkCanvas::kStrict_SrcRectConstraint);
     list->EndPaintOfUnpaired(gfx::Rect(96, 96));
     list->Finalize();
-    auto json =
-        EncodePictureForTesting(*list, nullptr, std::nullopt, &image, 1);
+    auto json = EncodePictureForTesting(*list, nullptr, std::nullopt, &image, 1,
+                                        &document);
     auto page = Replay(json);
     ASSERT_TRUE(page.has_value());
     EXPECT_EQ(page->bitmap.getColor(32, 40), SK_ColorRED);
@@ -539,11 +550,24 @@ TEST(ExportTest, InlineAnimationBindsOnlySelectedReadableFrame) {
   EXPECT_EQ(clipped->bitmap.getColor(70, 48), SK_ColorWHITE);
   signal->decoded.clear();
   constexpr auto* unsupported = R"({"error":"unsupported"})";
+  EXPECT_EQ(encode(original, &original, 1), unsupported);
+  EXPECT_EQ(encode(MarkReadable(original, base::UnguessableToken::Create(),
+                                full, full),
+                   &image, 1),
+            unsupported);
+  EXPECT_EQ(
+      encode(MarkReadable(original, document, full, SkRect::MakeWH(95, 96)),
+             &image, 1),
+      unsupported);
   EXPECT_EQ(encode(image, nullptr, 0), unsupported);
   EXPECT_EQ(encode(image, &image, 3), unsupported);
   const auto replacement =
       make(sk_make_sp<NoDecodeGenerator>(96, image.GetFrameMetadata()));
   EXPECT_EQ(encode(replacement, &image, 1), unsupported);
+  auto swapped = make(sk_make_sp<SignalGenerator>(SkGifDecoder::Decode(
+      SkData::MakeFromFileName(path.value().c_str()), nullptr)));
+  swapped.gallium_hint = image.gallium_hint;
+  EXPECT_EQ(encode(swapped, &swapped, 1), unsupported);
   EXPECT_EQ(
       encode(
           Builder::WithCopy(image).set_id(Image::GetNextId()).TakePaintImage(),

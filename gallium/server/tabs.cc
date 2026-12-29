@@ -772,8 +772,8 @@ void Tab::Render(const Client& client, bool reset) {
   auto frame = latest_;
   if (frame && frame->has_inline_draw) {
     auto* main = web_contents()->GetPrimaryMainFrame();
-    if (!slots_.empty() || !navigating_.empty() || !main->IsActive() ||
-        Live(root_) != main ||
+    if (frame->InlineRevoked() || !slots_.empty() || !navigating_.empty() ||
+        !main->IsActive() || Live(root_) != main ||
         frame->origin != ImageOrigin{root_, main->GetFrameToken().value(),
                                      main->GetDocumentToken().value()}) {
       frame = Unsupported();
@@ -1227,7 +1227,9 @@ void Tab::Update(std::shared_ptr<const Frame> frame,
       owner->view == view && !owner->closed &&
       Directory().Current(owner->reconnect_id, owner->generation) &&
       Live(root_) == web_contents()->GetPrimaryMainFrame();
-  const bool images_changed = latest_ && latest_->images != frame->images;
+  // Equal pixels do not imply the same request or active GIF frame.
+  const bool images_changed = latest_ && (latest_->images != frame->images ||
+                                          latest_->gifs != frame->gifs);
   const bool frame_changed =
       !fence_.tag && (!latest_ || latest_->video != frame->video ||
                       latest_->state != frame->state || images_changed);

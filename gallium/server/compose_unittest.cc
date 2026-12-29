@@ -582,10 +582,17 @@ TEST_F(ComposeTest, InlineCoverageIsPerDrawAndNeverGranted) {
   std::vector<mojom::DisplayDrawPtr> draws;
   draws.push_back(mojom::DisplayDraw::New(2, mojom::kCanvasDraw, 0, 0, 4, 1, 0,
                                           0, 4, 1, Input::kInline, nullptr));
-  draws.push_back(mojom::DisplayDraw::New(11, mojom::kAnimationDraw, 0, 19, 8,
-                                          1, 4, 0, 4, 1, Input::kInline,
-                                          nullptr));
-  ASSERT_TRUE(root.AdmitDraws(draws, UnexpectedLoad));
+  draws.push_back(mojom::DisplayDraw::New(11, 7, 123, 19, 8, 1, 4, 0, 4, 1,
+                                          Input::kBasicGif, nullptr,
+                                          mojom::GifFrame::New(1, 3, 10, 0)));
+  ImageReceipt receipt(7);
+  receipt.Complete(123, Input::kBasicGif);
+  ASSERT_TRUE(root.AdmitDraws(draws, [&](const mojom::DisplayDraw& stamp) {
+    return receipt.Approve(stamp);
+  }));
+  ASSERT_EQ(root.gifs.size(), 1u);
+  EXPECT_TRUE(root.gifs.front().origin.crop == gfx::Rect(4, 0, 4, 1));
+  EXPECT_EQ(root.gifs.front().slot, 11u);
   EXPECT_TRUE(root.images.empty());
   EXPECT_TRUE(root.has_inline_draw);
   auto* assets = root.state.FindDict("assets");
@@ -693,10 +700,103 @@ TEST_F(ComposeTest, InlineDeniedWithoutCanonicalRootProof) {
   };
   run(0, true, nullptr, 0, false);
   run(-1, true, nullptr, 0, false);
-  run(mojom::kAnimationDraw, true, nullptr, 3, false);
+  run(-3, true, nullptr, 0, false);  // Legacy animation purpose, no receipt.
+  run(mojom::kCanvasDraw, true, nullptr, 3, false);
   run(mojom::kCanvasDraw, false, nullptr, 0, true);
   run(mojom::kCanvasDraw, true, R"(["rect",0,0,1,1,"FFFFFFFF",true])", 0, true);
-  run(mojom::kAnimationDraw, true, R"(["matrix",2,0,0,2,0,0])", 0, true);
+  run(mojom::kCanvasDraw, true, R"(["matrix",2,0,0,2,0,0])", 0, true);
+}
+
+TEST_F(ComposeTest, GifReceiptSurvivesReselectButNotRevocationAtWrite) {
+  ImageReceipt receipt(7);
+  std::vector<mojom::DisplayDrawPtr> draws;
+  draws.push_back(mojom::DisplayDraw::New(0, 7, 123, 19, 1, 1, 0, 0, 1, 1,
+                                          Input::kBasicGif, nullptr,
+                                          mojom::GifFrame::New(0, 3, 0, 0)));
+  auto admit = [&](bool allowed, bool valid = true) {
+    auto frame = std::make_shared<Frame>(Example());
+    auto id = AddAsset(
+        *frame, base::ListValue().Append("image").Append(1).Append(1).Append(
+                    "AQID/w=="));
+    frame->state.FindListByDottedPath("layers.1.ops")
+        ->Append(base::ListValue()
+                     .Append("image")
+                     .Append(0)
+                     .Append(0)
+                     .Append(1)
+                     .Append(1)
+                     .Append(id)
+                     .Append(0)
+                     .Append(0)
+                     .Append(1)
+                     .Append(1)
+                     .Append(1)
+                     .Append(0)
+                     .Append(true)
+                     .Append(false));
+    EXPECT_EQ(frame->AdmitDraws(draws,
+                                [&](const mojom::DisplayDraw& draw) {
+                                  return receipt.Approve(draw);
+                                }),
+              valid);
+    if (valid) {
+      EXPECT_EQ(frame->has_inline_draw, allowed);
+      EXPECT_EQ(frame->state.FindDict("assets")->size(), allowed ? 1u : 0u);
+    }
+    return frame;
+  };
+  admit(false);
+  receipt.Complete(123, Input::kBasicGif);
+  auto& draw = *draws.front();
+  draw.request = 8;
+  admit(false);
+  draw.request = 7;
+  draw.bytes = 122;
+  admit(false);
+  draw.bytes = 123;
+  draw.gif->index = 3;
+  admit(false, false);
+  draw.gif->index = 2;
+  draw.gif->dst_x = 1;
+  admit(false, false);
+  draw.gif->dst_x = 0;
+  draw.input = Input::kBasicPng;
+  admit(false, false);
+  draw.input = Input::kBasicGif;
+  ImageGrants grants;
+  auto frame = admit(true);
+  draw.gif->index = 1;
+  auto identical = admit(true);
+  EXPECT_EQ(frame->state, identical->state);
+  EXPECT_NE(frame->gifs, identical->gifs);
+  auto live = ImagePublication::Publish(frame, 1, 0, 10, nullptr);
+  auto current = [&](const ImagePublication::Ptr& candidate) {
+    return candidate == live;
+  };
+  int writes = 0;
+  auto write = [&](std::string_view) {
+    ++writes;
+    return true;
+  };
+  using Result = ImageGrants::Result;
+  EXPECT_EQ(grants.Introduce(live, true, "paint", current, write),
+            Result::kSent);
+  auto old = live;
+  live = ImagePublication::Publish(frame, 1, 0, 11, nullptr);
+  EXPECT_EQ(grants.Introduce(old, true, "old", current, write),
+            Result::kCancelled);
+  EXPECT_EQ(grants.Introduce(live, true, "reset", current, write),
+            Result::kSent);
+  EXPECT_EQ(grants.Introduce(
+                live, true, "revoked",
+                [&](const ImagePublication::Ptr&) {
+                  receipt.Revoke();
+                  return true;
+                },
+                write),
+            Result::kCancelled);
+  EXPECT_EQ(writes, 2);
+  admit(false);
 }
 
 TEST_F(ComposeTest, ReadableRequiresExactLiveReceiptThroughHandoff) {
