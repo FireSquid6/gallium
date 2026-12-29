@@ -81,6 +81,7 @@
 #include "cc/trees/effect_node.h"
 #include "cc/trees/frame_data.h"
 #include "cc/trees/latency_info_swap_promise.h"
+#include "cc/trees/layer_tree_export.h"
 #include "cc/trees/layer_tree_host_impl_delegate.h"
 #include "cc/trees/layer_tree_host_impl_test_base.h"
 #include "cc/trees/layer_tree_impl.h"
@@ -194,6 +195,49 @@ class CommitToActiveTreeLayerTreeHostImplTest
 };
 
 INSTANTIATE_COMMIT_TO_TREE_TEST_P(LayerTreeHostImplTest);
+
+class LayerTreeExportTest : public LayerTreeHostImplTestBase {
+ public:
+  LayerTreeExportTest()
+      : LayerTreeHostImplTestBase(base::test::ScopedFeatureList()) {}
+
+  // Hold the scheduler's activation until the test explicitly releases it.
+  void NotifyReadyToActivate() override {
+    did_notify_ready_to_activate_ = true;
+  }
+};
+
+TEST_F(LayerTreeExportTest, CaptureFreshActiveTreeWithoutDraw) {
+  static int captures;
+  captures = 0;
+  auto exporter = InstallLayerTreeExportForTesting([](LayerTreeImpl& tree) {
+    EXPECT_TRUE(tree.IsActiveTree());
+    EXPECT_FALSE(tree.needs_update_draw_properties());
+    EXPECT_EQ(tree.source_frame_number(), captures);
+    EXPECT_EQ(tree.GetDeviceViewport(), gfx::Rect(20 + captures, 10));
+    ++captures;
+  });
+
+  auto* host = static_cast<ClientLayerTreeHostImpl*>(host_impl_.get());
+  for (int frame = 0; frame < 2; ++frame) {
+    did_notify_ready_to_activate_ = false;
+    host->CreatePendingTree();
+    auto* pending = host->pending_tree();
+    pending->set_source_frame_number(frame);
+    pending->SetLocalSurfaceIdFromParent(
+        viz::LocalSurfaceId(1, base::UnguessableToken::CreateForTesting(2, 3)));
+    pending->SetDeviceViewportRect(gfx::Rect(10, 10));
+    host->CommitComplete();
+    ASSERT_TRUE(did_notify_ready_to_activate_);
+    ASSERT_EQ(captures, frame);
+
+    // A retained pending snapshot would still be 10px wide. Start the next
+    // commit immediately after activation, with no draw or input in between.
+    pending->SetDeviceViewportRect(gfx::Rect(20 + frame, 10));
+    host->ActivateSyncTree();
+    EXPECT_EQ(captures, frame + 1);
+  }
+}
 
 // Test fixture that runs in all tree modes except TreesInViz Client mode,
 // that, as an exception from other modes, does not produce complete

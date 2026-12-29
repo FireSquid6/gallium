@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "base/functional/callback_helpers.h"
 #include "base/unguessable_token.h"
 #include "cc/cc_export.h"
 #include "ui/gfx/geometry/rect.h"
@@ -74,6 +75,8 @@ using AudioExport = bool (*)(int layer,
                              bool stop);
 CC_EXPORT void InstallLayerTreeExport(LayerTreeExport callback,
                                       AudioExport audio);
+CC_EXPORT base::ScopedClosureRunner InstallLayerTreeExportForTesting(
+    LayerTreeExport callback);
 CC_EXPORT AudioExport GetAudioExport();
 CC_EXPORT LayerTreeExport GetLayerTreeExport();
 }  // namespace cc

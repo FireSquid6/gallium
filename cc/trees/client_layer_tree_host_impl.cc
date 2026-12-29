@@ -43,6 +43,13 @@ void InstallLayerTreeExport(LayerTreeExport callback, AudioExport audio) {
   CHECK(!g_export.exchange(callback));
 }
 
+base::ScopedClosureRunner InstallLayerTreeExportForTesting(
+    LayerTreeExport callback) {
+  InstallLayerTreeExport(callback, nullptr);
+  return base::ScopedClosureRunner(
+      base::BindOnce([] { g_export.store(nullptr); }));
+}
+
 LayerTreeExport GetLayerTreeExport() {
   return g_export.load();
 }
@@ -535,10 +542,6 @@ void ClientLayerTreeHostImpl::NotifyPendingTreeFullyPainted() {
   // ongoing dispatch.
   DCHECK(!paint_worklet_painter_ ||
          !paint_worklet_painter_->HasOngoingDispatch());
-
-  if (auto capture = GetLayerTreeExport()) {
-    capture(*sync_tree());
-  }
 
   // Start working on newly created tiles immediately if needed.
   // TODO(vmpstr): Investigate always having PrepareTiles issue

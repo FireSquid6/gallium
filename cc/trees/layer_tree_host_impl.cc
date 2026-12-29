@@ -1817,7 +1817,7 @@ DrawResult LayerTreeHostImpl::PrepareToDraw(FrameData* frame,
 
   if (auto capture = GetLayerTreeExport()) {
     // Scroll and animation ticks can change draw properties without a commit.
-    if (!pending_tree_) {
+    if (ok && !pending_tree_) {
       capture(*active_tree_);
     }
     // Let the scheduler finish the BeginFrame normally, without building a
@@ -4203,6 +4203,16 @@ void LayerTreeHostImpl::ActivateSyncTree() {
   }
 
   UpdateChildLocalSurfaceId();
+  // A newer pending tree can suppress the next draw. Capture this activation
+  // after promotion and viewport clamping, before notifying the scheduler.
+  if (auto capture = GetLayerTreeExport()) {
+    if (layer_tree_frame_sink() &&
+        active_tree_->UpdateDrawProperties(
+            /*update_tiles=*/false,
+            /*update_image_animation_controller=*/true)) {
+      capture(*active_tree_);
+    }
+  }
   delegate_->OnCanDrawStateChanged(CanDraw());
   delegate_->DidActivateSyncTree();
   if (!tree_activation_callback_.is_null()) {

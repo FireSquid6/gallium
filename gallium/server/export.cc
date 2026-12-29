@@ -458,8 +458,6 @@ Commit Capture(cc::LayerTreeImpl& tree) {
           return commit;
         }
         auto* controller = tree.image_animation_controller();
-        const auto which = tree.IsPendingTree() ? cc::WhichTree::PENDING_TREE
-                                                : cc::WhichTree::ACTIVE_TREE;
         for (const auto* draw : draws) {
           const auto& image = draw->paint_image();
           if (!image.ShouldAnimate()) {
@@ -468,7 +466,8 @@ Commit Capture(cc::LayerTreeImpl& tree) {
           const auto id = image.stable_id();
           if (!controller || !controller->IsRegistered(id) ||
               !CaptureFrame(commit.frames, item.id, image,
-                            controller->GetFrameIndexForImage(id, which))) {
+                            controller->GetFrameIndexForImage(
+                                id, cc::WhichTree::ACTIVE_TREE))) {
             commit.supported = false;
             return commit;
           }
@@ -2340,7 +2339,7 @@ bool EnqueueAudio(int layer,
 }
 
 void Enqueue(cc::LayerTreeImpl& tree) {
-  if (!tree.local_surface_id_from_parent().is_valid()) {
+  if (!tree.IsActiveTree() || !tree.local_surface_id_from_parent().is_valid()) {
     return;
   }
   auto commit = Capture(tree);
