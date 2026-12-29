@@ -261,7 +261,9 @@ class Tab final : public content::WebContentsObserver,
   Video segment_video_;
   base::OneShotTimer segment_expiry_;
   void EndSegment(const base::UnguessableToken& attachment);
-  bool CurrentVideo(bool pcm);
+  bool CurrentVideo(bool pcm,
+                    std::shared_ptr<const base::AtomicFlag>* pin = nullptr);
+  void VideoRevoked(blink::DocumentToken document, Video video);
   void MediaMetadataChanged(const MediaPlayerInfo& info,
                             const content::MediaPlayerId& id) override;
   void MediaStartedPlaying(const MediaPlayerInfo& info,
@@ -782,9 +784,12 @@ void Tab::Render(const Client& client, bool reset) {
     CloseAttachments();
     return;
   }
+  std::shared_ptr<const base::AtomicFlag> pin;
   if (frame && frame->video.layer &&
       (controller.lock() != client || client->view != view || !claim ||
-       !CurrentVideo(false))) {
+       client->closed ||
+       !Directory().Current(client->reconnect_id, client->generation) ||
+       !CurrentVideo(false, &pin))) {
     frame = WithoutVideo(*frame);
   }
   const int layer = frame ? frame->video.layer : 0;
@@ -811,6 +816,7 @@ void Tab::Render(const Client& client, bool reset) {
   }
   pending.video_layer = layer;
   pending.audio_player = standalone;
+  client->video_revoked = std::move(pin);
   client->segment = frame && frame->video.request == mojom::kSegmentVideo
                         ? segment_pin_
                         : nullptr;
@@ -1342,21 +1348,48 @@ void Tab::EndSegment(const base::UnguessableToken& attachment) {
   }
 }
 
-bool Tab::CurrentVideo(bool pcm) {
+void Tab::VideoRevoked(blink::DocumentToken document, Video video) {
+  auto owner = controller.lock();
+  if (owner && owner->view == view && latest_ && latest_->video == video &&
+      web_contents()->GetPrimaryMainFrame()->GetDocumentToken() == document) {
+    Render(owner, true);
+  }
+}
+
+bool Tab::CurrentVideo(bool pcm, std::shared_ptr<const base::AtomicFlag>* pin) {
   auto* main = web_contents()->GetPrimaryMainFrame();
   auto root = captures_.find(main->GetGlobalId());
-  return latest_ && latest_->video.layer && navigating_.empty() &&
-         main->IsActive() && Live(root_) == main && root != captures_.end() &&
-         root->second.document == main->GetDocumentToken() &&
-         root->second.frame->video == latest_->video &&
-         players_.Allows(latest_->video, pcm) &&
-         (latest_->video.request == -1 ||
-          (latest_->video.request == mojom::kSegmentVideo
-               ? segment_pin_ && segment_video_ == latest_->video &&
-                     segment_document_ == main->GetDocumentToken() &&
-                     segment_pin_->Current(base::TimeTicks::Now())
-               : ApprovedMediaLoad(*main, latest_->video.request,
-                                   latest_->video.player, false)));
+  if (!latest_ || !latest_->video.layer || !navigating_.empty() ||
+      !main->IsActive() || Live(root_) != main || root == captures_.end() ||
+      root->second.document != main->GetDocumentToken() ||
+      root->second.frame->video != latest_->video) {
+    return false;
+  }
+  const Video video = latest_->video;
+  if (video.request == mojom::kSegmentVideo) {
+    return segment_pin_ && segment_video_ == video &&
+           segment_document_ == main->GetDocumentToken() &&
+           segment_pin_->Current(base::TimeTicks::Now()) &&
+           players_.Allows(video, pcm);
+  }
+  if (video.request < 0 || !players_.Allows(video, pcm, pin != nullptr)) {
+    return false;
+  }
+  base::OnceClosure revoked;
+  if (pin) {
+    revoked = base::BindPostTaskToCurrentDefault(
+        base::BindOnce(&Tab::VideoRevoked, segment_callbacks_.GetWeakPtr(),
+                       main->GetDocumentToken(), video));
+  }
+  auto approval = ApprovedMediaLoad(*main, video.request, video.player,
+                                    video.layer, std::move(revoked));
+  if (!approval) {
+    return false;
+  }
+  if (pin) {
+    *pin = std::move(approval);
+  }
+  return true;
 }
 
 bool Tab::CurrentStandalone(int player, int request, bool stop) {
@@ -1367,7 +1400,7 @@ bool Tab::CurrentStandalone(int player, int request, bool stop) {
          main->IsActive() && Live(root_) == main && root != captures_.end() &&
          root->second.document == main->GetDocumentToken() &&
          !root->second.frame->video.layer && !web_contents()->IsAudioMuted() &&
-         ApprovedMediaLoad(*main, request, player, true) &&
+         ApprovedMediaLoad(*main, request, player, 0) &&
          players_.Standalone(player, request, stop);
 }
 
@@ -1399,7 +1432,8 @@ std::optional<Video> Tab::AudioOwner(content::ChildProcessId process,
   }
   // A player cannot change load or layer. PCM can only use the existing pin.
   if (!latest_ || latest_->video.layer != layer ||
-      latest_->video.player != player || !CurrentVideo(!stop) ||
+      latest_->video.player != player ||
+      latest_->video.request != standalone_request || !CurrentVideo(!stop) ||
       web_contents()->IsAudioMuted() ||
       web_contents()->GetPrimaryMainFrame()->GetProcess()->GetID() != process) {
     return std::nullopt;
@@ -1423,8 +1457,8 @@ void Tab::MediaMetadataChanged(const MediaPlayerInfo& info,
   }
   auto owner = controller.lock();
   if (owner && owner->view == view &&
-      (audio_player_ >= 0 || allowed != CurrentVideo(false) ||
-       playing != CurrentVideo(true))) {
+      (audio_player_ >= 0 || (!allowed && latest_ && latest_->video.layer) ||
+       allowed != CurrentVideo(false) || playing != CurrentVideo(true))) {
     Render(owner, true);
   }
 }
@@ -1755,6 +1789,7 @@ void Attachment::RevokeRender() {
   pending.audio_stop = false;
   live.reset();
   segment.reset();
+  video_revoked.reset();
   pending.render.reset();
   pending.reset = true;
 }
@@ -2009,7 +2044,8 @@ int PublishAudio(content::ChildProcessId process,
                  bool stop) {
   const auto now = base::TimeTicks::Now().since_origin().InMicroseconds();
   if (player < 0 || layer < 0 ||
-      (layer ? standalone_request != -1 : standalone_request < 0) ||
+      (standalone_request < 0 &&
+       (!layer || standalone_request != mojom::kSegmentVideo)) ||
       ticks < now - 100000 || ticks > now || samples.size() > 9600 ||
       samples.size() % 2 || (stop && !samples.empty())) {
     return 0;

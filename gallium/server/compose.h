@@ -53,7 +53,7 @@ struct MediaPlayers {
   ~MediaPlayers();
   void Metadata(int player, bool video, bool audio);
   void Playing(int player, bool playing, bool video = true);
-  bool Allows(Video video, bool pcm);
+  bool Allows(Video video, bool pcm, bool bind = true);
   bool Standalone(int player, int request, bool stop);
 
  private:

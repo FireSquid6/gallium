@@ -377,9 +377,17 @@ void ResourceMultiBufferDataProvider::DidSendData(
 
 void ResourceMultiBufferDataProvider::DidReceiveResponse(
     const WebURLResponse& response) {
-  if (!byte_pos() && !HasBufferedData() &&
+  const bool basic_video =
+      !is_client_audio_element_ && cors_mode_ == UrlData::CORS_UNSPECIFIED &&
+      url_data_->security_origin()->ToUrlOrigin().IsSameOriginWith(
+          GURL(url_data_->request_url())) &&
+      response.GetType() == network::mojom::FetchResponseType::kBasic &&
+      response.RequestIncludeCredentials();
+  const bool anonymous =
+      cors_mode_ == UrlData::CORS_ANONYMOUS &&
       response.GetType() == network::mojom::FetchResponseType::kCors &&
-      !response.RequestIncludeCredentials() &&
+      !response.RequestIncludeCredentials();
+  if (!byte_pos() && !HasBufferedData() && (basic_video || anonymous) &&
       !response.WasFetchedViaServiceWorker() &&
       !response.HasUrlListViaServiceWorker()) {
     direct_request_ = response.RequestId();

@@ -15,6 +15,7 @@
 #include "base/containers/flat_map.h"
 #include "base/files/file_path.h"
 #include "base/files/scoped_file.h"
+#include "base/synchronization/atomic_flag.h"
 #include "base/synchronization/lock.h"
 #include "base/values.h"
 #include "components/viz/common/surfaces/surface_id.h"
@@ -74,6 +75,7 @@ struct Attachment {
   Outbox pending GUARDED_BY(lock);
   std::shared_ptr<const ImagePublication> live GUARDED_BY(lock);
   std::shared_ptr<const SegmentReceipts::Pin> segment GUARDED_BY(lock);
+  std::shared_ptr<const base::AtomicFlag> video_revoked GUARDED_BY(lock);
   void RevokeRender();
 
   // UI sequence only.

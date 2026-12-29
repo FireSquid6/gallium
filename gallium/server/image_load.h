@@ -38,10 +38,12 @@ std::shared_ptr<SegmentReceipts::Pin> BindSegmentReceipts(
     int player,
     int layer,
     base::OnceClosure revoked);
-bool ApprovedMediaLoad(content::RenderFrameHost& host,
-                       int request,
-                       int player,
-                       bool audio);
+std::shared_ptr<const base::AtomicFlag> ApprovedMediaLoad(
+    content::RenderFrameHost& host,
+    int request,
+    int player,
+    int layer,
+    base::OnceClosure revoked = {});
 std::shared_ptr<const base::AtomicFlag> ApprovedImageLoad(
     content::RenderFrameHost& host,
     const mojom::DisplayDraw& draw);

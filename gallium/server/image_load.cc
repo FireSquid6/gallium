@@ -11,10 +11,12 @@
 #include "base/strings/string_number_conversions.h"
 #include "content/public/browser/render_frame_host.h"
 #include "gallium/server/image_receipt.h"
+#include "gallium/server/media_receipt.h"
 #include "gallium/server/segment_receipts.h"
 #include "mojo/public/cpp/bindings/remote.h"
 #include "mojo/public/cpp/bindings/self_owned_receiver.h"
 #include "net/base/load_flags.h"
+#include "net/base/url_util.h"
 #include "net/http/http_response_headers.h"
 #include "services/network/public/cpp/resource_request.h"
 #include "services/network/public/cpp/self_deleting_url_loader_factory.h"
@@ -36,23 +38,19 @@ auto& Pages() {
 struct Loads {
   Key key;
   url::Origin origin;
-  struct Load {
-    int bytes = 0;
-    bool webp = false;
-    int player = -1;
-    bool audio = false;
-  };
   std::map<int, ImageReceipt> entries;
-  std::map<int, Load> media;
+  std::map<int, MediaReceipt> media;
   SegmentReceipts segments;
   ~Loads() { Pages().erase(key); }
 };
 
-bool CompleteMedia(const URLResponseHead& head, bool audio) {
+bool CompleteMedia(const URLResponseHead& head, bool audio, bool basic) {
   const auto& headers = *head.headers;
   const int64_t size = head.content_length;
-  if (head.response_type != FetchResponseType::kCors ||
-      head.request_include_credentials ||
+  if (head.response_type !=
+          (basic ? FetchResponseType::kBasic : FetchResponseType::kCors) ||
+      head.request_include_credentials != basic ||
+      (basic && headers.GetNormalizedHeader("Content-Type") != "video/webm") ||
       head.mime_type != (audio ? "audio/webm" : "video/webm") ||
       (audio && headers.GetNormalizedHeader("Content-Type") != "audio/webm") ||
       !head.network_accessed || head.was_fetched_via_service_worker ||
@@ -139,7 +137,10 @@ class Response final : public URLLoaderClient {
       std::optional<mojo_base::BigBuffer> metadata) override {
     const auto& headers = head->headers;
     if (media_ || segment_) {
-      if (!redirected_ && body && headers && CompleteMedia(*head, audio_) &&
+      const bool basic =
+          media_ && !audio_ && expected_ == FetchResponseType::kBasic;
+      if (!redirected_ && body && headers &&
+          CompleteMedia(*head, audio_, basic) &&
           (!segment_ || headers->response_code() == 200)) {
         length_ = head->content_length;
       }
@@ -199,12 +200,10 @@ class Response final : public URLLoaderClient {
       VLOG(1) << "gallium segment request=" << request_ << " bytes="
               << (complete ? length_ : 0);
     } else if (media_) {
-      auto& entry = loads_->media.at(request_);
-      if (!entry.bytes && complete) {
-        entry = {length_, false, -1, audio_};
-      }
+      loads_->media.at(request_).Complete(complete ? length_ : 0);
       VLOG(1) << "gallium direct request=" << request_
-              << " bytes=" << entry.bytes;
+              << " bytes=" << (complete ? length_ : 0)
+              << " basic=" << (expected_ == FetchResponseType::kBasic);
     } else if (complete && !redirected_ &&
                (expected_ == FetchResponseType::kOpaque ||
                 !status.exists_in_cache)) {
@@ -248,14 +247,24 @@ class Factory final : public network::SelfDeletingURLLoaderFactory {
       const network::ResourceRequest& request,
       mojo::PendingRemote<URLLoaderClient> client,
       const net::MutableNetworkTrafficAnnotationTag& tag) override {
-    const bool media =
+    const bool same = loads_->origin.IsSameOriginWith(request.url);
+    const bool basic_video =
+        same && request.destination == RequestDestination::kVideo &&
+        request.mode == RequestMode::kNoCors &&
+        request.credentials_mode == CredentialsMode::kInclude &&
+        !request.is_fetch_like_api && !request.request_body &&
+        (request.url.SchemeIs("https") || net::IsLocalhost(request.url));
+    const bool cors_media =
+        !same &&
         (request.destination == RequestDestination::kVideo ||
          (request.destination == RequestDestination::kAudio &&
           loads_->origin.scheme() == "https" && !request.request_body)) &&
         request.mode == RequestMode::kCors &&
         request.credentials_mode == CredentialsMode::kSameOrigin &&
-        request.url.SchemeIs("https") && !request.IsRevalidating() &&
-        request.headers.GetHeader("Range") == "bytes=0-";
+        request.url.SchemeIs("https");
+    const bool media = (basic_video || cors_media) &&
+                       !request.IsRevalidating() &&
+                       request.headers.GetHeader("Range") == "bytes=0-";
     const bool segment = request.destination == RequestDestination::kEmpty &&
         request.is_fetch_like_api && request.mode == RequestMode::kCors &&
         request.credentials_mode == CredentialsMode::kOmit &&
@@ -263,7 +272,6 @@ class Factory final : public network::SelfDeletingURLLoaderFactory {
         (request.load_flags & net::LOAD_DISABLE_CACHE) &&
         request.url.SchemeIs("https") && !request.IsRevalidating() &&
         !request.request_body && !request.headers.HasHeader("Range");
-    const bool same = loads_->origin.IsSameOriginWith(request.url);
     const bool anonymous =
         request.mode == RequestMode::kCors &&
         request.credentials_mode == CredentialsMode::kSameOrigin;
@@ -275,7 +283,7 @@ class Factory final : public network::SelfDeletingURLLoaderFactory {
                           : anonymous ? FetchResponseType::kCors
                                       : FetchResponseType::kOpaque;
     if (loads_->media.contains(id)) {
-      loads_->media[id].bytes = -1;
+      loads_->media.at(id).Revoke();
     } else if (loads_->entries.contains(id)) {
       loads_->entries.at(id).Revoke();
     } else if (!loads_->segments.InvalidateDuplicate(id) && id >= 0 &&
@@ -283,7 +291,7 @@ class Factory final : public network::SelfDeletingURLLoaderFactory {
                 (image && loads_->entries.size() < 256)) &&
                request.method == "GET" &&
                request.request_initiator == loads_->origin &&
-               request.url.SchemeIsHTTPOrHTTPS() && (image || !same) &&
+               request.url.SchemeIsHTTPOrHTTPS() && (!segment || !same) &&
                !request.url.has_username() && !request.url.has_password() &&
                !request.headers.HasHeader("Authorization") &&
                (!segment || loads_->segments.Start(id))) {
@@ -291,7 +299,8 @@ class Factory final : public network::SelfDeletingURLLoaderFactory {
         loads_->entries.try_emplace(id, id);
       }
       if (media) {
-        loads_->media.try_emplace(id);
+        loads_->media.try_emplace(
+            id, request.destination == RequestDestination::kAudio);
       }
       auto response =
           std::make_unique<Response>(loads_, id, request.destination, segment,
@@ -361,28 +370,23 @@ std::shared_ptr<SegmentReceipts::Pin> BindSegmentReceipts(
                               std::move(revoked));
 }
 
-bool ApprovedMediaLoad(content::RenderFrameHost& host,
-                       int request,
-                       int player,
-                       bool audio) {
+std::shared_ptr<const base::AtomicFlag> ApprovedMediaLoad(
+    content::RenderFrameHost& host,
+    int request,
+    int player,
+    int layer,
+    base::OnceClosure revoked) {
   auto it =
       Pages().find({host.GetFrameToken().value(), host.GetPageUkmSourceId()});
   if (it == Pages().end() || !host.IsInPrimaryMainFrame() || !host.IsActive()) {
-    return false;
+    return nullptr;
   }
   auto loads = it->second.lock();
   if (!loads || loads->origin != host.GetLastCommittedOrigin() ||
       !loads->media.contains(request)) {
-    return false;
+    return nullptr;
   }
-  auto& entry = loads->media.at(request);
-  if (entry.bytes <= 0 || entry.audio != audio || player < 0) {
-    return false;
-  }
-  if (entry.player == -1) {
-    entry.player = player;
-  }
-  return entry.player == player;
+  return loads->media.at(request).Approve(player, layer, std::move(revoked));
 }
 
 std::shared_ptr<const base::AtomicFlag> ApprovedImageLoad(

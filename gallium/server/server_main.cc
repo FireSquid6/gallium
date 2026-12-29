@@ -283,7 +283,9 @@ void Stream(int socket, SessionServer& server, SocketStream& stream) {
       return nullptr;
     }
     base::AutoLock lock(client->lock);
-    if (client->segment && !client->segment->Current(base::TimeTicks::Now())) {
+    if ((client->video_revoked && client->video_revoked->IsSet()) ||
+        (client->segment &&
+         !client->segment->Current(base::TimeTicks::Now()))) {
       return nullptr;
     }
     return client->live;

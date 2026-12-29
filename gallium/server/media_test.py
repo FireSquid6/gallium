@@ -71,9 +71,18 @@ def check(host, build, url):
         owner.until(kind='state', view=view, control=False)
         for _ in range(4):
             owner.command('audioAck', view)
-        packet = other.until(kind='audio', view=view)
-        assert packet['claim'] == current and packet['layer'] == layer
-        assert packet['ticks'] > ticks and packet['pcm']
+        for _ in range(4):
+            packet = other.until(kind='audio', view=view)
+            assert packet['claim'] == current and packet['layer'] == layer
+            assert packet['ticks'] > ticks and packet['pcm']
+            ticks = packet['ticks']
+        # Observe continued motion with the new owner's PCM window full.
+        for _ in range(2):
+            while True:
+                event = other.until(view=view)
+                assert event.get('kind') != 'audio'
+                if event.get('video') == layer and event.get('assets'):
+                    break
         owner.command('reset', view)
         while True:
             event = owner.until(view=view)
@@ -90,6 +99,8 @@ def check(host, build, url):
             if event.get('base') == 0 and 'video' not in event:
                 denied(event)
                 break
+        # A late credit must not revive PCM. Keep the other three withheld.
+        other.command('audioAck', view)
         other.command('reset', view)
         while True:
             event = other.until(view=view)
@@ -100,7 +111,7 @@ def check(host, build, url):
         other.command('destroySession', view)
         owner.destroyed()
         other.destroyed()
-        print('PASS destroy bypassed withheld credit')
+        print('PASS destroy after late credit with three still withheld')
 
 
 if __name__ == '__main__':

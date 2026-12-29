@@ -10,6 +10,7 @@
 
 #include "base/base64.h"
 #include "base/files/scoped_file.h"
+#include "base/functional/bind.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/strings/string_number_conversions.h"
@@ -20,6 +21,7 @@
 #include "gallium/server/command_turn.h"
 #include "gallium/server/image_grants.h"
 #include "gallium/server/image_receipt.h"
+#include "gallium/server/media_receipt.h"
 #include "media/base/clear_media_export.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
@@ -1489,32 +1491,65 @@ TEST(MediaExport, StandaloneRequiresSolePlayingAudioPlayer) {
   EXPECT_FALSE(players.Standalone(0, 8, true));
 }
 
+TEST(MediaExport, DirectReceiptRequiresRenderedBinding) {
+  auto notify = [] { return base::BindOnce([] {}); };
+  std::shared_ptr<const base::AtomicFlag> held;
+  {
+    MediaReceipt input(false);
+    EXPECT_FALSE(input.Approve(1, 2, notify()));
+    input.Complete(34187);
+    EXPECT_FALSE(input.Approve(1, 2, {}));
+    EXPECT_FALSE(input.Approve(1, 0, notify()));
+    held = input.Approve(1, 2, notify());
+    ASSERT_TRUE(held);
+    EXPECT_FALSE(held->IsSet());
+    EXPECT_EQ(input.Approve(1, 2, {}), held);
+    EXPECT_FALSE(input.Approve(2, 2, notify()));
+    EXPECT_FALSE(input.Approve(1, 3, notify()));
+  }
+  EXPECT_TRUE(held->IsSet());
+  MediaReceipt duplicate(false);
+  duplicate.Complete(12);
+  held = duplicate.Approve(1, 2, notify());
+  ASSERT_TRUE(held);
+  duplicate.Revoke();
+  EXPECT_TRUE(held->IsSet());
+  duplicate.Complete(12);
+  EXPECT_FALSE(duplicate.Approve(1, 2, notify()));
+  MediaReceipt audio(true);
+  audio.Complete(12);
+  EXPECT_FALSE(audio.Approve(1, 2, notify()));
+}
+
 TEST(MediaExport, CurrentPlayerOnly) {
   MediaPlayers players;
-  Video initial{4, 0};
+  Video initial{4, 0, 21};
   EXPECT_FALSE(players.Allows(initial, false));
   players.Metadata(0, true, true);
+  EXPECT_FALSE(players.Allows({4, 0}, false));
+  EXPECT_FALSE(players.Allows(initial, false, false));
   EXPECT_TRUE(players.Allows(initial, false));  // Paused first frame.
   EXPECT_FALSE(players.Allows(initial, true));
   players.Playing(0, true);
   EXPECT_TRUE(players.Allows(initial, true));
   EXPECT_FALSE(players.Allows({4, 0, 22}, true));
   EXPECT_FALSE(players.Allows({4, 0, 22}, false));
-  EXPECT_FALSE(players.Allows({5, 0}, true));
-  EXPECT_FALSE(players.Allows({5, 0}, false));
+  EXPECT_FALSE(players.Allows({5, 0, 21}, true));
+  EXPECT_FALSE(players.Allows({5, 0, 21}, false));
   players.Metadata(1, true, true);
   EXPECT_FALSE(players.Allows(initial, false));
-  EXPECT_FALSE(players.Allows({5, 1}, false));
+  Video next{5, 1, 22};
+  EXPECT_FALSE(players.Allows(next, false));
   players.Metadata(0, false, false);
   EXPECT_FALSE(players.Allows(initial, false));
-  EXPECT_TRUE(players.Allows({5, 1}, false));
+  EXPECT_TRUE(players.Allows(next, false));
   players.Playing(0, true);
-  EXPECT_FALSE(players.Allows({5, 1}, true));
+  EXPECT_FALSE(players.Allows(next, true));
   players.Playing(1, true);
   players.Playing(1, false);
-  EXPECT_FALSE(players.Allows({5, 1}, true));
+  EXPECT_FALSE(players.Allows(next, true));
   players = {};
-  EXPECT_FALSE(players.Allows({5, 1}, false));
+  EXPECT_FALSE(players.Allows(next, false));
 }
 
 TEST_F(ComposeTest, SelectedVideoRequiresVisibleNativeResolution) {
@@ -1537,7 +1572,7 @@ TEST_F(ComposeTest, SelectedVideoRequiresVisibleNativeResolution) {
   auto parse = [&] {
     auto json = *base::WriteJson(root.state);
     auto direct = ParseCapture(1, json, 0, selected);
-    for (Video source : {Video{1, 3}, Video{1, 3, mojom::kSegmentVideo}}) {
+    for (Video source : {Video{1, 3, 0}, Video{1, 3, mojom::kSegmentVideo}}) {
       auto frame = ParseCapture(1, json, 0, source);
       EXPECT_TRUE(frame);
       if (frame && direct) {
@@ -1550,7 +1585,8 @@ TEST_F(ComposeTest, SelectedVideoRequiresVisibleNativeResolution) {
   EXPECT_FALSE(ParseCapture(1, *base::WriteJson(root.state), 0, {1, 3, -2}));
   ASSERT_TRUE(parse());
   EXPECT_EQ(parse()->video, selected);
-  auto slotted = ParseCapture(1, *base::WriteJson(root.state), 1, {1, 3});
+  EXPECT_FALSE(ParseCapture(1, *base::WriteJson(root.state), 0, {1, 3}));
+  auto slotted = ParseCapture(1, *base::WriteJson(root.state), 1, selected);
   ASSERT_TRUE(slotted);
   EXPECT_EQ(slotted->video, Video());
   EXPECT_FALSE(base::WriteJson(slotted->state)->contains(id));
@@ -1599,9 +1635,9 @@ TEST_F(ComposeTest, SharedRawVideoNeedsIndependentDrawProof) {
   auto parse = [&](Video selected) {
     return ParseCapture(1, *base::WriteJson(root.state), 0, selected);
   };
-  EXPECT_FALSE(parse({1, -1}));
-  EXPECT_FALSE(parse({2, 0}));
-  auto frame = parse({1, 0});
+  EXPECT_FALSE(parse({1, -1, 7}));
+  EXPECT_FALSE(parse({2, 0, 7}));
+  auto frame = parse({1, 0, 7});
   ASSERT_TRUE(frame);
   auto composed = Compose(main, *frame, {{1, surface}},
                           {{surface, {main, &child, {}, 40, 30}}});
@@ -1613,11 +1649,11 @@ TEST_F(ComposeTest, SharedRawVideoNeedsIndependentDrawProof) {
   auto* ops = layers->FindDict("1")->FindList("ops");
   ops->Append(std::move(draw));
   auto deny = UnexpectedLoad;
-  ASSERT_TRUE(frame = parse({1, 0}));
+  ASSERT_TRUE(frame = parse({1, 0, 7}));
   EXPECT_FALSE(frame->AdmitDraws({}, deny));
   auto& geometry = *layers->FindListByDottedPath("2.geometry");
   geometry[8] = base::Value(-1);
-  ASSERT_TRUE(frame = parse({1, 0}));
+  ASSERT_TRUE(frame = parse({1, 0, 7}));
   EXPECT_EQ(frame->video, Video());
   EXPECT_FALSE(frame->AdmitDraws({}, deny));
 
@@ -1630,7 +1666,7 @@ TEST_F(ComposeTest, SharedRawVideoNeedsIndependentDrawProof) {
   std::vector<mojom::DisplayDrawPtr> draws;
   draws.push_back(mojom::DisplayDraw::New(0, mojom::kCanvasDraw, 0, 0, 1, 1, 0,
                                           0, 1, 1, Input::kInline, nullptr));
-  ASSERT_TRUE(frame = parse({1, 0}));
+  ASSERT_TRUE(frame = parse({1, 0, 7}));
   ASSERT_TRUE(frame->AdmitDraws(draws, deny));
   EXPECT_TRUE(frame->state.FindDict("assets")->contains(id));
   EXPECT_FALSE(base::WriteJson(*frame->state.FindDictByDottedPath("layers.2"))
@@ -1657,12 +1693,12 @@ TEST_F(ComposeTest, NoUnclaimedCompressedVideoOrStalePublication) {
   root.state.FindList("order")->Append(2);
   const auto json = *base::WriteJson(root.state);
   EXPECT_FALSE(ParseCapture(1, json, 0, {}));
-  auto frame = ParseCapture(1, json, 0, {1, 3});
+  auto frame = ParseCapture(1, json, 0, {1, 3, 7});
   ASSERT_TRUE(frame);
   EXPECT_EQ(frame->video.layer, 1);
   auto* geometry = layers->FindListByDottedPath("2.geometry");
   (*geometry)[2] = base::Value(3);
-  auto clipped = ParseCapture(1, *base::WriteJson(root.state), 0, {1, 3});
+  auto clipped = ParseCapture(1, *base::WriteJson(root.state), 0, {1, 3, 7});
   ASSERT_TRUE(clipped);
   EXPECT_EQ(clipped->video, Video());
   EXPECT_FALSE(base::WriteJson(clipped->state)->contains(id));

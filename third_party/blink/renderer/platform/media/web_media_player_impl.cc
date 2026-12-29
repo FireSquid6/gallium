@@ -1004,8 +1004,12 @@ void WebMediaPlayerImpl::DoLoad(LoadType load_type,
       url, static_cast<UrlData::CorsMode>(cors_mode),
       is_cache_disabled ? UrlData::kCacheDisabled : UrlData::kNormal,
       security_origin_);
-  if (cc::GetLayerTreeExport() && cors_mode == kCorsModeAnonymous &&
-      !security_origin_->ToUrlOrigin().IsSameOriginWith(GURL(url))) {
+  const bool same_origin =
+      security_origin_->ToUrlOrigin().IsSameOriginWith(GURL(url));
+  if (cc::GetLayerTreeExport() &&
+      ((same_origin && !client_->IsAudioElement() &&
+        cors_mode == kCorsModeUnspecified) ||
+       (!same_origin && cors_mode == kCorsModeAnonymous))) {
     direct_request_ = kPendingDirectLoad;
     data->WatchDirectLoad(
         blink::BindRepeating(&WebMediaPlayerImpl::OnDirectLoad, weak_this_));
@@ -2366,9 +2370,10 @@ bool WebMediaPlayerImpl::CanExportMedia() {
          media::DirectExportSource(
              GetDemuxerType(), demuxer_manager_->HasUnredirectedDataSource(),
              WouldTaintOrigin()) &&
-         GetSrcAfterRedirects() == source &&
-         (security_origin_->ToUrlOrigin().IsSameOriginWith(source) ||
-          (direct_request_ >= 0 && cors_mode_ == kCorsModeAnonymous));
+         GetSrcAfterRedirects() == source && direct_request_ >= 0 &&
+         (security_origin_->ToUrlOrigin().IsSameOriginWith(source)
+              ? cors_mode_ == kCorsModeUnspecified
+              : cors_mode_ == kCorsModeAnonymous);
 }
 
 void WebMediaPlayerImpl::UpdateAudioExport() {
@@ -2397,9 +2402,9 @@ void WebMediaPlayerImpl::UpdateAudioExport() {
   } else {
     audio_export_timer_.Stop();
     export_authorized_ = false;
-    cc::GetAudioExport()(standalone ? 0 : bridge_->GetSurfaceLayer()->id(),
-                         player_id_, standalone ? direct_request_ : -1, {}, 0,
-                         true);
+    cc::GetAudioExport()(
+        standalone ? 0 : bridge_->GetSurfaceLayer()->id(), player_id_,
+        segment_layer_ ? media::kSegmentVideo : direct_request_, {}, 0, true);
   }
 }
 
@@ -2422,10 +2427,10 @@ void WebMediaPlayerImpl::DrainAudioExport() {
   int64_t captured_us;
   auto samples = audio_source_provider_->TakeExportAudio(captured_us);
   const bool standalone = client_->IsAudioElement();
-  const bool authorized =
-      cc::GetAudioExport()(standalone ? 0 : bridge_->GetSurfaceLayer()->id(),
-                           player_id_, standalone ? direct_request_ : -1,
-                           std::move(samples), captured_us, false);
+  const bool authorized = cc::GetAudioExport()(
+      standalone ? 0 : bridge_->GetSurfaceLayer()->id(), player_id_,
+      segment_layer_ ? media::kSegmentVideo : direct_request_,
+      std::move(samples), captured_us, false);
   if (authorized != export_authorized_) {
     export_authorized_ = authorized;
     audio_source_provider_->SetExportGain(authorized ? export_gain_ : 0);

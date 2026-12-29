@@ -902,9 +902,10 @@ bool MediaPlayers::Standalone(int player, int request, bool stop) {
   return current.audio_request == request;
 }
 
-bool MediaPlayers::Allows(Video video, bool pcm) {
+bool MediaPlayers::Allows(Video video, bool pcm, bool bind) {
   if (overflow_ || players_.size() != 1 || !players_.begin()->second.video ||
       video.layer <= 0 || video.player < 0 ||
+      (video.request < 0 && video.request != mojom::kSegmentVideo) ||
       players_.begin()->first != video.player) {
     return false;
   }
@@ -913,7 +914,7 @@ bool MediaPlayers::Allows(Video video, bool pcm) {
     return false;
   }
   // PCM cannot establish or move the layer binding.
-  if (!player.bound.layer && !pcm) {
+  if (!player.bound.layer && !pcm && bind) {
     player.bound = video;
   }
   return player.bound == video && (!pcm || (player.audio && player.playing));
@@ -961,7 +962,8 @@ std::shared_ptr<Frame> ParseCapture(int source,
   auto state = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC, 12);
   if (!state || !ValidCapture(*state, json.size()) || video.layer < 0 ||
       video.layer == INT_MAX ||
-      (video.request < -1 && video.request != mojom::kSegmentVideo) ||
+      (video.layer && video.request < 0 &&
+       video.request != mojom::kSegmentVideo) ||
       (!video.layer && video.request != -1) ||
       (video.layer ? video.player < 0 : video.player != -1)) {
     return nullptr;

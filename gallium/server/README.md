@@ -113,9 +113,17 @@ baseline. The worker rechecks the current publication before writing and the
 connection and audio epoch before PCM. Already handed-off bytes cannot be
 recalled.
 
-For cross-origin video the browser also requires its own successful CORS
-receipt for the original request in this frame and page. It pins the load to
-one player and checks the whole draw at native resolution against the viewport,
+Both direct paths require a browser receipt for the original `video` GET
+in this frame and page. Same-origin `<video>` without `crossorigin` uses
+Chromium's normal `no-cors`/`include` request and a Basic `video/webm`
+response; this is not anonymous. Cross-origin still requires anonymous CORS.
+Only a completed network 200 or full 206 of at most 4 MiB qualifies. The
+player watches its selected MultiBuffer load from byte zero through EOF;
+the native request ID must join the browser receipt. Only a controller render
+can bind that receipt to a player and layer. Layered PCM must match the same
+request, including on probes. A duplicate ID or lost ledger vetoes pending
+worker output and schedules a fresh redacted baseline. The browser checks
+the whole draw at native resolution against the viewport,
 clip and later paint. The native player attests the single source, decode and
 output, **not** page JS. A compromised renderer is outside this model. No
 second range, cache reuse, SW substitution, redirect or opaque media qualifies.
