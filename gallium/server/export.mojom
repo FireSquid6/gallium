@@ -12,6 +12,18 @@ import "mojo/public/mojom/base/unguessable_token.mojom";
 // DisplayDraw.request tags for inline renditions, never network grants.
 const int32 kCanvasDraw = -2;
 const int32 kAnimationDraw = -3;
+const int32 kBitmapGlyphDraw = -4;
+const int64 kBitmapGlyphVersion = 1;
+
+// Single selected CBDT PNG, in shaped text coordinates. Never sent to peers.
+struct BitmapGlyphMetrics {
+  float origin_x;
+  float baseline;
+  float bearing_x;
+  float bearing_y;
+  float size;
+  float ppem;
+};
 
 // Browser-only join against the exact op in the ordered root capture.
 struct DisplayDraw {
@@ -26,6 +38,7 @@ struct DisplayDraw {
   int32 w;
   int32 h;
   bool webp;
+  BitmapGlyphMetrics? glyph;
 };
 
 struct PaintStamp {

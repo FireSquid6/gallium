@@ -55,7 +55,9 @@
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/bindings/shared_remote.h"
 #include "third_party/skia/include/codec/SkPngRustDecoder.h"
+#include "third_party/skia/include/core/SkBitmap.h"
 #include "third_party/skia/include/core/SkBlurTypes.h"
+#include "third_party/skia/include/core/SkCanvas.h"
 #include "third_party/skia/include/core/SkColorFilter.h"
 #include "third_party/skia/include/core/SkFont.h"
 #include "third_party/skia/include/core/SkFourByteTag.h"
@@ -78,6 +80,52 @@
 #include "third_party/skia/src/core/SkTextBlobPriv.h"  // nogncheck
 
 namespace gallium {
+std::optional<SkRect> BitmapGlyphDestination(
+    const mojom::BitmapGlyphMetrics& metrics,
+    int width,
+    int height) {
+  if (width <= 0 || height <= 0 || width > 1024 || height > 1024 ||
+      static_cast<size_t>(width) * height > kMaxImageBytes / 4 ||
+      !(metrics.size > 0 && metrics.size <= metrics.ppem &&
+        metrics.ppem <= 255)) {
+    return std::nullopt;
+  }
+  const float scale = metrics.size / metrics.ppem;
+  auto dst = SkRect::MakeXYWH(metrics.origin_x + scale * metrics.bearing_x,
+                              metrics.baseline - scale * metrics.bearing_y,
+                              scale * width, scale * height);
+  if (!dst.isFinite() || dst.isEmpty() ||
+      !SkRect::MakeWH(kMaxViewportDimension, kMaxViewportDimension)
+           .contains(dst)) {
+    return std::nullopt;
+  }
+  return dst;
+}
+
+std::vector<uint8_t> SampleBitmapGlyph(const SkPixmap& pixels, SkRect dst) {
+  // Translating to a tight tile changes Skia's inverse matrix rounding. Keep
+  // the device origin, but paint only this glyph, never the page or layer.
+  const auto box = dst.roundOut();
+  SkBitmap scratch;
+  auto image = SkImages::RasterFromPixmapCopy(pixels);
+  if (!image || !scratch.tryAllocPixels(
+                    SkImageInfo::MakeN32Premul(box.right(), box.bottom()))) {
+    return {};
+  }
+  SkCanvas canvas(scratch);
+  canvas.clipIRect(box);
+  canvas.clear(SK_ColorTRANSPARENT);
+  canvas.drawImageRect(image, SkRect::Make(image->dimensions()), dst,
+                       SkSamplingOptions(SkFilterMode::kLinear), nullptr,
+                       SkCanvas::kStrict_SrcRectConstraint);
+  const auto target = pixels.info().makeDimensions(box.size());
+  std::vector<uint8_t> rgba(target.computeMinByteSize());
+  if (!scratch.readPixels(target, rgba.data(), target.minRowBytes(), box.x(),
+                          box.y())) {
+    return {};
+  }
+  return rgba;
+}
 
 bool FlatRoot(const cc::ScrollNode& outer,
               size_t scroll_nodes,
@@ -829,12 +877,15 @@ class Encoder {
         dst.round().size() != crop.size()) {
       return false;
     }
-    draws_.push_back(
-        mojom::DisplayDraw::New(op_count_ + ops_.size(), purpose, 0, version,
-                                source.width(), source.height(), crop.x(),
-                                crop.y(), crop.width(), crop.height(), false));
-    return ImageAsset(source.makeDimensions(crop.size()), dst, pixels, "image",
-                      0, 0, crop.width(), crop.height(), 1, 0, true, false);
+    const auto index = op_count_ + ops_.size();
+    if (!ImageAsset(source.makeDimensions(crop.size()), dst, pixels, "image", 0,
+                    0, crop.width(), crop.height(), 1, 0, true, false)) {
+      return false;
+    }
+    draws_.push_back(mojom::DisplayDraw::New(
+        index, purpose, 0, version, source.width(), source.height(), crop.x(),
+        crop.y(), crop.width(), crop.height(), false, nullptr));
+    return true;
   }
 
   // Only the identity test picture calls this. A consumer must bind the fresh
@@ -998,7 +1049,7 @@ class Encoder {
     draws_.push_back(mojom::DisplayDraw::New(
         index, witness->request, witness->bytes, witness->frame.content_id(),
         image.width(), image.height(), crop.x(), crop.y(), crop.width(),
-        crop.height(), webp));
+        crop.height(), webp, nullptr));
     return true;
   }
 
@@ -1123,7 +1174,7 @@ class Encoder {
       draws_.push_back(mojom::DisplayDraw::New(
           op_count_ + ops_.size(), -1, 0, key.content_id(), image.width(),
           image.height(), crop.x(), crop.y(), crop.width(), crop.height(),
-          false));
+          false, nullptr));
       return PackRendition(subset, target, filter, dst, alpha);
     }
     if (alpha != 1 || image.HasGainmapInfo() ||
@@ -1321,9 +1372,10 @@ class Encoder {
     constexpr auto kCblc = SkSetFourByteTag('C', 'B', 'L', 'C');
     constexpr std::array<uint8_t, 8> kSingleStrike = {0, 3, 0, 0, 0, 0, 0, 1};
     std::array<uint8_t, 8> header;
-    if (!face || font.getScaleX() != 1 || font.getSkewX() != 0 ||
-        font.isEmbolden() || !std::isfinite(font.getSize()) ||
-        font.getSize() <= 0 ||
+    if (!isolated_picture_ || layer_depth_ || mask_depth_ ||
+        draws_.size() >= 32 || !face || font.getScaleX() != 1 ||
+        font.getSkewX() != 0 || font.isEmbolden() ||
+        !std::isfinite(font.getSize()) || font.getSize() <= 0 ||
         face->getTableData(kCblc, 0, header.size(), header.data()) !=
             header.size() ||
         header != kSingleStrike ||
@@ -1365,31 +1417,52 @@ class Encoder {
     if (size.isEmpty() || size.width() > 1024 || size.height() > 1024) {
       return false;
     }
-    const float scale = font.getSize() / metrics.ppem_y;
-    const auto dst =
-        SkRect::MakeXYWH(origin.x() + scale * metrics.inner_bearing_x,
-                         origin.y() - scale * metrics.inner_bearing_y,
-                         scale * size.width(), scale * size.height());
+    auto placement = mojom::BitmapGlyphMetrics::New(
+        origin.x(), origin.y(), metrics.inner_bearing_x,
+        metrics.inner_bearing_y, font.getSize(), metrics.ppem_y);
+    auto dst = BitmapGlyphDestination(*placement, size.width(), size.height());
+    if (!dst) {
+      return false;
+    }
+    const auto box = dst->roundOut();
     const auto info =
         SkImageInfo::Make(size, kRGBA_8888_SkColorType, kUnpremul_SkAlphaType,
                           SkColorSpace::MakeSRGB());
-    if (!dst.isFinite() || dst.isEmpty() ||
-        info.computeMinByteSize() > 1024 * 1024 - image_bytes_) {
+    // Charge every occurrence, including duplicates and failed decodes.
+    const size_t scratch = 4u * box.right() * box.bottom();
+    const size_t cost = info.computeMinByteSize();
+    if (box.width() > size.width() || box.height() > size.height() ||
+        scratch > 32 * 1024 * 1024 - glyph_scratch_bytes_ ||
+        cost > kMaxImageBytes - image_bytes_) {
       return false;
     }
-    image_bytes_ += info.computeMinByteSize();
+    glyph_scratch_bytes_ += scratch;
+    image_bytes_ += cost;
     std::vector<uint8_t> pixels(info.computeMinByteSize());
     SkCodec::Options options;
     options.fMaxDecodeMemory = 1024 * 1024;
-    return codec->getPixels(info, pixels.data(), info.minRowBytes(),
-                            &options) == SkCodec::kSuccess &&
-           ImageAsset(info, dst, pixels, "image");
+    if (codec->getPixels(info, pixels.data(), info.minRowBytes(), &options) !=
+        SkCodec::kSuccess) {
+      return false;
+    }
+    // Replay treats the decoded sRGB bytes as untagged RGBA.
+    auto rgba = SampleBitmapGlyph(SkPixmap(info.makeColorSpace(nullptr),
+                                           pixels.data(), info.minRowBytes()),
+                                  *dst);
+    if (rgba.empty() ||
+        !InlineDraw(mojom::kBitmapGlyphDraw, mojom::kBitmapGlyphVersion, info,
+                    SkIRect::MakeSize(box.size()), SkRect::Make(box), rgba)) {
+      return false;
+    }
+    draws_.back()->glyph = std::move(placement);
+    return true;
   }
 
   bool Glyph(const SkFont& font,
              SkGlyphID glyph,
              SkPoint origin,
-             SkColor color) {
+             SkColor color,
+             bool allow_bitmap) {
     auto outline = outlines_.find(glyph);
     if (outline != outlines_.end()) {
       verbs_ += outline->second.verbs;
@@ -1400,7 +1473,7 @@ class Encoder {
       auto path = font.getPath(glyph);
       if (!path) {
         const float alpha = SkColor4f::FromColor(color).fA;
-        if (alpha == 1 && BitmapGlyph(font, glyph, origin)) {
+        if (allow_bitmap && alpha == 1 && BitmapGlyph(font, glyph, origin)) {
           return true;
         }
         const auto bounds = font.getBounds(glyph, nullptr);
@@ -1490,7 +1563,8 @@ class Encoder {
             continue;
           }
         }
-        if (!Glyph(run.font(), ids[index], origin, color)) {
+        if (!Glyph(run.font(), ids[index], origin, color,
+                   !text.flags.getLooper())) {
           return false;
         }
       }
@@ -2111,6 +2185,7 @@ class Encoder {
   size_t glyphs_ = 0;
   size_t images_ = 0;
   size_t image_bytes_ = 0;
+  size_t glyph_scratch_bytes_ = 0;
   size_t static_draw_bytes_ = 0;
   size_t static_body_bytes_ = 0;
   size_t glyph_png_bytes_ = 0;

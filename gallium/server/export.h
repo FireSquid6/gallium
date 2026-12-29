@@ -9,13 +9,16 @@
 #include <cstdlib>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "gallium/protocol/scroll.h"
 #include "gallium/server/export.mojom-forward.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
+#include "third_party/skia/include/core/SkRect.h"
 #include "ui/gfx/geometry/rect.h"
 
 class SkRRect;
+class SkPixmap;
 
 namespace cc {
 class DisplayItemList;
@@ -26,6 +29,12 @@ class TransformTree;
 
 namespace gallium {
 void StartExport(mojo::PendingRemote<mojom::PageExport> remote);
+
+std::optional<SkRect> BitmapGlyphDestination(
+    const mojom::BitmapGlyphMetrics& metrics,
+    int width,
+    int height);
+std::vector<uint8_t> SampleBitmapGlyph(const SkPixmap& pixels, SkRect dst);
 
 // Full-image reduction only, less than 2:1 on both axes. Preserve the
 // aspect ratio to within half a destination pixel on the shorter axis.

@@ -951,6 +951,64 @@ TEST(ExportTest, SiblingRunsCannotReenterAnEarlierGroup) {
   EXPECT_EQ(runs.Visit(3), Step::kReentry);
 }
 
+TEST(ExportTest, BitmapGlyphMatchesFractionalStrictReplay) {
+  const auto info = SkImageInfo::Make(136, 128, kRGBA_8888_SkColorType,
+                                      kUnpremul_SkAlphaType);
+  std::vector<uint8_t> bytes(info.computeMinByteSize());
+  unsigned seed = 42;
+  for (auto& byte : bytes) {
+    seed = 1664525 * seed + 1013904223;
+    byte = seed >> 24;
+  }
+  SkPixmap source(info, bytes.data(), info.minRowBytes());
+  auto image = SkImages::RasterFromPixmapCopy(source);
+  for (float x : {29.359375f, 56.f, 116.f}) {
+    for (int shift : {0, 2}) {
+      const float baseline = (x < 50 ? 82 : 181) + shift;
+      const float size = x < 50 ? 24 : 48;
+      auto metrics =
+          mojom::BitmapGlyphMetrics::New(x, baseline, 0, 101, size, 109);
+      auto dst = BitmapGlyphDestination(*metrics, 136, 128);
+      ASSERT_TRUE(dst);
+      const float scale = size / 109;
+      auto original =
+          SkRect::MakeXYWH(x, baseline - scale * 101, scale * 136, scale * 128);
+      EXPECT_EQ(*dst, original);
+      const auto box = dst->roundOut();
+      auto rgba = SampleBitmapGlyph(source, *dst);
+      auto target = info.makeDimensions(box.size());
+      ASSERT_EQ(rgba.size(), target.computeMinByteSize());
+      for (size_t i = 0; i < rgba.size(); i += 4) {
+        if (!rgba[i + 3]) {
+          ASSERT_EQ(rgba[i] | rgba[i + 1] | rgba[i + 2], 0);
+        }
+      }
+      auto result = SkImages::RasterFromPixmapCopy(
+          SkPixmap(target, rgba.data(), target.minRowBytes()));
+      for (SkColor background : {0u, 0xff000000u, 0xffffffffu, 0x80173953u}) {
+        SkBitmap direct, packed;
+        direct.allocN32Pixels(200, 200);
+        packed.allocN32Pixels(200, 200);
+        direct.eraseColor(background);
+        packed.eraseColor(background);
+        SkCanvas(direct).drawImageRect(
+            image, SkRect::Make(image->dimensions()), original,
+            SkSamplingOptions(SkFilterMode::kLinear), nullptr,
+            SkCanvas::kStrict_SrcRectConstraint);
+        SkCanvas(packed).drawImageRect(
+            result, SkRect::Make(box),
+            SkSamplingOptions(SkFilterMode::kNearest), nullptr);
+        for (int row = 0; row < 200; ++row) {
+          for (int col = 0; col < 200; ++col) {
+            ASSERT_EQ(*direct.getAddr32(col, row), *packed.getAddr32(col, row))
+                << x << "," << baseline << " at " << col << "," << row;
+          }
+        }
+      }
+    }
+  }
+}
+
 void ExpectEqualPixels(const SkBitmap& actual, const SkBitmap& reference) {
   for (int y = 0; y < 96; ++y) {
     for (int x = 0; x < 96; ++x) {

@@ -524,6 +524,7 @@ struct Coverage {
   int rectangles = 0;
   bool translucent = false;
   bool inline_draw = false;
+  bool bitmap_glyph = false;
 };
 
 bool Visible(const Dict& state, uint32_t index, Coverage* coverage = nullptr) {
@@ -618,6 +619,9 @@ bool Visible(const Dict& state, uint32_t index, Coverage* coverage = nullptr) {
           current.clip.Intersect(bounds);
         } else if (selected) {
           if (coverage) {
+            if (coverage->bitmap_glyph && !current.offset.IsZero()) {
+              return false;
+            }
             coverage->origin = bounds.origin();
             bounds.Intersect(current.clip);
             if (bounds.IsEmpty()) {
@@ -739,7 +743,11 @@ bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
       const auto hash = op[5].GetString();
       const auto& asset = *assets->FindList(hash);
       if (asset[0] != "static" && op.size() == 6) {
-        // Glyphs and video retain their own checks. They may share an ID.
+        // Only ParseCapture's selected final video draw can omit a stamp.
+        if (!video.layer || id.GetInt() != video.layer + 1 ||
+            &item != &layer.FindList("ops")->back()) {
+          return false;
+        }
         retained.insert(hash);
         continue;
       }
@@ -748,7 +756,21 @@ bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
       }
       const auto& draw = *draws[next++];
       const bool readable = draw.request == -1 && draw.bytes == 0 && !draw.webp;
-      const bool inline_draw = draw.request == mojom::kCanvasDraw ||
+      const bool glyph = draw.request == mojom::kBitmapGlyphDraw;
+      if (glyph != !!draw.glyph) {
+        return false;
+      }
+      if (glyph) {
+        auto dst = BitmapGlyphDestination(*draw.glyph, draw.width, draw.height);
+        if (!dst || draw.version != mojom::kBitmapGlyphVersion || draw.x ||
+            draw.y || op[1].GetDouble() != dst->roundOut().x() ||
+            op[2].GetDouble() != dst->roundOut().y() ||
+            draw.w != dst->roundOut().width() ||
+            draw.h != dst->roundOut().height()) {
+          return false;
+        }
+      }
+      const bool inline_draw = glyph || draw.request == mojom::kCanvasDraw ||
                                draw.request == mojom::kAnimationDraw;
       if (inline_draw) {
         if (asset[0] != "image" || draw.bytes || draw.webp ||
@@ -784,6 +806,7 @@ bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
       Coverage coverage;
       if (inline_draw) {
         coverage.inline_draw = true;
+        coverage.bitmap_glyph = glyph;
         removed.insert(hash);
         if (standalone && Visible(state, index, &coverage)) {
           auto result = MaskedAsset(*assets, asset, coverage);
