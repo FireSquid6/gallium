@@ -37,6 +37,7 @@ class AudioPlayback final : public media::AudioRendererSink::RenderCallback {
   size_t peak_frames_ GUARDED_BY(lock_) = 0;
   size_t drops_ = 0;
   int layer_ = 0;
+  int player_ = -1;
   base::TimeDelta offset_ = base::TimeDelta::Max();
   base::OneShotTimer idle_;
   std::unique_ptr<audio::OutputDevice> device_;

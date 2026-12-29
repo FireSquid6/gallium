@@ -187,14 +187,33 @@ TEST(BrowserTest, AudioRequiresCurrentControllerAndIncreasingClock) {
   rejected(packet);
   stream.Apply(State("1"));
   EXPECT_TRUE(std::get<AudioPacket>(stream.Apply(packet)).pcm.empty());
+  rejected(
+      R"({"kind":"audio","view":1,"claim":13,"player":-1,"ticks":10,"pcm":""})");
+  rejected(
+      R"({"kind":"audio","view":1,"claim":13,"layer":7,"player":0,"ticks":10,"pcm":""})");
   rejected(packet);
   rejected(
       R"({"kind":"audio","view":1,"claim":13,"layer":7,"ticks":10,"pcm":"AA=="})");
   rejected(
       R"({"kind":"audio","view":1,"claim":14,"layer":7,"ticks":10,"pcm":""})");
+  auto standalone = stream.Apply(
+      R"({"kind":"audio","view":1,"claim":13,"player":0,"ticks":10,"pcm":"AAAAAA=="})");
+  EXPECT_EQ(std::get<AudioPacket>(standalone).player, 0);
   stream.Apply(State("2"));
   rejected(
-      R"({"kind":"audio","view":1,"claim":13,"layer":7,"ticks":10,"pcm":""})");
+      R"({"kind":"audio","view":1,"claim":13,"layer":7,"ticks":11,"pcm":""})");
+  rejected(
+      R"({"kind":"audio","view":1,"claim":13,"player":0,"ticks":11,"pcm":""})");
+}
+
+TEST(BrowserTest, StandaloneGrantNeedsNoVideoOrImage) {
+  BrowserStream stream;
+  stream.Apply(State("1"));
+  auto result = std::get<PageResult>(
+      stream.Apply(base::StrCat({R"({"audioPlayer":0,)", kFirst.substr(1)})));
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->audio_player, 0);
+  EXPECT_EQ(result->video_layer, 0);
 }
 
 TEST(BrowserTest, StateMustPrecedeRenderAndTabSwitchDropsBaseline) {

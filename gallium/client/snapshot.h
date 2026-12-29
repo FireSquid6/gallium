@@ -48,6 +48,7 @@ struct Page {
   bool missing_content;
   bool pending_images;
   int video_layer = 0;
+  int audio_player = -1;
   std::optional<ScrollGrant> scroll = std::nullopt;
   // Optional immutable backing shared with the worker and viewport subsets.
   SkBitmap strip = {};

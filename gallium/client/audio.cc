@@ -23,7 +23,8 @@ AudioPlayback::AudioPlayback() = default;
 AudioPlayback::~AudioPlayback() = default;
 
 void AudioPlayback::Push(const AudioPacket& packet) {
-  if (layer_ != packet.layer || packet.pcm.empty()) {
+  if (layer_ != packet.layer || player_ != packet.player ||
+      packet.pcm.empty()) {
     Stop();
   }
   if (packet.pcm.empty()) {
@@ -39,6 +40,7 @@ void AudioPlayback::Push(const AudioPacket& packet) {
   }
   if (!device_) {
     layer_ = packet.layer;
+    player_ = packet.player;
     mojo::PendingRemote<media::mojom::AudioStreamFactory> factory;
     content::GetAudioService().BindStreamFactory(factory.InitWithNewPipeAndPassReceiver());
     media::AudioParameters params(media::AudioParameters::AUDIO_PCM_LOW_LATENCY,
@@ -66,11 +68,12 @@ void AudioPlayback::Stop() {
   device_.reset();
   offset_ = base::TimeDelta::Max();
   base::AutoLock lock(lock_);
-  if (layer_) {
+  if (layer_ || player_ >= 0) {
     LOG(INFO) << "gallium audio frames=" << rendered_ << " underrun=" << underrun_
               << " peak_ms=" << peak_frames_ / 48 << " drops=" << drops_;
   }
   layer_ = 0;
+  player_ = -1;
   drops_ = peak_frames_ = rendered_ = underrun_ = 0;
   primed_ = false;
   fifo_.Clear();

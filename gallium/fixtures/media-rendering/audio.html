@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Standalone audio</title>
+<link rel="icon" href="data:,">
+<style>
+  body { margin: 32px; font: bold 20px sans-serif; }
+  button { width: 96px; height: 36px; }
+</style>
+<audio preload="auto" loop></audio>
+<button>Play</button> <button>Pause</button> <button>Seek 3 s</button> <button>Stop</button> <button>Mute</button> <button>Second</button>
+<p><output>Loading</output></p>
+<script>
+  const audio = document.querySelector('audio');
+  const [play, pause, seek, stop, mute, second] = document.querySelectorAll('button');
+  for (const event of ['loadeddata', 'playing', 'pause', 'seeked', 'emptied', 'error', 'volumechange']) {
+    audio.addEventListener(event, () => {
+      document.title = document.querySelector('output').value =
+        `${event} at ${audio.currentTime.toFixed(2)} s`;
+    });
+  }
+  play.onclick = () => audio.play();
+  pause.onclick = () => audio.pause();
+  seek.onclick = () => { audio.currentTime = 3; };
+  stop.onclick = () => { audio.removeAttribute('src'); audio.load(); };
+  mute.onclick = () => { audio.muted = !audio.muted; };
+  const params = new URLSearchParams(location.search);
+  const test = params.get('direct') || 'ok';
+  if (params.has('once')) {
+    audio.loop = false;
+    audio.onended = () => { document.title = 'ended'; };
+  }
+  second.onclick = () => {
+    const other = document.createElement('audio');
+    other.crossOrigin = 'anonymous';
+    other.src = new URL('other.webm', source).href;
+    other.onplaying = () => { document.title = 'second playing'; };
+    other.onended = () => { document.title = 'second ended'; };
+    document.body.append(other);
+    other.play();
+  };
+  const source = new URL(`audio/${test}.webm`, location.href);
+  source.hostname = 'localhost';
+  if (test !== 'absent') audio.crossOrigin = test === 'credentials' ? 'use-credentials' : 'anonymous';
+  audio.src = source.href;
+</script>
+</html>

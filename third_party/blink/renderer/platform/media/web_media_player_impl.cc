@@ -2330,16 +2330,25 @@ bool WebMediaPlayerImpl::CanExportMedia() {
     return false;
   }
   const auto& source = demuxer_manager_->LoadedUrl();
-  if (client_->IsAudioElement() ||
-      frame_scheduler_->GetFrameType() !=
+  if (frame_scheduler_->GetFrameType() !=
           FrameScheduler::FrameType::kMainFrame ||
       frame_scheduler_->IsInEmbeddedFrameTree() || IsStreaming() ||
       is_encrypted_ || cdm_config_ || cdm_context_ref_ ||
-      pending_cdm_context_ref_ || set_cdm_result_ || !HasVideo() ||
-      !config.IsValidConfig() || config.is_encrypted() ||
-      config.codec() != media::VideoCodec::kVP8 ||
-      config.video_transformation() != media::kNoTransformation ||
-      config.color_space_info().IsHDR()) {
+      pending_cdm_context_ref_ || set_cdm_result_) {
+    return false;
+  }
+  if (client_->IsAudioElement()) {
+    if (HasVideo() || !HasAudio() || load_type_ != kLoadTypeURL ||
+        !source.SchemeIs(url::kHttpsScheme) || direct_request_ < 0 ||
+        cors_mode_ != kCorsModeAnonymous ||
+        security_origin_->ToUrlOrigin().IsSameOriginWith(source) ||
+        renderer_type_ != media::RendererType::kRendererImpl) {
+      return false;
+    }
+  } else if (!HasVideo() || !config.IsValidConfig() || config.is_encrypted() ||
+             config.codec() != media::VideoCodec::kVP8 ||
+             config.video_transformation() != media::kNoTransformation ||
+             config.color_space_info().IsHDR()) {
     return false;
   }
   if (load_type_ == kLoadTypeMediaSource) {
@@ -2366,10 +2375,14 @@ void WebMediaPlayerImpl::UpdateAudioExport() {
   if (!cc::GetAudioExport()) {
     return;
   }
-  const bool playing = video_export_ == VideoExport::kClear &&
-                       clear_audio_decoder_ && exported_frame_id_ && !paused_ &&
-                       !seeking_ && !ended_ && playback_rate_ == 1 &&
-                       !IsPageHidden() && !IsFrameHidden() && !is_flinging_;
+  const bool standalone = client_->IsAudioElement();
+  const bool playing =
+      video_export_ != VideoExport::kRevoked && clear_audio_decoder_ &&
+      !paused_ && !seeking_ && !ended_ && playback_rate_ == 1 &&
+      !IsPageHidden() && !IsFrameHidden() && !is_flinging_ &&
+      (standalone ? direct_request_ >= 0 && pipeline_controller_->IsStable() &&
+                        CanExportMedia()
+                  : video_export_ == VideoExport::kClear && exported_frame_id_);
   const double gain = playing ? volume_ * volume_multiplier_ : 0;
   if (gain == export_gain_) {
     return;
@@ -2384,7 +2397,8 @@ void WebMediaPlayerImpl::UpdateAudioExport() {
   } else {
     audio_export_timer_.Stop();
     export_authorized_ = false;
-    cc::GetAudioExport()(bridge_->GetSurfaceLayer()->id(), player_id_, {}, 0,
+    cc::GetAudioExport()(standalone ? 0 : bridge_->GetSurfaceLayer()->id(),
+                         player_id_, standalone ? direct_request_ : -1, {}, 0,
                          true);
   }
 }
@@ -2407,8 +2421,10 @@ void WebMediaPlayerImpl::DrainAudioExport() {
   }
   int64_t captured_us;
   auto samples = audio_source_provider_->TakeExportAudio(captured_us);
+  const bool standalone = client_->IsAudioElement();
   const bool authorized =
-      cc::GetAudioExport()(bridge_->GetSurfaceLayer()->id(), player_id_,
+      cc::GetAudioExport()(standalone ? 0 : bridge_->GetSurfaceLayer()->id(),
+                           player_id_, standalone ? direct_request_ : -1,
                            std::move(samples), captured_us, false);
   if (authorized != export_authorized_) {
     export_authorized_ = authorized;
@@ -2483,6 +2499,10 @@ bool WebMediaPlayerImpl::CurrentSegmentFrame(const media::VideoFrame& frame) {
 
 void WebMediaPlayerImpl::UpdateVideoExport() {
   DCHECK(main_task_runner_->BelongsToCurrentThread());
+  if (client_->IsAudioElement()) {
+    UpdateAudioExport();
+    return;
+  }
   if (direct_request_ == kPendingDirectLoad ||
       video_export_ != VideoExport::kClear || !cc::GetLayerTreeExport() ||
       !bridge_ || !bridge_->GetSurfaceLayer()) {

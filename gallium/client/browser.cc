@@ -231,16 +231,17 @@ Update BrowserStream::Decode(std::string_view json, WheelStamp started) {
     const auto* pcm = root->FindString("pcm");
     const auto ticks = root->FindDouble("ticks").value_or(0);
     const int layer = root->FindInt("layer").value_or(0);
+    const int player = root->FindInt("player").value_or(-1);
     std::string decoded;
     if (root->size() != 6 || view != view_ || !claim_ ||
-        root->FindInt("claim") != claim_ || layer <= 0 ||
+        root->FindInt("claim") != claim_ || (layer <= 0 && player < 0) ||
         ticks <= audio_ticks_ || ticks > 9007199254740991.0 ||
         ticks != static_cast<int64_t>(ticks) || !pcm || pcm->size() > 25600 ||
         !base::Base64Decode(*pcm, &decoded) || decoded.size() % 4) {
       return invalid;
     }
     audio_ticks_ = static_cast<int64_t>(ticks);
-    return AudioPacket{layer, audio_ticks_, std::move(decoded)};
+    return AudioPacket{layer, audio_ticks_, std::move(decoded), player};
   }
   if (kind && *kind == "images") {
     auto images = ImageChunks::Parse(json);

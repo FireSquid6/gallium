@@ -842,6 +842,7 @@ struct RenderStream::State {
   int generation = 0;
   std::map<std::string, std::string> hashes;
   int video_layer = 0;
+  int audio_player = -1;
   int width = 0;
   int height = 0;
   std::vector<int> order;
@@ -994,7 +995,9 @@ PageResult RenderStream::ApplyParsed(base::DictValue root,
   auto* layers = root.FindList("layers");
   const auto* assets = root.FindDict("assets");
   const int video = root.FindInt("video").value_or(0);
-  if (root.contains("video") && (video <= 0 || video == INT_MAX)) {
+  const int player = root.FindInt("audioPlayer").value_or(-1);
+  if ((root.contains("video") && (video <= 0 || video == INT_MAX)) ||
+      (root.contains("audioPlayer") && (player < 0 || video))) {
     return invalid;
   }
   const auto* record = root.FindDict("scroll");
@@ -1004,7 +1007,7 @@ PageResult RenderStream::ApplyParsed(base::DictValue root,
   }
   if (base_id < 0 || base_id >= commit || (!base_id && !order) || !layers ||
       !assets || assets->size() > kMaxAssets || !valid_size ||
-      root.size() != 6u + !!order + !!video + !!grant) {
+      root.size() != 6u + !!order + !!video + (player >= 0) + !!grant) {
     return invalid;
   }
   // Valid paint strings contain no colons. Count the original members before
@@ -1060,6 +1063,7 @@ PageResult RenderStream::ApplyParsed(base::DictValue root,
   }
   state->scroll = grant;
   state->video_layer = video;
+  state->audio_player = player;
   if (!state->Update(order, *layers) ||
       (video && !state->layers.contains(video + 1))) {
     return invalid;
@@ -1205,6 +1209,7 @@ PageResult RenderStream::Raster(std::unique_ptr<State> state,
               replay.missing_content,
               replay.pending_images,
               state_->video_layer,
+              state_->audio_player,
               state_->scroll,
               state_->strip,
               0,

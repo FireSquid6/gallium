@@ -661,28 +661,53 @@ MediaPlayers::MediaPlayers() = default;
 MediaPlayers::~MediaPlayers() = default;
 
 void MediaPlayers::Metadata(int player, bool video, bool audio) {
-  if (!video) {
+  if (!video && !audio) {
     players_.erase(player);
   } else if (players_.size() >= 16 && !players_.contains(player)) {
     overflow_ = true;
   } else {
-    players_[player].audio = audio;
+    auto& current = players_[player];
+    if (current.video != video) {
+      current.playing = false;
+    }
+    current.video = video;
+    current.audio = audio;
   }
 }
 
-void MediaPlayers::Playing(int player, bool playing) {
+void MediaPlayers::Playing(int player, bool playing, bool video) {
   auto found = players_.find(player);
   if (found != players_.end()) {
-    found->second.playing = playing;
+    found->second.playing = playing && found->second.video == video;
   }
+}
+
+bool MediaPlayers::Standalone(int player, int request, bool stop) {
+  if (overflow_ || player < 0 || request < 0 || players_.size() != 1 ||
+      players_.begin()->first != player) {
+    return false;
+  }
+  auto& current = players_.begin()->second;
+  if (current.video || !current.audio || current.bound.layer ||
+      (!stop && !current.playing)) {
+    return false;
+  }
+  if (!stop && current.audio_request < 0) {
+    current.audio_request = request;
+  }
+  return current.audio_request == request;
 }
 
 bool MediaPlayers::Allows(Video video, bool pcm) {
-  if (overflow_ || players_.size() != 1 || video.layer <= 0 ||
-      video.player < 0 || players_.begin()->first != video.player) {
+  if (overflow_ || players_.size() != 1 || !players_.begin()->second.video ||
+      video.layer <= 0 || video.player < 0 ||
+      players_.begin()->first != video.player) {
     return false;
   }
   auto& player = players_.begin()->second;
+  if (player.audio_request >= 0) {
+    return false;
+  }
   // PCM cannot establish or move the layer binding.
   if (!player.bound.layer && !pcm) {
     player.bound = video;

@@ -36,7 +36,10 @@ std::shared_ptr<SegmentReceipts::Pin> BindSegmentReceipts(
     int player,
     int layer,
     base::OnceClosure revoked);
-bool ApprovedVideoLoad(content::RenderFrameHost& host, int request, int player);
+bool ApprovedMediaLoad(content::RenderFrameHost& host,
+                       int request,
+                       int player,
+                       bool audio);
 bool ApprovedImageLoad(content::RenderFrameHost& host,
                        int request,
                        int bytes,

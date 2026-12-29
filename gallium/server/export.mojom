@@ -60,6 +60,6 @@ interface PageExport {
                 mojo_base.mojom.UnguessableToken document,
                 mojo_base.mojom.UnguessableToken attachment,
                 int32 player, int32 layer, bool start) => (bool approved);
-  Audio(int32 layer, int32 player, int32 claim, int64 ticks_us, array<int16> samples,
+  Audio(int32 layer, int32 player, int32 standalone_request, int32 claim, int64 ticks_us, array<int16> samples,
         bool stop) => (int32 current_claim);
 };

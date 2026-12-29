@@ -47,7 +47,7 @@ whitespace. At most 128 names; the complete list fits in one frame.
 
 | Request (tab-separated fields) | Reply |
 | --- | --- |
-| `hello`, `gallium/14`, build ID | `ready`, `gallium/14`, same ID; or `incompatible` then close |
+| `hello`, `gallium/15`, build ID | `ready`, `gallium/15`, same ID; or `incompatible` then close |
 | `list` | `names` followed by zero or more name fields |
 | `create`, name | `created`, `exists` or `full` |
 | `select`, name | `selected`, reconnect ID; or `missing` or `full` |
@@ -249,7 +249,10 @@ connection.
   Four outstanding packets plus one reserved stop slot, independent of
   image credit. Under pressure drop PCM rather than enqueue more. Speaker
   output requires the current claim and a matching successfully rasterized
-  layer. Clear it on reset, unsupported output, layer change, loss of control
+  layer for video. For standalone audio the controller's render instead has
+  `audioPlayer:P` (nonnegative player ID, mutually exclusive with `video`),
+  and the packet replaces `layer:L` with `player:P`. This grants no pixels.
+  Clear output on reset, unsupported output, layer/player change, loss of control
   or disconnect. Chromium remains the playback clock; late PCM is not replayed
   to catch up after a stall. The client primes at 50 ms, buffers at most
   150 ms, discards relative delays over 150 ms and idles out after 150 ms.

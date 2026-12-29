@@ -534,6 +534,7 @@ class Picker final : public views::View,
   BrowserState state_;
   AudioPlayback audio_;
   int video_layer_ = 0;
+  int audio_player_ = -1;
   raw_ptr<views::View> work_ = nullptr;
   raw_ptr<views::View> toolbar_ = nullptr;
   raw_ptr<views::View> confirmation_ = nullptr;
@@ -964,6 +965,7 @@ void Picker::Send(std::string_view op, base::DictValue fields) {
       ClearFile();
     }
     video_layer_ = 0;
+    audio_player_ = -1;
     audio_.Stop();
   }
   if (op == "reset") {
@@ -1062,6 +1064,7 @@ void Picker::ClearWork() {
   permission_->SetVisible(false);
   ClearFile();
   video_layer_ = 0;
+  audio_player_ = -1;
   audio_.Stop();
   pending_.clear();
   misses_ = {};
@@ -1112,6 +1115,7 @@ void Picker::ShowState(BrowserState state) {
   }
   if (authority_changed) {
     video_layer_ = 0;
+    audio_player_ = -1;
     audio_.Stop();
     misses_ = {};
     DiscardInput(pending_, changed ? 0 : state.view);
@@ -1323,7 +1327,8 @@ void Picker::Present(Update update) {
     return;
   }
   if (auto* packet = std::get_if<AudioPacket>(&update)) {
-    if (video_layer_ == packet->layer && state_.claim) {
+    if (video_layer_ == packet->layer && audio_player_ == packet->player &&
+        state_.claim && !connection_->ResetPending(state_.view)) {
       audio_.Push(*packet);
     }
     SendFlow(EncodeCommand(state_, "audioAck"));
@@ -1356,13 +1361,14 @@ void Picker::Present(Update update) {
     page_->ClipboardReply(*clipboard);
   } else {
     auto& result = std::get<PageResult>(update);
-    const int video = result.has_value() && !result->missing_content &&
-                              !connection_->ResetPending(state_.view)
-                          ? result->video_layer
-                          : 0;
-    if (video != video_layer_) {
+    const bool current = result.has_value() && !result->missing_content &&
+                         !connection_->ResetPending(state_.view);
+    const int video = current ? result->video_layer : 0;
+    const int player = current ? result->audio_player : -1;
+    if (video != video_layer_ || player != audio_player_) {
       audio_.Stop();
       video_layer_ = video;
+      audio_player_ = player;
     }
     if (result.has_value()) {
       if (result->missing_content) {

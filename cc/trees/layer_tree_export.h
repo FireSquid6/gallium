@@ -68,6 +68,7 @@ using LayerTreeExport = void (*)(LayerTreeImpl&);
 // player enables its tap. A stop ends the current playback epoch.
 using AudioExport = bool (*)(int layer,
                              int player,
+                             int standalone_request,
                              std::vector<int16_t> stereo_48k,
                              int64_t captured_us,
                              bool stop);

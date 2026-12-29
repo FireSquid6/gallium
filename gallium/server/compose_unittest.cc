@@ -1071,6 +1071,30 @@ TEST(MediaExport, DirectClearOnly) {
   EXPECT_TRUE(media::ExportFrameBlocked(metadata));
 }
 
+TEST(MediaExport, StandaloneRequiresSolePlayingAudioPlayer) {
+  MediaPlayers players;
+  players.Metadata(0, false, true);
+  EXPECT_FALSE(players.Standalone(0, 8, false));
+  EXPECT_FALSE(players.Allows({4, 0}, false));
+  players.Playing(0, true, false);
+  EXPECT_FALSE(players.Standalone(0, -1, false));
+  EXPECT_TRUE(players.Standalone(0, 8, false));
+  EXPECT_FALSE(players.Standalone(0, 9, false));
+  EXPECT_FALSE(players.Standalone(1, 8, false));
+  players.Metadata(1, true, true);
+  EXPECT_FALSE(players.Standalone(0, 8, false));
+  EXPECT_FALSE(players.Allows({4, 1}, false));
+  players.Metadata(1, false, false);
+  players.Playing(0, false);
+  EXPECT_TRUE(players.Standalone(0, 8, true));
+  EXPECT_FALSE(players.Standalone(0, 8, false));
+  players.Metadata(0, true, true);
+  EXPECT_FALSE(players.Standalone(0, 8, true));
+  EXPECT_FALSE(players.Allows({4, 0}, false));
+  players.Metadata(0, false, false);
+  EXPECT_FALSE(players.Standalone(0, 8, true));
+}
+
 TEST(MediaExport, CurrentPlayerOnly) {
   MediaPlayers players;
   Video initial{4, 0};

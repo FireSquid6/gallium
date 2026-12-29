@@ -3,9 +3,11 @@ function serveClip(name: string) {
   const clip = Bun.file(`${import.meta.dir}/${name}`);
   return async (request: Request) => {
     if (!await clip.exists()) return new Response(null, { status: 404 });
-    const headers = new Headers({ 'Accept-Ranges': 'bytes', 'Content-Type': 'video/webm' });
     const url = new URL(request.url);
-    const test = url.pathname.match(/^\/direct\/(\w+)\.webm$/)?.[1];
+    const test = url.pathname.match(/^\/(?:direct|audio)\/(\w+)\.webm$/)?.[1];
+    const audio = name === 'audio.webm';
+    const headers = new Headers({ 'Accept-Ranges': 'bytes',
+      'Content-Type': audio && test !== 'mime' ? 'audio/webm' : 'video/webm' });
     if (test) {
       console.log(test, request.headers.get('Origin'), request.headers.get('Range'), clip.size);
       headers.set('Cache-Control', 'no-store');
@@ -13,7 +15,7 @@ function serveClip(name: string) {
         test === 'wrong' ? 'https://invalid.test' : `https://clear.gallium.test:${url.port}`);
       if (test === 'credentials') headers.set('Access-Control-Allow-Credentials', 'true');
       if (test === 'redirect') {
-        headers.set('Location', '/direct/ok.webm');
+        headers.set('Location', audio ? '/audio/ok.webm' : '/direct/ok.webm');
         return new Response(null, { status: 302, headers });
       }
     }
@@ -84,6 +86,8 @@ Bun.serve({
   tls: Bun.env.TEST_TLS ? { key: Bun.file('server.key'), cert: Bun.file('server.pem') } : undefined,
   routes: {
     '/video.html': () => new Response(Bun.file(import.meta.dir + '/video.html')),
+    '/audio.html': () => new Response(Bun.file(import.meta.dir + '/audio.html')),
+    '/audio/:name': serveClip('audio.webm'),
     '/clear.html': () => new Response(Bun.file(import.meta.dir + '/clear.html')),
     '/segments.html': () => new Response(Bun.file(import.meta.dir + '/segments.html')),
     '/segments/:unit': serveUnit,

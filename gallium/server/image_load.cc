@@ -39,18 +39,21 @@ struct Loads {
     int bytes = 0;
     bool webp = false;
     int player = -1;
+    bool audio = false;
   };
   std::map<int, Load> entries;
-  std::map<int, Load> videos;
+  std::map<int, Load> media;
   SegmentReceipts segments;
   ~Loads() { Pages().erase(key); }
 };
 
-bool CompleteVideo(const URLResponseHead& head) {
+bool CompleteMedia(const URLResponseHead& head, bool audio) {
   const auto& headers = *head.headers;
   const int64_t size = head.content_length;
   if (head.response_type != FetchResponseType::kCors ||
-      head.request_include_credentials || head.mime_type != "video/webm" ||
+      head.request_include_credentials ||
+      head.mime_type != (audio ? "audio/webm" : "video/webm") ||
+      (audio && headers.GetNormalizedHeader("Content-Type") != "audio/webm") ||
       !head.network_accessed || head.was_fetched_via_service_worker ||
       head.was_fetched_via_cache || head.is_validated ||
       head.async_revalidation_requested || head.was_in_prefetch_cache ||
@@ -77,12 +80,14 @@ class Response final : public URLLoaderClient {
  public:
   Response(std::shared_ptr<Loads> loads,
            int request,
-           bool video,
+           RequestDestination destination,
            bool segment,
            mojo::PendingRemote<URLLoaderClient> client)
       : loads_(std::move(loads)),
         request_(request),
-        video_(video),
+        media_(destination == RequestDestination::kVideo ||
+               destination == RequestDestination::kAudio),
+        audio_(destination == RequestDestination::kAudio),
         segment_(segment),
         client_(std::move(client)) {}
 
@@ -95,8 +100,8 @@ class Response final : public URLLoaderClient {
       mojo::ScopedDataPipeConsumerHandle body,
       std::optional<mojo_base::BigBuffer> metadata) override {
     const auto& headers = head->headers;
-    if (video_ || segment_) {
-      if (!redirected_ && body && headers && CompleteVideo(*head) &&
+    if (media_ || segment_) {
+      if (!redirected_ && body && headers && CompleteMedia(*head, audio_) &&
           (!segment_ || headers->response_code() == 200)) {
         length_ = head->content_length;
       }
@@ -135,9 +140,11 @@ class Response final : public URLLoaderClient {
   }
   void OnComplete(const network::URLLoaderCompletionStatus& status) override {
     // Blink cannot attest a completed resource until we forward completion.
-    const bool complete = length_ && status.error_code == net::OK &&
-        (!(video_ || segment_) || !status.exists_in_cache) &&
-        status.encoded_body_length.InBytes() == static_cast<uint64_t>(length_) &&
+    const bool complete =
+        length_ && status.error_code == net::OK &&
+        (!(media_ || segment_) || !status.exists_in_cache) &&
+        status.encoded_body_length.InBytes() ==
+            static_cast<uint64_t>(length_) &&
         status.decoded_body_length == status.encoded_body_length;
     if (segment_) {
       if (complete) {
@@ -146,11 +153,11 @@ class Response final : public URLLoaderClient {
       VLOG(1) << "gallium segment request=" << request_ << " bytes="
               << (complete ? length_ : 0);
     } else {
-      auto& entry = (video_ ? loads_->videos : loads_->entries).at(request_);
+      auto& entry = (media_ ? loads_->media : loads_->entries).at(request_);
       if (!entry.bytes && complete) {
-        entry = {length_, webp_};
+        entry = {length_, webp_, -1, audio_};
       }
-      if (video_) {
+      if (media_) {
         VLOG(1) << "gallium direct request=" << request_ << " bytes=" << entry.bytes;
       }
     }
@@ -158,7 +165,8 @@ class Response final : public URLLoaderClient {
   }
   std::shared_ptr<Loads> loads_;
   const int request_;
-  const bool video_;
+  const bool media_;
+  const bool audio_;
   const bool segment_;
   mojo::Remote<URLLoaderClient> client_;
   bool redirected_ = false;
@@ -188,8 +196,10 @@ class Factory final : public network::SelfDeletingURLLoaderFactory {
       const network::ResourceRequest& request,
       mojo::PendingRemote<URLLoaderClient> client,
       const net::MutableNetworkTrafficAnnotationTag& tag) override {
-    const bool video =
-        request.destination == RequestDestination::kVideo &&
+    const bool media =
+        (request.destination == RequestDestination::kVideo ||
+         (request.destination == RequestDestination::kAudio &&
+          loads_->origin.scheme() == "https" && !request.request_body)) &&
         request.mode == RequestMode::kCors &&
         request.credentials_mode == CredentialsMode::kSameOrigin &&
         request.url.SchemeIs("https") && !request.IsRevalidating() &&
@@ -204,13 +214,13 @@ class Factory final : public network::SelfDeletingURLLoaderFactory {
     const bool image = request.destination == RequestDestination::kImage &&
                        request.mode == RequestMode::kNoCors &&
                        !request.headers.HasHeader("Range");
-    auto& entries = video ? loads_->videos : loads_->entries;
-    if (loads_->videos.contains(id)) {
-      loads_->videos[id].bytes = -1;
+    auto& entries = media ? loads_->media : loads_->entries;
+    if (loads_->media.contains(id)) {
+      loads_->media[id].bytes = -1;
     } else if (loads_->entries.contains(id)) {
       loads_->entries[id].bytes = -1;
     } else if (!loads_->segments.InvalidateDuplicate(id) && id >= 0 &&
-               (segment || ((video || image) && entries.size() < 256)) &&
+               (segment || ((media || image) && entries.size() < 256)) &&
                request.method == "GET" &&
                request.request_initiator == loads_->origin &&
                request.url.SchemeIsHTTPOrHTTPS() &&
@@ -219,8 +229,8 @@ class Factory final : public network::SelfDeletingURLLoaderFactory {
                !request.headers.HasHeader("Authorization") &&
                (!segment || loads_->segments.Start(id))) {
       if (!segment) entries.try_emplace(id);
-      auto response =
-          std::make_unique<Response>(loads_, id, video, segment, std::move(client));
+      auto response = std::make_unique<Response>(
+          loads_, id, request.destination, segment, std::move(client));
       mojo::MakeSelfOwnedReceiver(std::move(response),
                                   client.InitWithNewPipeAndPassReceiver());
     }
@@ -286,9 +296,10 @@ std::shared_ptr<SegmentReceipts::Pin> BindSegmentReceipts(
                               std::move(revoked));
 }
 
-bool ApprovedVideoLoad(content::RenderFrameHost& host,
+bool ApprovedMediaLoad(content::RenderFrameHost& host,
                        int request,
-                       int player) {
+                       int player,
+                       bool audio) {
   auto it =
       Pages().find({host.GetFrameToken().value(), host.GetPageUkmSourceId()});
   if (it == Pages().end() || !host.IsInPrimaryMainFrame() || !host.IsActive()) {
@@ -296,11 +307,11 @@ bool ApprovedVideoLoad(content::RenderFrameHost& host,
   }
   auto loads = it->second.lock();
   if (!loads || loads->origin != host.GetLastCommittedOrigin() ||
-      !loads->videos.contains(request)) {
+      !loads->media.contains(request)) {
     return false;
   }
-  auto& entry = loads->videos.at(request);
-  if (entry.bytes <= 0) {
+  auto& entry = loads->media.at(request);
+  if (entry.bytes <= 0 || entry.audio != audio || player < 0) {
     return false;
   }
   if (entry.player == -1) {

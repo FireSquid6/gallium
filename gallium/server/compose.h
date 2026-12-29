@@ -48,14 +48,17 @@ struct MediaPlayers {
   MediaPlayers();
   ~MediaPlayers();
   void Metadata(int player, bool video, bool audio);
-  void Playing(int player, bool playing);
+  void Playing(int player, bool playing, bool video = true);
   bool Allows(Video video, bool pcm);
+  bool Standalone(int player, int request, bool stop);
 
  private:
   struct Player {
-    bool audio;
+    bool video = false;
+    bool audio = false;
     bool playing = false;
     Video bound;
+    int audio_request = -1;
   };
   std::map<int, Player> players_;
   bool overflow_ = false;

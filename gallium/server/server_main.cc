@@ -171,6 +171,7 @@ std::string Update(const Frame& frame,
                    const ImageGrants& images,
                    ImageGrants::Offers& offers,
                    int video_layer = 0,
+                   int audio_player = -1,
                    std::optional<ScrollGrant> grant = std::nullopt) {
   offers.clear();
   base::DictValue message;
@@ -183,6 +184,8 @@ std::string Update(const Frame& frame,
   }
   if (video_layer > 0) {
     message.Set("video", video_layer);
+  } else if (audio_player >= 0) {
+    message.Set("audioPlayer", audio_player);
   }
   if (grant) {
     message.Set("scroll", grant->Wire());
@@ -271,6 +274,7 @@ void Stream(int socket, SessionServer& server, SocketStream& stream) {
   int base_id = 0;
   int view = 0;
   int video_layer = 0;
+  int audio_player = -1;
   ImageGrants images;
   using Result = ImageGrants::Result;
   auto live = [&]() -> ImagePublication::Ptr {
@@ -408,6 +412,7 @@ void Stream(int socket, SessionServer& server, SocketStream& stream) {
           publication->view != view ||
           publication->frame->video != previous->video ||
           next.video_layer != video_layer ||
+          next.audio_player != audio_player ||
           next.audio_epoch != client->audio_epoch ||
           (frame && frame->state.contains("error")) ||
           audio_views.size() >= (next.audio_stop ? 5u : 4u) ||
@@ -428,12 +433,13 @@ void Stream(int socket, SessionServer& server, SocketStream& stream) {
     }
     const int commit = next.render->commit;
     ImageGrants::Offers offers;
-    auto json = Update(*frame, commit, previous.get(), base_id, next.view,
-                       images, offers, next.video_layer, next.scroll);
+    auto json =
+        Update(*frame, commit, previous.get(), base_id, next.view, images,
+               offers, next.video_layer, next.audio_player, next.scroll);
     if (previous && json.size() > kMaxSnapshotBytes) {
       base_id = 0;
       json = Update(*frame, commit, nullptr, 0, next.view, images, offers,
-                    next.video_layer, next.scroll);
+                    next.video_layer, next.audio_player, next.scroll);
     }
     if (json.empty() || json.size() > kMaxSnapshotBytes) {
       frame = Unsupported();
@@ -462,6 +468,7 @@ void Stream(int socket, SessionServer& server, SocketStream& stream) {
     } else {
       view = next.view;
       video_layer = next.video_layer;
+      audio_player = error ? -1 : next.audio_player;
       previous = std::move(frame);
       base_id = commit;
       // Continuous paint must not starve a still-referenced image.
@@ -617,14 +624,15 @@ class BrowserClient final : public headless::HeadlessContentBrowserClient,
 
   void Audio(int32_t layer,
              int32_t player,
+             int32_t standalone_request,
              int32_t claim,
              int64_t ticks,
              const std::vector<int16_t>& samples,
              bool stop,
              AudioCallback receipt) override {
     std::move(receipt).Run(PublishAudio(receivers_.current_context().process,
-                                        layer, player, claim, ticks, samples,
-                                        stop));
+                                        layer, player, standalone_request,
+                                        claim, ticks, samples, stop));
   }
 
   void Snapshot(const viz::LocalSurfaceId& surface,

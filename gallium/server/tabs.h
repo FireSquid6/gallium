@@ -46,6 +46,7 @@ struct Outbox {
   int ticket = 0;
   std::string inspection;
   int video_layer = 0;
+  int audio_player = -1;
   std::string audio;
   int64_t audio_ticks = 0;
   uint64_t audio_epoch = 0;
@@ -104,6 +105,7 @@ bool SetSegmentOutput(content::RenderFrameHost& host,
 int PublishAudio(content::ChildProcessId process,
                  int layer,
                  int player,
+                 int standalone_request,
                  int claim,
                  int64_t ticks,
                  const std::vector<int16_t>& samples,

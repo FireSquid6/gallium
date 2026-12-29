@@ -184,6 +184,8 @@ class Tab final : public content::WebContentsObserver,
   std::optional<Video> AudioOwner(content::ChildProcessId process,
                                   int layer,
                                   int player,
+                                  int standalone_request,
+                                  bool probe,
                                   bool stop);
   void Refresh(Host* deleted = nullptr);
   void Copy(const Client& client, int intent, bool cut);
@@ -250,6 +252,9 @@ class Tab final : public content::WebContentsObserver,
   uint64_t paint_ = 0;
   base::TimeTicks wheel_time_;
   MediaPlayers players_;
+  int audio_player_ = -1;
+  int audio_request_ = -1;
+  bool CurrentStandalone(int player, int request, bool stop);
   std::shared_ptr<SegmentReceipts::Pin> segment_pin_;
   base::UnguessableToken segment_attachment_;
   std::optional<blink::DocumentToken> segment_document_;
@@ -273,7 +278,8 @@ class Tab final : public content::WebContentsObserver,
       navigating_.insert(navigation->GetNavigationId());
       EndSegment(segment_attachment_);
       if (auto owner = controller.lock();
-          owner && owner->view == view && latest_ && latest_->video.layer) {
+          owner && owner->view == view && latest_ &&
+          (latest_->video.layer || audio_player_ >= 0)) {
         Render(owner, true);
       }
       StopInspection();
@@ -772,18 +778,29 @@ void Tab::Render(const Client& client, bool reset) {
     frame = WithoutVideo(*frame);
   }
   const int layer = frame ? frame->video.layer : 0;
+  int standalone = -1;
+  if (audio_player_ >= 0 && controller.lock() == client &&
+      client->view == view) {
+    if (CurrentStandalone(audio_player_, audio_request_, false)) {
+      standalone = audio_player_;
+    } else {
+      audio_player_ = audio_request_ = -1;
+      reset = true;
+    }
+  }
   base::AutoLock lock(client->lock);
   auto& pending = client->pending;
   pending.view = view;
   if (client->live && (!frame || client->live->frame->video != frame->video)) {
     reset = true;
   }
-  if (reset || !layer) {
+  if (reset || (!layer && standalone < 0)) {
     ++client->audio_epoch;
     pending.audio.clear();
     pending.audio_stop = false;
   }
   pending.video_layer = layer;
+  pending.audio_player = standalone;
   client->segment = frame && frame->video.request == mojom::kSegmentVideo
                         ? segment_pin_
                         : nullptr;
@@ -1151,6 +1168,7 @@ void Tab::Release(const Client& client) {
   if (controller.lock() == client) {
     CancelPrompts();
     CancelInput();
+    audio_player_ = audio_request_ = -1;
     controller.reset();
     LOG(INFO) << "gallium release view=" << view << " claim=" << claim;
   }
@@ -1324,14 +1342,48 @@ bool Tab::CurrentVideo(bool pcm) {
                ? segment_pin_ && segment_video_ == latest_->video &&
                      segment_document_ == main->GetDocumentToken() &&
                      segment_pin_->Current(base::TimeTicks::Now())
-               : ApprovedVideoLoad(*main, latest_->video.request,
-                                   latest_->video.player)));
+               : ApprovedMediaLoad(*main, latest_->video.request,
+                                   latest_->video.player, false)));
+}
+
+bool Tab::CurrentStandalone(int player, int request, bool stop) {
+  auto* main = web_contents()->GetPrimaryMainFrame();
+  auto root = captures_.find(main->GetGlobalId());
+  return latest_ && !latest_->video.layer &&
+         !latest_->state.contains("error") && navigating_.empty() &&
+         main->IsActive() && Live(root_) == main && root != captures_.end() &&
+         root->second.document == main->GetDocumentToken() &&
+         !root->second.frame->video.layer && !web_contents()->IsAudioMuted() &&
+         ApprovedMediaLoad(*main, request, player, true) &&
+         players_.Standalone(player, request, stop);
 }
 
 std::optional<Video> Tab::AudioOwner(content::ChildProcessId process,
                                      int layer,
                                      int player,
+                                     int standalone_request,
+                                     bool probe,
                                      bool stop) {
+  if (!layer) {
+    auto client = controller.lock();
+    if (!client || client->view != view || !claim || client->closed ||
+        (audio_player_ < 0 && !probe) ||
+        !Directory().Current(client->reconnect_id, client->generation) ||
+        web_contents()->GetPrimaryMainFrame()->GetProcess()->GetID() !=
+            process ||
+        !CurrentStandalone(player, standalone_request, stop)) {
+      return std::nullopt;
+    }
+    if (audio_player_ < 0) {
+      audio_player_ = player;
+      audio_request_ = standalone_request;
+      Render(client, true);
+    }
+    if (audio_player_ != player || audio_request_ != standalone_request) {
+      return std::nullopt;
+    }
+    return Video{};
+  }
   // A player cannot change load or layer. PCM can only use the existing pin.
   if (!latest_ || latest_->video.layer != layer ||
       latest_->video.player != player || !CurrentVideo(!stop) ||
@@ -1358,7 +1410,8 @@ void Tab::MediaMetadataChanged(const MediaPlayerInfo& info,
   }
   auto owner = controller.lock();
   if (owner && owner->view == view &&
-      (allowed != CurrentVideo(false) || playing != CurrentVideo(true))) {
+      (audio_player_ >= 0 || allowed != CurrentVideo(false) ||
+       playing != CurrentVideo(true))) {
     Render(owner, true);
   }
 }
@@ -1367,7 +1420,7 @@ void Tab::MediaStartedPlaying(const MediaPlayerInfo& info,
                               const content::MediaPlayerId& id) {
   if (id.frame_routing_id ==
       web_contents()->GetPrimaryMainFrame()->GetGlobalId()) {
-    players_.Playing(id.player_id, info.has_video && info.has_audio);
+    players_.Playing(id.player_id, info.has_audio, info.has_video);
   }
 }
 
@@ -1377,6 +1430,10 @@ void Tab::MediaStoppedPlaying(const MediaPlayerInfo&,
   if (id.frame_routing_id ==
       web_contents()->GetPrimaryMainFrame()->GetGlobalId()) {
     players_.Playing(id.player_id, false);
+    if (auto owner = controller.lock();
+        owner && owner->view == view && audio_player_ == id.player_id) {
+      Render(owner, true);
+    }
     if (auto owner = controller.lock(); owner && owner->view == view &&
                                         latest_ &&
                                         latest_->video.player == id.player_id) {
@@ -1530,6 +1587,7 @@ void Tab::DidFinishNavigation(content::NavigationHandle* navigation) {
       ResetPermission();
       files.NewDocument();
       players_ = {};
+      audio_player_ = audio_request_ = -1;
       captures_.clear();
     } else {
       captures_.erase(navigation->GetRenderFrameHost()->GetGlobalId());
@@ -1552,6 +1610,7 @@ void Tab::PrimaryMainFrameRenderProcessGone(base::TerminationStatus) {
   files.NewDocument();
   intent_ = 0;
   players_ = {};
+  audio_player_ = audio_request_ = -1;
   captures_.clear();
   paint_failed_ = true;
   Update(Unsupported());
@@ -1930,21 +1989,25 @@ bool SetSegmentOutput(Host& host,
 int PublishAudio(content::ChildProcessId process,
                  int layer,
                  int player,
+                 int standalone_request,
                  int claim,
                  int64_t ticks,
                  const std::vector<int16_t>& samples,
                  bool stop) {
   const auto now = base::TimeTicks::Now().since_origin().InMicroseconds();
-  if (layer <= 0 || ticks < now - 100000 || ticks > now ||
-      samples.size() > 9600 || samples.size() % 2 ||
-      (stop && !samples.empty())) {
+  if (player < 0 || layer < 0 ||
+      (layer ? standalone_request != -1 : standalone_request < 0) ||
+      ticks < now - 100000 || ticks > now || samples.size() > 9600 ||
+      samples.size() % 2 || (stop && !samples.empty())) {
     return 0;
   }
   Tab* owner = nullptr;
   Video video;
   for (auto& [name, session] : Sessions()) {
     for (auto& [id, tab] : session.tabs) {
-      if (auto current = tab->AudioOwner(process, layer, player, stop)) {
+      if (auto current =
+              tab->AudioOwner(process, layer, player, standalone_request,
+                              samples.empty() && !stop, stop)) {
         video = *current;
         if (owner) {
           return 0;
@@ -1976,7 +2039,7 @@ int PublishAudio(content::ChildProcessId process,
           .Set("kind", "audio")
           .Set("view", owner->view)
           .Set("claim", owner->claim)
-          .Set("layer", layer)
+          .Set(layer ? "layer" : "player", layer ? layer : player)
           .Set("ticks", static_cast<double>(ticks))
           .Set("pcm", base::Base64Encode(base::as_byte_span(samples))));
   if (!json) {
@@ -1987,6 +2050,7 @@ int PublishAudio(content::ChildProcessId process,
   }
   client->pending.view = owner->view;
   client->pending.video_layer = layer;
+  client->pending.audio_player = layer ? -1 : player;
   if (stop) {
     // Cancel PCM already dequeued by the worker before publishing the stop.
     ++client->audio_epoch;

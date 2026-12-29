@@ -84,6 +84,7 @@ struct AudioPacket {
   int layer;
   int64_t ticks;
   std::string pcm;
+  int player = -1;
 };
 
 struct SessionDestroyed {};

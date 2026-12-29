@@ -2187,25 +2187,27 @@ void EncodeLatest() {
 
 bool EnqueueAudio(int layer,
                   int player,
+                  int standalone_request,
                   std::vector<int16_t> samples,
                   int64_t captured_us,
                   bool stop) {
   // Main sequence only. One live player per renderer, one in-flight packet
   // and a separate stop slot. Browser rechecks the grant on every packet.
-  static int active = 0;
+  static int active = -1;
   static int claim = 0;
   static base::TimeTicks expires;
   static bool sending = false;
   static bool stopping = false;
   const auto now = base::TimeTicks::Now();
   if (now >= expires) {
-    active = claim = 0;
+    active = -1;
+    claim = 0;
   }
-  if (stopping || (active && active != layer)) {
+  if (stopping || (active >= 0 && active != player)) {
     return false;
   }
   if (sending && !stop) {
-    return active == layer;
+    return active == player;
   }
   if (!claim) {
     samples.clear();
@@ -2216,16 +2218,16 @@ bool EnqueueAudio(int layer,
   const auto ticks =
       samples.empty() ? now.since_origin().InMicroseconds() : captured_us;
   Queue().sink->Audio(
-      layer, player, claim, ticks, samples, stop,
+      layer, player, standalone_request, claim, ticks, samples, stop,
       base::BindOnce(
-          [](int layer, bool stop, base::TimeTicks sent, int current) {
+          [](int player, bool stop, base::TimeTicks sent, int current) {
             (stop ? stopping : sending) = false;
             claim = stop ? 0 : current;
-            active = claim ? layer : 0;
+            active = claim ? player : -1;
             expires = sent + base::Milliseconds(100);
           },
-          layer, stop, now));
-  return !stop && active == layer;
+          player, stop, now));
+  return !stop && active == player;
 }
 
 void Enqueue(cc::LayerTreeImpl& tree) {

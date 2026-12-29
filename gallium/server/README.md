@@ -100,9 +100,9 @@ Missing or revoked bridge images fail visibly, never as child-frame slots or
 Viz readback.
 
 The browser matches the stamped current main document, live surface and
-process with one `WebContentsObserver` video player. Its first accepted layer
-is pinned to that player. No subframe media, multiple candidates, unknown
-player or pending main navigation qualifies. More than 16 simultaneous video
+process with one `WebContentsObserver` media player. For video, its first
+accepted layer is pinned to that player. No subframe media, multiple candidates,
+unknown player or pending main navigation qualifies. More than 16 simultaneous media
 registrations disables export for that document. Destruction removes the
 registration; document replacement and renderer loss clear the table. A
 paused player can provide a still frame, but PCM additionally needs a native
@@ -123,12 +123,25 @@ MSE `appendBuffer` supplies mutable JS bytes, not a network identity; a blob
 URL cannot certify the segments. Chunk, manifest and unknown demuxers stay
 denied.
 
-The optional audio track is clear mono/stereo 48 kHz Opus on that main-frame
-video, normal speed only. Chromium drives the media clock through a fake
+[Standalone audio](../fixtures/media-rendering/audio.html) uses a different
+pin: one playing main-frame `<audio>` with **no video track**, on HTTPS,
+explicit anonymous CORS to a different HTTPS origin. The browser requires a
+fresh `audio` destination and exact `audio/webm` response, one complete GET
+(200 or entire 206, up to 4 MiB), under the same direct receipt restrictions.
+The native clear decoder, not JS, identifies Opus. An empty probe binds the
+request to the player; a controller-only `audioPlayer` baseline authorizes no
+pixels. No image demand, video layer, layout box or synthetic surface is needed.
+Losing playback, document, player uniqueness or control revokes delivery.
+No same-origin, opaque, MSE, Web Audio mix or generic output capture is admitted
+by this path. Normal Chromium loading, autoplay, mute and taint remain in force.
+
+Both paths require clear mono/stereo 48 kHz Opus for PCM, normal speed only.
+Chromium drives the media clock through a fake
 server output device. Before enabling the individual player's pre-mixer tap,
 the renderer probes for a controller grant. It expires after 100 ms and is
-checked again on every packet. The browser requires one matching live root
-video layer, process, surface, document, selected view and controller claim;
+checked again on every packet. The browser requires a matching live process,
+surface, document, selected view, controller claim and player pin (including
+its live root layer for video);
 observers and detached clients do not receive PCM. The tap honors player gain
 and origin taint and does not replace the captureStream callback. It never
 reads system output. The renderer retains at most 100 ms per active tap, one
@@ -393,7 +406,7 @@ gallium/provision.sh --out "$out" --server me@browser --client workstation \
   `--restart` **loses all live sessions**. Only runtime files are replaced;
   profile, cache, existing unit and drop-ins stay in place. A missing unit
   is installed, not enabled. The server is started even on first install.
-  The script verifies service state, socket ownership/modes and a `gallium/14`
+  The script verifies service state, socket ownership/modes and a `gallium/15`
   hello from the client host. No session is selected or created.
 - `--launch` requests the native picker through the client's existing
   Wayland systemd user environment. It neither injects display credentials
