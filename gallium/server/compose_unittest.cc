@@ -1621,6 +1621,42 @@ TEST(MediaExport, DirectReceiptRequiresRenderedBinding) {
   EXPECT_FALSE(audio.Approve(1, 2, notify()));
 }
 
+TEST(MediaExport, StandaloneReceiptVetoAtHandoff) {
+  MediaReceipt audio(true);
+  audio.Complete(12);
+  int notifications = 0;
+  auto published = audio.Approve(
+      0, 0, base::BindOnce([](int* count) { ++*count; }, &notifications));
+  ASSERT_TRUE(published);
+  auto queued = audio.Approve(0, 0, {});
+  ASSERT_EQ(queued, published);
+  int writes = 0;
+  auto send = [&](const MediaReceipt::Pin& packet) {
+    if (MediaReceipt::StandaloneCurrent(packet, published)) {
+      ++writes;
+    }
+  };
+  send(queued);
+  EXPECT_EQ(writes, 1);
+  writes = 0;
+  audio.Revoke();  // Same publication and epoch; UI reset has not run.
+  send(queued);
+  EXPECT_EQ(writes, 0);
+  EXPECT_EQ(notifications, 1);
+
+  MediaReceipt replacement(true);
+  replacement.Complete(12);
+  published = replacement.Approve(0, 0, {});
+  ASSERT_TRUE(published);
+  audio.Revoke();
+  EXPECT_EQ(notifications, 1);
+  send(queued);
+  send(nullptr);
+  EXPECT_EQ(writes, 0);
+  send(published);
+  EXPECT_EQ(writes, 1);
+}
+
 TEST(MediaExport, CurrentPlayerOnly) {
   MediaPlayers players;
   Video initial{4, 0, 21};

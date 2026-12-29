@@ -15,6 +15,12 @@ namespace gallium {
 // One original request in a document ledger. Workers only see the veto.
 class MediaReceipt {
  public:
+  using Pin = std::shared_ptr<const base::AtomicFlag>;
+
+  static bool StandaloneCurrent(const Pin& queued, const Pin& published) {
+    return queued && queued == published && !queued->IsSet();
+  }
+
   explicit MediaReceipt(bool audio);
   ~MediaReceipt();
   MediaReceipt(const MediaReceipt&) = delete;
@@ -33,14 +39,12 @@ class MediaReceipt {
       bytes_ = bytes;
     }
   }
-  std::shared_ptr<const base::AtomicFlag> Approve(int player,
-                                                  int layer,
-                                                  base::OnceClosure notify) {
+  Pin Approve(int player, int layer, base::OnceClosure notify) {
     if (!bytes_ || revoked_->IsSet() || player < 0 || layer < 0 ||
         audio_ != (layer == 0)) {
       return nullptr;
     }
-    // Only a rendered video can bind. PCM (including stop) is lookup-only.
+    // Layered PCM is lookup-only. Standalone audio binds on first approval.
     if (player_ < 0 && (audio_ || notify)) {
       player_ = player;
       layer_ = layer;

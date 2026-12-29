@@ -290,6 +290,10 @@ void Stream(int socket, SessionServer& server, SocketStream& stream) {
     }
     return client->live;
   };
+  auto standalone_current = [&](const MediaReceipt::Pin& queued) {
+    base::AutoLock lock(client->lock);
+    return MediaReceipt::StandaloneCurrent(queued, client->standalone);
+  };
   auto current = [&](const ImagePublication::Ptr& render) {
     return render && render == live();
   };
@@ -418,7 +422,8 @@ void Stream(int socket, SessionServer& server, SocketStream& stream) {
           next.audio_epoch != client->audio_epoch ||
           (frame && frame->state.contains("error")) ||
           audio_views.size() >= (next.audio_stop ? 5u : 4u) ||
-          (!next.audio_stop && age > base::Milliseconds(100))) {
+          (!next.audio_stop && age > base::Milliseconds(100)) ||
+          (!next.video_layer && !standalone_current(next.standalone))) {
         ++audio_dropped;
       } else {
         if (!server.SendSnapshot(next.audio)) {

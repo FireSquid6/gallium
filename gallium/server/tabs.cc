@@ -254,7 +254,8 @@ class Tab final : public content::WebContentsObserver,
   MediaPlayers players_;
   int audio_player_ = -1;
   int audio_request_ = -1;
-  bool CurrentStandalone(int player, int request, bool stop);
+  MediaReceipt::Pin CurrentStandalone(int player, int request, bool stop);
+  void StandaloneRevoked(blink::DocumentToken document, int player, int request);
   std::shared_ptr<SegmentReceipts::Pin> segment_pin_;
   base::UnguessableToken segment_attachment_;
   std::optional<blink::DocumentToken> segment_document_;
@@ -794,9 +795,11 @@ void Tab::Render(const Client& client, bool reset) {
   }
   const int layer = frame ? frame->video.layer : 0;
   int standalone = -1;
+  MediaReceipt::Pin audio_pin;
   if (audio_player_ >= 0 && controller.lock() == client &&
       client->view == view) {
-    if (CurrentStandalone(audio_player_, audio_request_, false)) {
+    audio_pin = CurrentStandalone(audio_player_, audio_request_, false);
+    if (audio_pin) {
       standalone = audio_player_;
     } else {
       audio_player_ = audio_request_ = -1;
@@ -816,6 +819,7 @@ void Tab::Render(const Client& client, bool reset) {
   }
   pending.video_layer = layer;
   pending.audio_player = standalone;
+  client->standalone = std::move(audio_pin);
   client->video_revoked = std::move(pin);
   client->segment = frame && frame->video.request == mojom::kSegmentVideo
                         ? segment_pin_
@@ -1394,16 +1398,39 @@ bool Tab::CurrentVideo(bool pcm, std::shared_ptr<const base::AtomicFlag>* pin) {
   return true;
 }
 
-bool Tab::CurrentStandalone(int player, int request, bool stop) {
+void Tab::StandaloneRevoked(blink::DocumentToken document,
+                            int player,
+                            int request) {
+  auto owner = controller.lock();
+  if (!owner || owner->view != view || audio_player_ != player ||
+      audio_request_ != request ||
+      web_contents()->GetPrimaryMainFrame()->GetDocumentToken() != document) {
+    return;
+  }
+  {
+    base::AutoLock lock(owner->lock);
+    if (!owner->standalone || !owner->standalone->IsSet()) {
+      return;
+    }
+  }
+  Render(owner, true);
+}
+
+MediaReceipt::Pin Tab::CurrentStandalone(int player, int request, bool stop) {
   auto* main = web_contents()->GetPrimaryMainFrame();
   auto root = captures_.find(main->GetGlobalId());
-  return latest_ && !latest_->video.layer &&
-         !latest_->state.contains("error") && navigating_.empty() &&
-         main->IsActive() && Live(root_) == main && root != captures_.end() &&
-         root->second.document == main->GetDocumentToken() &&
-         !root->second.frame->video.layer && !web_contents()->IsAudioMuted() &&
-         ApprovedMediaLoad(*main, request, player, 0) &&
-         players_.Standalone(player, request, stop);
+  if (!latest_ || latest_->video.layer || latest_->state.contains("error") ||
+      !navigating_.empty() || !main->IsActive() || Live(root_) != main ||
+      root == captures_.end() ||
+      root->second.document != main->GetDocumentToken() ||
+      root->second.frame->video.layer || web_contents()->IsAudioMuted()) {
+    return nullptr;
+  }
+  auto revoked = base::BindPostTaskToCurrentDefault(
+      base::BindOnce(&Tab::StandaloneRevoked, segment_callbacks_.GetWeakPtr(),
+                     main->GetDocumentToken(), player, request));
+  auto pin = ApprovedMediaLoad(*main, request, player, 0, std::move(revoked));
+  return pin && players_.Standalone(player, request, stop) ? pin : nullptr;
 }
 
 std::optional<Video> Tab::AudioOwner(content::ChildProcessId process,
@@ -1792,6 +1819,7 @@ void Attachment::RevokeRender() {
   live.reset();
   segment.reset();
   video_revoked.reset();
+  standalone.reset();
   pending.render.reset();
   pending.reset = true;
 }
@@ -2102,6 +2130,7 @@ int PublishAudio(content::ChildProcessId process,
   client->pending.view = owner->view;
   client->pending.video_layer = layer;
   client->pending.audio_player = layer ? -1 : player;
+  client->pending.standalone = client->standalone;
   if (stop) {
     // Cancel PCM already dequeued by the worker before publishing the stop.
     ++client->audio_epoch;

@@ -22,6 +22,7 @@
 #include "content/public/common/child_process_id.h"
 #include "gallium/protocol/scroll.h"
 #include "gallium/server/export.mojom.h"
+#include "gallium/server/media_receipt.h"
 #include "gallium/server/segment_receipts.h"
 #include "mojo/public/cpp/bindings/shared_remote.h"
 
@@ -48,6 +49,7 @@ struct Outbox {
   std::string inspection;
   int video_layer = 0;
   int audio_player = -1;
+  MediaReceipt::Pin standalone;
   std::string audio;
   int64_t audio_ticks = 0;
   uint64_t audio_epoch = 0;
@@ -76,6 +78,7 @@ struct Attachment {
   std::shared_ptr<const ImagePublication> live GUARDED_BY(lock);
   std::shared_ptr<const SegmentReceipts::Pin> segment GUARDED_BY(lock);
   std::shared_ptr<const base::AtomicFlag> video_revoked GUARDED_BY(lock);
+  MediaReceipt::Pin standalone GUARDED_BY(lock);
   void RevokeRender();
 
   // UI sequence only.
