@@ -948,6 +948,7 @@ class Encoder {
         !pixels.extractSubset(&subset, crop)) {
       return false;
     }
+    static_draw_bytes_ += target.computeMinByteSize();
     return PackRendition(subset, target, sampling, draw.dst, alpha);
   }
 
@@ -956,7 +957,6 @@ class Encoder {
                      SkSamplingOptions sampling,
                      SkRect dst,
                      float alpha) {
-    static_draw_bytes_ += target.computeMinByteSize();
     std::vector<uint8_t> premul(target.computeMinByteSize());
     SkPixmap output(target, premul.data(), target.minRowBytes());
     std::vector<uint8_t> rgba(premul.size());
@@ -1040,8 +1040,11 @@ class Encoder {
     const auto index = op_count_ + ops_.size();
     if (!image.Decode(pixels, 0, cc::AuxImage::kDefault,
                       cc::PaintImage::kDefaultGeneratorClientId) ||
-        !pixels.computeIsOpaque() || !pixels.extractSubset(&subset, crop) ||
-        !PackRendition(subset, target, SkSamplingOptions(draw.sampling.filter),
+        !pixels.computeIsOpaque() || !pixels.extractSubset(&subset, crop)) {
+      return false;
+    }
+    static_draw_bytes_ += target.computeMinByteSize();
+    if (!PackRendition(subset, target, SkSamplingOptions(draw.sampling.filter),
                        draw.dst, 1)) {
       return false;
     }
@@ -1128,9 +1131,9 @@ class Encoder {
       if (mask_depth_ || readable.is_multipart() || readable.HasGainmapInfo() ||
           readable.completion_state() !=
               cc::PaintImage::CompletionState::kDone ||
-          readable.FrameCount() != 1 || draws_.size() >= 32 || alpha != 1 ||
-          draw.flags.useDarkModeForImage() || draw.flags.isDither() ||
-          src != SkRect::Make(src.round()) ||
+          readable.FrameCount() != 1 || draws_.size() + failed_decodes_ >= 32 ||
+          alpha != 1 || draw.flags.useDarkModeForImage() ||
+          draw.flags.isDither() || src != SkRect::Make(src.round()) ||
           dst != SkRect::Make(dst.round()) ||
           (src != SkRect::MakeWH(image.width(), image.height()) &&
            constraint != SkCanvas::kStrict_SrcRectConstraint)) {
@@ -1150,6 +1153,9 @@ class Encoder {
           cost > kStaticDrawBytes - static_draw_bytes_) {
         return Placeholder("budget-image", dst, alpha);
       }
+      // Reserve work even if decoding fails. Only successful draws get stamps.
+      static_draw_bytes_ += cost;
+      ++failed_decodes_;
       std::vector<uint8_t> pixels(source.computeMinByteSize());
       SkPixmap decoded(source, pixels.data(), source.minRowBytes()), subset;
       if (key.content_id() == cc::PaintImage::kInvalidContentId ||
@@ -1169,7 +1175,7 @@ class Encoder {
                  sampling.mipmap != SkMipmapMode::kNone) {
         filter = SkSamplingOptions(sampling.filter, SkMipmapMode::kLinear);
       }
-      static_draw_bytes_ += cost - target.computeMinByteSize();
+      --failed_decodes_;
       draws_.push_back(mojom::DisplayDraw::New(
           op_count_ + ops_.size(), -1, 0, key.content_id(), image.width(),
           image.height(), crop.x(), crop.y(), crop.width(), crop.height(),
@@ -2186,6 +2192,7 @@ class Encoder {
   size_t image_bytes_ = 0;
   size_t glyph_scratch_bytes_ = 0;
   size_t static_draw_bytes_ = 0;
+  size_t failed_decodes_ = 0;
   size_t static_body_bytes_ = 0;
   size_t glyph_png_bytes_ = 0;
   int picture_id_ = 0;

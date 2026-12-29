@@ -25,6 +25,7 @@ source_set("export") {
     ":page_export",
     "//gallium/protocol",
     "//mojo/public/cpp/bindings",
+    "//skia:skia_core_public_headers",
     "//ui/gfx/geometry",
   ]
   deps = [
@@ -37,7 +38,6 @@ source_set("export") {
     "//media",
     "//skia",
     "//skia:bridge_rust_side",
-    "//skia:skia_core_public_headers",
     "//third_party/zlib",
     "//ui/gfx/geometry:geometry_skia",
   ]

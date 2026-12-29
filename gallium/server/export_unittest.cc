@@ -893,6 +893,56 @@ TEST(ExportTest, RedactsRestrictedGeneratorBeforeDecode) {
   base::DiscardableMemoryAllocator::SetInstance(nullptr);
 }
 
+class RejectingGenerator final : public NoDecodeGenerator {
+ public:
+  using NoDecodeGenerator::NoDecodeGenerator;
+  bool GetPixels(SkPixmap,
+                 size_t,
+                 cc::PaintImage::GeneratorClientId,
+                 uint64_t) override {
+    ++attempts;
+    return false;
+  }
+  int attempts = 0;
+};
+
+TEST(ExportTest, FailedReadableDecodesConsumeWorkButEmitNoAssets) {
+  auto make = [](sk_sp<cc::PaintImageGenerator> generator) {
+    return cc::PaintImageBuilder::WithDefault()
+        .set_id(cc::PaintImage::GetNextId())
+        .set_paint_image_generator(std::move(generator))
+        .TakePaintImage();
+  };
+  const auto small = make(sk_make_sp<AuthorizedGenerator>(8));
+  for (int size : {400, 8}) {
+    auto rejected = sk_make_sp<RejectingGenerator>(size);
+    const auto image = make(rejected);
+    const auto json = Encode([&](cc::DisplayItemList& display) {
+      cc::PaintFlags flags;
+      auto draw = [&](const cc::PaintImage& source, int x) {
+        display.push<cc::DrawImageRectOp>(
+            source, SkRect::MakeWH(source.width(), source.height()),
+            SkRect::MakeXYWH(x, 0, 8, 8), SkSamplingOptions(), &flags,
+            SkCanvas::kStrict_SrcRectConstraint);
+      };
+      for (int i = 0; i < 33; ++i) {
+        draw(image, 0);
+      }
+      draw(small, 8);
+    });
+    EXPECT_EQ(rejected->attempts, size == 400 ? 3 : 32);
+    auto frame = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
+    ASSERT_TRUE(frame);
+    EXPECT_EQ(frame->FindDict("assets")->size(), size == 400 ? 1u : 0u);
+    auto page = Replay(json);
+    ASSERT_TRUE(page.has_value());
+    EXPECT_EQ(page->bitmap.getColor(0, 0), SK_ColorLTGRAY);
+    EXPECT_EQ(page->bitmap.getColor(8, 0),
+              size == 400 ? SK_ColorGREEN : SK_ColorLTGRAY);
+    EXPECT_EQ(page->missing_content, size == 400);
+  }
+}
+
 class SplitGenerator : public NoDecodeGenerator {
  public:
   SplitGenerator() : NoDecodeGenerator(1024) {}

@@ -610,7 +610,7 @@ bool Visible(const Dict& state, uint32_t index, Coverage* coverage = nullptr) {
           return false;
         }
       } else if ((op[0] == "clip" || op[0] == "rect" || op[0] == "image" ||
-                  op[0] == "protected-image" ||
+                  op[0] == "protected-image" || op[0] == "budget-image" ||
                   (later && coverage && !coverage->inline_draw &&
                    op[0] == "linear" && OpaqueLinearRect(op))) &&
                  Integral(op, 1, 5)) {

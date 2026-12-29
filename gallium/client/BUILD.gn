@@ -127,6 +127,7 @@ test("gallium_client_unittests") {
     "//gallium/protocol",
     "//gallium/server:export",
     "//gallium/server:page_export",
+    "//skia:skia_core_public_headers",
     "//testing/gtest",
     "//ui/gfx/geometry",
     "//ui/gfx/geometry:geometry_skia",

@@ -382,6 +382,37 @@ std::string AddStatic(Frame& frame,
   return id;
 }
 
+TEST_F(ComposeTest, BudgetPlaceholderOnlyDeniesOverlappingReadableDraws) {
+  for (int gray : {2, 3}) {
+    auto frame = Example();
+    const auto id = AddStatic(frame, main, 'a', 1);
+    auto& ops = *frame.state.FindListByDottedPath("layers.1.ops");
+    std::vector<mojom::DisplayDrawPtr> draws;
+    for (int x = 0; x < 3; ++x) {
+      if (x) {
+        ops.Append(ops.front().Clone());
+        ops.back().GetList()[1] = base::Value(x);
+      }
+      draws.push_back(mojom::DisplayDraw::New(x, -1, 0, 19, 400, 400, 0, 0, 400,
+                                              400, false, nullptr));
+    }
+    ops.Append(base::ListValue()
+                   .Append("budget-image")
+                   .Append(gray)
+                   .Append(0)
+                   .Append(1)
+                   .Append(1));
+    ASSERT_TRUE(ValidCapture(frame.state, 0));
+    ASSERT_TRUE(frame.AdmitDraws(draws, [](int, int, bool) { return false; }));
+    EXPECT_TRUE(frame.images.contains(id));
+    EXPECT_EQ(frame.state.FindDict("assets")->size(), 1u);
+    EXPECT_EQ(ops[0].GetList()[0], "image");
+    EXPECT_EQ(ops[1].GetList()[0], "image");
+    EXPECT_EQ(ops[2].GetList()[0], gray == 2 ? "protected-image" : "image");
+    EXPECT_EQ(ops[3].GetList()[0], "budget-image");
+  }
+}
+
 TEST_F(ComposeTest, ReadableCoverageIsFinalAndPerDraw) {
   const auto original = AddStatic(root, main, 'a', 4);
   auto& ops = *root.state.FindListByDottedPath("layers.1.ops");
