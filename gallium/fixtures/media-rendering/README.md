@@ -90,15 +90,16 @@ curl -sS -D - -r 3000- "$clip" -o /dev/null    # 416, bytes */2932
 ```
 
 Connect the real `adm` client over SSH. Open `http://127.0.0.1:38787/video.html`
-using the literal host. Check the first frame, seek, then playback against
-the cues above. Require the DOM label in front, one image, no child slot,
-wire updates and matching client presents. Inspect both colors during playback
-without further input. A client may skip intermediate frames.
+using the literal host. The overlapping DOM label now makes this a denial
+check: require the label over a gray rectangle, no video marker or video
+asset on the wire, and no stale frame after seek, playback or reset. Same-origin
+video also requires an unobstructed, fully visible 1:1 draw without child slots.
+Use [clear.html](CLEAR.md) for the unobstructed playback check.
 
 Click **Cross-origin source**: the same element reloads the same silent clip
 from `localhost` without CORS. Require **Cross-origin video ready** in the
 title, a gray video rectangle with partial status, the overlapping DOM
-label, zero exported images and no stale square. Reload the original URL for a fresh blue frame. Navigate away to
+label, zero exported images and no stale square. Reload the original URL and verify the overlap still denies video. Navigate away to
 [the child-frame check](../embedded-frame/README.md) and verify the parent
 slot and child updates. Stop both fixtures and the disposable pair.
 

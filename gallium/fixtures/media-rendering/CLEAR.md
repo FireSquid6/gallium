@@ -39,7 +39,7 @@ a title change alone is not evidence that the next frame has arrived.
   unmute, then stop: empty element, no retained frame or sound.
 * Reload, play, switch to Cross or Redirect. Expect the gray player placeholder
   and silence even if the browser reports playing. Check `video.html` as well:
-  original silent VP8 still seeks from blue to red and loops without audio.
+  its overlapping label must now suppress the video even on the original origin.
 * Check Ctrl+Shift+R (new base, no old queue), takeover from a second attachment,
   new tab and disconnect. Observers may still see their selected page, never
   hear it. Run `python3 -B gallium/server/media_test.py HOST BUILD_ID CLEAR_URL`

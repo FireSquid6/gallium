@@ -974,20 +974,17 @@ std::shared_ptr<Frame> ParseCapture(int source,
       if (op[0] != "image") {
         continue;
       }
-      const auto& kind =
-          (*state->FindDict("assets")->FindList(op[5].GetString()))[0];
+      const auto& asset =
+          *state->FindDict("assets")->FindList(op[5].GetString());
+      const auto& kind = asset[0];
       if (selected) {
         if (&item != &ops.back() || op.size() != 6 ||
             (kind != "image" && kind != "video-zlib")) {
           return nullptr;
         }
-        if (video.request != -1) {
-          const auto& asset =
-              *state->FindDict("assets")->FindList(op[5].GetString());
-          visible = !slots && op[3].GetDouble() == asset[1].GetInt() &&
-                    op[4].GetDouble() == asset[2].GetInt() &&
-                    Visible(*state, ordinal - 1);
-        }
+        visible = !slots && op[3].GetDouble() == asset[1].GetInt() &&
+                  op[4].GetDouble() == asset[2].GetInt() &&
+                  Visible(*state, ordinal - 1);
         ++draws;
       } else if (kind == "video-zlib") {
         return nullptr;

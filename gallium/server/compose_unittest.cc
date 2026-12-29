@@ -1432,7 +1432,7 @@ TEST(MediaExport, CurrentPlayerOnly) {
   EXPECT_FALSE(players.Allows({5, 1}, false));
 }
 
-TEST_F(ComposeTest, DirectVideoRequiresVisibleNativeResolution) {
+TEST_F(ComposeTest, SelectedVideoRequiresVisibleNativeResolution) {
   auto* layers = root.state.FindDict("layers");
   auto video = layers->FindDict("1")->Clone();
   video.Set("id", 2);
@@ -1452,18 +1452,23 @@ TEST_F(ComposeTest, DirectVideoRequiresVisibleNativeResolution) {
   auto parse = [&] {
     auto json = *base::WriteJson(root.state);
     auto direct = ParseCapture(1, json, 0, selected);
-    Video batch{1, 3, mojom::kSegmentVideo};
-    auto segmented = ParseCapture(1, json, 0, batch);
-    EXPECT_TRUE(segmented);
-    if (segmented && direct) {
-      EXPECT_EQ(segmented->video, direct->video.layer ? batch : Video());
-      EXPECT_EQ(segmented->state, direct->state);
+    for (Video source : {Video{1, 3}, Video{1, 3, mojom::kSegmentVideo}}) {
+      auto frame = ParseCapture(1, json, 0, source);
+      EXPECT_TRUE(frame);
+      if (frame && direct) {
+        EXPECT_EQ(frame->video, direct->video.layer ? source : Video());
+        EXPECT_EQ(frame->state, direct->state);
+      }
     }
     return direct;
   };
   EXPECT_FALSE(ParseCapture(1, *base::WriteJson(root.state), 0, {1, 3, -2}));
   ASSERT_TRUE(parse());
   EXPECT_EQ(parse()->video, selected);
+  auto slotted = ParseCapture(1, *base::WriteJson(root.state), 1, {1, 3});
+  ASSERT_TRUE(slotted);
+  EXPECT_EQ(slotted->video, Video());
+  EXPECT_FALSE(base::WriteJson(slotted->state)->contains(id));
   auto& draw = layers->FindDict("2")->FindList("ops")->back().GetList();
   draw[3] = base::Value(2);
   EXPECT_EQ(parse()->video, Video());
@@ -1489,7 +1494,7 @@ TEST_F(ComposeTest, DirectVideoRequiresVisibleNativeResolution) {
   EXPECT_FALSE(hidden->state.FindDict("assets")->contains(id));
 }
 
-TEST_F(ComposeTest, ObserverRetiresVideoButKeepsIndependentRawDraw) {
+TEST_F(ComposeTest, SharedRawVideoNeedsIndependentDrawProof) {
   auto* layers = root.state.FindDict("layers");
   auto video = layers->FindDict("1")->Clone();
   video.Set("id", 2);
@@ -1520,15 +1525,31 @@ TEST_F(ComposeTest, ObserverRetiresVideoButKeepsIndependentRawDraw) {
   EXPECT_EQ(observer->video, Video());
   EXPECT_FALSE(base::WriteJson(observer->state)->contains(id));
   EXPECT_TRUE(composed->state.FindDict("assets")->contains(id));
-  layers->FindDict("1")->FindList("ops")->Append(std::move(draw));
-  frame = parse({1, 0});
-  ASSERT_TRUE(frame);
-  observer = WithoutVideo(*frame);
-  EXPECT_TRUE(ValidCapture(observer->state, 0));
-  EXPECT_TRUE(observer->state.FindDict("assets")->contains(id));
-  EXPECT_FALSE(
-      base::WriteJson(*observer->state.FindDictByDottedPath("layers.2"))
-          ->contains(id));
+  auto* ops = layers->FindDict("1")->FindList("ops");
+  ops->Append(std::move(draw));
+  auto deny = [](int, int, bool) { return false; };
+  ASSERT_TRUE(frame = parse({1, 0}));
+  EXPECT_FALSE(frame->AdmitDraws({}, deny));
+  auto& geometry = *layers->FindListByDottedPath("2.geometry");
+  geometry[8] = base::Value(-1);
+  ASSERT_TRUE(frame = parse({1, 0}));
+  EXPECT_EQ(frame->video, Video());
+  EXPECT_FALSE(frame->AdmitDraws({}, deny));
+
+  auto& canvas = ops->back().GetList();
+  for (int value : {0, 0, 1, 1, 1, 0}) {
+    canvas.Append(value);
+  }
+  canvas.Append(true);
+  canvas.Append(false);
+  std::vector<mojom::DisplayDrawPtr> draws;
+  draws.push_back(mojom::DisplayDraw::New(0, mojom::kCanvasDraw, 0, 0, 1, 1, 0,
+                                          0, 1, 1, false, nullptr));
+  ASSERT_TRUE(frame = parse({1, 0}));
+  ASSERT_TRUE(frame->AdmitDraws(draws, deny));
+  EXPECT_TRUE(frame->state.FindDict("assets")->contains(id));
+  EXPECT_FALSE(base::WriteJson(*frame->state.FindDictByDottedPath("layers.2"))
+                   ->contains(id));
 }
 
 TEST_F(ComposeTest, NoUnclaimedCompressedVideoOrStalePublication) {
@@ -1553,6 +1574,13 @@ TEST_F(ComposeTest, NoUnclaimedCompressedVideoOrStalePublication) {
   EXPECT_FALSE(ParseCapture(1, json, 0, {}));
   auto frame = ParseCapture(1, json, 0, {1, 3});
   ASSERT_TRUE(frame);
+  EXPECT_EQ(frame->video.layer, 1);
+  auto* geometry = layers->FindListByDottedPath("2.geometry");
+  (*geometry)[2] = base::Value(3);
+  auto clipped = ParseCapture(1, *base::WriteJson(root.state), 0, {1, 3});
+  ASSERT_TRUE(clipped);
+  EXPECT_EQ(clipped->video, Video());
+  EXPECT_FALSE(base::WriteJson(clipped->state)->contains(id));
   auto controller = ImagePublication::Publish(frame, 1, 2, 3, nullptr);
   auto observer =
       ImagePublication::Publish(WithoutVideo(*frame), 1, 0, 4, nullptr);
