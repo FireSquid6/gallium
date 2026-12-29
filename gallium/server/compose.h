@@ -15,6 +15,7 @@
 #include "base/functional/function_ref.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
+#include "base/synchronization/atomic_flag.h"
 #include "base/values.h"
 #include "components/viz/common/surfaces/surface_id.h"
 #include "gallium/protocol/scroll.h"
@@ -30,8 +31,11 @@ struct ImageOrigin {
   int request = -1;
   int64_t version = -1;
   gfx::Rect crop = {};
+  std::shared_ptr<const base::AtomicFlag> revoked = {};
   bool operator==(const ImageOrigin&) const = default;
 };
+using ImageApproval = base::FunctionRef<std::shared_ptr<const base::AtomicFlag>(
+    const mojom::DisplayDraw&)>;
 using ImageChain = std::vector<ImageOrigin>;
 using ImageSources = std::vector<ImageChain>;
 using ImageRefs = std::map<std::string, ImageSources>;
@@ -75,7 +79,7 @@ struct Frame {
   bool has_inline_draw = false;
   void PinImages(ImageOrigin source_frame);
   bool AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
-                  base::FunctionRef<bool(int, int, bool)> approved,
+                  ImageApproval approved,
                   bool standalone = true);
 };
 

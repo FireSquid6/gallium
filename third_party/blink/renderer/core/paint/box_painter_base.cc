@@ -1147,12 +1147,18 @@ inline bool PaintFastBottomLayer(const Document& document,
       background.Repeat().x == EFillRepeat::kNoRepeatFill &&
       background.Repeat().y == EFillRepeat::kNoRepeatFill &&
       !info.is_rounded_fill && composite_op == SkBlendMode::kSrcOver &&
-      !info.image->IsCorsSameOrigin()) {
-    image_animation.gallium_hint =
-        base::MakeRefCounted<cc::GalliumImageHint>(cc::PaintImage());
-    ImagePainter::ObserveBackground(*node, context, *info.image, *image,
+      info.image) {
+    if (info.image->IsCorsSameOrigin()) {
+      ImagePainter::ObserveReadable(*node, info.image->CachedImage(), *image,
                                     src_rect, image_border.Rect(),
-                                    *image_animation.gallium_hint);
+                                    image_animation);
+    } else {
+      image_animation.gallium_hint =
+          base::MakeRefCounted<cc::GalliumImageHint>(cc::PaintImage());
+      ImagePainter::ObserveBackground(*node, context, *info.image, *image,
+                                      src_rect, image_border.Rect(),
+                                      *image_animation.gallium_hint);
+    }
   }
   context.DrawImageRRect(
       *image, Image::kSyncDecode, image_auto_dark_mode,

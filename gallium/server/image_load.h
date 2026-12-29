@@ -7,6 +7,8 @@
 
 #include <stdint.h>
 
+#include "base/synchronization/atomic_flag.h"
+#include "gallium/server/export.mojom-forward.h"
 #include "gallium/server/segment_receipts.h"
 
 namespace base {
@@ -40,9 +42,8 @@ bool ApprovedMediaLoad(content::RenderFrameHost& host,
                        int request,
                        int player,
                        bool audio);
-bool ApprovedImageLoad(content::RenderFrameHost& host,
-                       int request,
-                       int bytes,
-                       bool webp);
+std::shared_ptr<const base::AtomicFlag> ApprovedImageLoad(
+    content::RenderFrameHost& host,
+    const mojom::DisplayDraw& draw);
 }  // namespace gallium
 #endif  // GALLIUM_SERVER_IMAGE_LOAD_H_

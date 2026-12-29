@@ -333,8 +333,9 @@ void BitmapImage::Draw(cc::PaintCanvas* canvas,
                 .TakePaintImage();
   }
 
-  if (image.is_read_back_disallowed() &&
-      draw_options.image_node_animation_info) {
+  if (draw_options.image_node_animation_info &&
+      (image.is_read_back_disallowed() ||
+       image.animation_type() == PaintImage::AnimationType::kStatic)) {
     image.gallium_hint = draw_options.image_node_animation_info->gallium_hint;
   }
 

@@ -7,6 +7,7 @@
 #include "third_party/blink/renderer/core/layout/layout_box_model_object.h"
 #include "third_party/blink/renderer/core/layout/layout_image_resource.h"
 #include "third_party/blink/renderer/core/layout/svg/layout_svg_image.h"
+#include "third_party/blink/renderer/core/paint/image_painter.h"
 #include "third_party/blink/renderer/core/paint/paint_auto_dark_mode.h"
 #include "third_party/blink/renderer/core/paint/paint_info.h"
 #include "third_party/blink/renderer/core/paint/scoped_svg_paint_state.h"
@@ -18,6 +19,7 @@
 #include "third_party/blink/renderer/core/svg/svg_element.h"
 #include "third_party/blink/renderer/core/svg/svg_image_element.h"
 #include "third_party/blink/renderer/platform/graphics/graphics_context.h"
+#include "third_party/blink/renderer/platform/graphics/image_node_animation_info.h"
 #include "third_party/blink/renderer/platform/graphics/paint/drawing_recorder.h"
 #include "third_party/blink/renderer/platform/graphics/scoped_image_rendering_settings.h"
 #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
@@ -143,12 +145,17 @@ void SVGImagePainter::PaintForeground(const PaintInfo& paint_info) {
   auto image_auto_dark_mode = ImageClassifierHelper::GetImageAutoDarkMode(
       *layout_svg_image_.GetFrame(), layout_svg_image_.Style(), dest_rect,
       src_rect);
+  ImageNodeAnimationInfo animation;
+  ImagePainter::ObserveReadable(*image_element, image_resource.CachedImage(),
+                                *image, src_rect, dest_rect, animation);
   paint_info.context.DrawImage(
       *image, decode_mode, image_auto_dark_mode,
       ComputeReportPaintTiming(layout_svg_image_, *image,
                                image_resource.CachedImage(), paint_info.context,
                                gfx::ToEnclosingRect(dest_rect)),
-      dest_rect, &src_rect, SkBlendMode::kSrcOver, respect_orientation);
+      dest_rect, &src_rect, SkBlendMode::kSrcOver, respect_orientation,
+      Image::ImageClampingMode::kClampImageToSourceRect,
+      animation.gallium_hint ? &animation : nullptr);
 }
 
 }  // namespace blink

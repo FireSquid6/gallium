@@ -9,8 +9,14 @@
 #include "base/rand_util.h"
 #include "base/strings/string_number_conversions.h"
 #include "gallium/protocol/session.h"
+#include "gallium/server/image_receipt.h"
 
 namespace gallium {
+
+ImageReceipt::ImageReceipt(int request) : request_(request) {}
+ImageReceipt::~ImageReceipt() {
+  Revoke();
+}
 
 ImagePublication::Ptr ImagePublication::Publish(
     std::shared_ptr<const Frame> frame,
@@ -182,6 +188,24 @@ ImageGrants::Result ImageGrants::SendImages(Current current,
   if (!Ready() || !sent || !current(sent)) {
     return Result::kCancelled;
   }
+  auto revoked = [&](const std::string& id) {
+    auto source = sent->sources.find(id);
+    if (source == sent->sources.end()) {
+      return false;  // Malformed queues still fail validation below.
+    }
+    for (const auto& chain : *source->second) {
+      for (const auto& origin : chain) {
+        if (origin.revoked && origin.revoked->IsSet()) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  std::erase_if(ready, revoked);
+  if (ready.empty()) {
+    return Result::kCancelled;
+  }
   ImageChunks batch{{sent->view, {}}, generation, sent->commit, {}};
   size_t remaining = kImageChunkBytes;
   std::vector<size_t> advances;
@@ -215,7 +239,8 @@ ImageGrants::Result ImageGrants::SendImages(Current current,
   if (!json || json->size() > kMaxSnapshotBytes) {
     return Result::kFailed;
   }
-  if (!current(sent)) {
+  if (!current(sent) ||
+      std::any_of(ready.begin(), ready.begin() + advances.size(), revoked)) {
     return Result::kCancelled;
   }
   // Handoff cannot be recalled. Even on concurrent revocation the ACK must

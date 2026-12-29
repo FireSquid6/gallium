@@ -2140,8 +2140,8 @@ void Publish(content::ChildProcessId process,
                     match->GetDocumentToken().value()});
   if (!frame->AdmitDraws(
           stamp->draws,
-          [&](int request, int length, bool webp) {
-            return ApprovedImageLoad(*match, request, length, webp);
+          [&](const mojom::DisplayDraw& draw) {
+            return ApprovedImageLoad(*match, draw);
           },
           match == main && slots.empty() && !stamp->mover &&
               !frame->video.layer)) {

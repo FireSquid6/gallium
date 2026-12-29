@@ -17,6 +17,7 @@
 #include "base/test/test_discardable_memory_allocator.h"
 #include "cc/paint/display_item_list.h"
 #include "cc/paint/draw_looper.h"
+#include "cc/paint/gallium_draw.h"
 #include "cc/paint/paint_image_builder.h"
 #include "cc/paint/paint_image_generator.h"
 #include "cc/paint/paint_op.h"
@@ -47,13 +48,14 @@ namespace {
 template <typename Draw>
 std::string Encode(Draw draw,
                    const SkRRect* mask = nullptr,
-                   std::optional<gfx::Rect> footprint = std::nullopt) {
+                   std::optional<gfx::Rect> footprint = std::nullopt,
+                   const base::UnguessableToken* document = nullptr) {
   auto list = base::MakeRefCounted<cc::DisplayItemList>();
   list->StartPaint();
   draw(*list);
   list->EndPaintOfUnpaired(gfx::Rect(96, 96));
   list->Finalize();
-  return EncodePictureForTesting(*list, mask, footprint);
+  return EncodePictureForTesting(*list, mask, footprint, nullptr, 0, document);
 }
 
 PageResult Replay(std::string_view json) {
@@ -345,7 +347,9 @@ class NoDecodeGenerator : public cc::PaintImageGenerator {
       std::vector<cc::FrameMetadata> frames = {cc::FrameMetadata()})
       : PaintImageGenerator(SkImageInfo::MakeN32Premul(size, size),
                             {},
-                            std::move(frames)) {}
+                            std::move(frames)) {
+    metadata_.image_type = cc::ImageType::kPNG;
+  }
   sk_sp<const SkData> GetEncodedData() const override { return nullptr; }
   bool GetPixels(SkPixmap pixels,
                  size_t,
@@ -370,7 +374,7 @@ class NoDecodeGenerator : public cc::PaintImageGenerator {
   }
 
  private:
-  const cc::ImageHeaderMetadata metadata_;
+  cc::ImageHeaderMetadata metadata_;
 };
 
 class SignalGenerator final : public NoDecodeGenerator {
@@ -881,10 +885,7 @@ TEST(ExportTest, RedactsRestrictedGeneratorBeforeDecode) {
   authorize(16);
   expect_redacted(encode(hinted));
   authorize(32);
-  auto page = Replay(encode(hinted, Group::kNone, /*crop=*/true));
-  ASSERT_TRUE(page);
-  EXPECT_EQ(page->bitmap.getColor(31, 15), SK_ColorRED);
-  EXPECT_EQ(page->bitmap.getColor(40, 15), SK_ColorGREEN);
+  expect_redacted(encode(hinted, Group::kNone, /*crop=*/true));
   EXPECT_TRUE(hinted.is_read_back_disallowed());
   expect_redacted(encode(image));
   hinted.gallium_hint->revoked.Set();
@@ -906,7 +907,54 @@ class RejectingGenerator final : public NoDecodeGenerator {
   int attempts = 0;
 };
 
+cc::PaintImage MarkReadable(const cc::PaintImage& image,
+                            const base::UnguessableToken& document,
+                            SkRect src,
+                            SkRect dst) {
+  auto marked = image;
+  marked.gallium_hint =
+      base::MakeRefCounted<cc::GalliumImageHint>(cc::PaintImage());
+  cc::BindGalliumDraw(
+      *marked.gallium_hint,
+      {document, 7, 123, image.GetKeyForFrame(0), src, dst, image});
+  return marked;
+}
+
+TEST(ExportTest, StaticMarkerRejectsSameSizeSubstitutionAndStaleDraw) {
+  auto document = base::UnguessableToken::Create();
+  const auto rect = SkRect::MakeWH(8, 8);
+  auto make = [](sk_sp<cc::PaintImageGenerator> generator) {
+    return cc::PaintImageBuilder::WithDefault()
+        .set_id(42)
+        .set_paint_image_generator(std::move(generator))
+        .TakePaintImage();
+  };
+  auto original = make(sk_make_sp<AuthorizedGenerator>(8));
+  auto marked = MarkReadable(original, document, rect, rect);
+  auto count = [&](const cc::PaintImage& image, SkRect src) {
+    const auto json = Encode(
+        [&](cc::DisplayItemList& display) {
+          cc::PaintFlags flags;
+          display.push<cc::DrawImageRectOp>(
+              image, src, rect, SkSamplingOptions(), &flags,
+              SkCanvas::kStrict_SrcRectConstraint);
+        },
+        nullptr, std::nullopt, &document);
+    auto frame = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
+    return frame->FindDict("assets")->size();
+  };
+  EXPECT_EQ(count(original, rect), 0u);
+  EXPECT_EQ(count(marked, rect), 1u);
+  EXPECT_EQ(count(marked, SkRect::MakeWH(4, 8)), 0u);
+  auto other = make(sk_make_sp<NoDecodeGenerator>(8));
+  other.gallium_hint = marked.gallium_hint;
+  EXPECT_EQ(count(other, rect), 0u);
+  document = base::UnguessableToken::Create();
+  EXPECT_EQ(count(marked, rect), 0u);
+}
+
 TEST(ExportTest, FailedReadableDecodesConsumeWorkButEmitNoAssets) {
+  const auto document = base::UnguessableToken::Create();
   auto make = [](sk_sp<cc::PaintImageGenerator> generator) {
     return cc::PaintImageBuilder::WithDefault()
         .set_id(cc::PaintImage::GetNextId())
@@ -917,19 +965,23 @@ TEST(ExportTest, FailedReadableDecodesConsumeWorkButEmitNoAssets) {
   for (int size : {400, 8}) {
     auto rejected = sk_make_sp<RejectingGenerator>(size);
     const auto image = make(rejected);
-    const auto json = Encode([&](cc::DisplayItemList& display) {
-      cc::PaintFlags flags;
-      auto draw = [&](const cc::PaintImage& source, int x) {
-        display.push<cc::DrawImageRectOp>(
-            source, SkRect::MakeWH(source.width(), source.height()),
-            SkRect::MakeXYWH(x, 0, 8, 8), SkSamplingOptions(), &flags,
-            SkCanvas::kStrict_SrcRectConstraint);
-      };
-      for (int i = 0; i < 33; ++i) {
-        draw(image, 0);
-      }
-      draw(small, 8);
-    });
+    const auto json = Encode(
+        [&](cc::DisplayItemList& display) {
+          cc::PaintFlags flags;
+          auto draw = [&](const cc::PaintImage& source, int x) {
+            const auto src = SkRect::MakeWH(source.width(), source.height());
+            const auto dst = SkRect::MakeXYWH(x, 0, 8, 8);
+            display.push<cc::DrawImageRectOp>(
+                MarkReadable(source, document, src, dst), src, dst,
+                SkSamplingOptions(), &flags,
+                SkCanvas::kStrict_SrcRectConstraint);
+          };
+          for (int i = 0; i < 33; ++i) {
+            draw(image, 0);
+          }
+          draw(small, 8);
+        },
+        nullptr, std::nullopt, &document);
     EXPECT_EQ(rejected->attempts, size == 400 ? 3 : 32);
     auto frame = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
     ASSERT_TRUE(frame);
@@ -965,17 +1017,21 @@ TEST(ExportTest, ShrinksOversizedStaticImagesWithinTheTotalBudget) {
           .set_id(cc::PaintImage::GetNextId())
           .set_paint_image_generator(sk_make_sp<SplitGenerator>())
           .TakePaintImage();
-  const auto json = Encode([&](cc::DisplayItemList& display) {
-    cc::PaintFlags flags;
-    auto draw = [&](SkRect src, float y) {
-      display.push<cc::DrawImageRectOp>(
-          image, src, SkRect::MakeXYWH(0, y, 96, 32), SkSamplingOptions(),
-          &flags, SkCanvas::kStrict_SrcRectConstraint);
-    };
-    draw(SkRect::MakeWH(1024, 1024), 0);
-    draw(SkRect::MakeLTRB(512, 0, 1024, 1024), 32);
-    draw(SkRect::MakeWH(1024, 1024), 64);
-  });
+  const auto document = base::UnguessableToken::Create();
+  const auto json = Encode(
+      [&](cc::DisplayItemList& display) {
+        cc::PaintFlags flags;
+        auto draw = [&](SkRect src, float y) {
+          const auto dst = SkRect::MakeXYWH(0, y, 96, 32);
+          display.push<cc::DrawImageRectOp>(
+              MarkReadable(image, document, src, dst), src, dst,
+              SkSamplingOptions(), &flags, SkCanvas::kStrict_SrcRectConstraint);
+        };
+        draw(SkRect::MakeWH(1024, 1024), 0);
+        draw(SkRect::MakeLTRB(512, 0, 1024, 1024), 32);
+        draw(SkRect::MakeWH(1024, 1024), 64);
+      },
+      nullptr, std::nullopt, &document);
   EXPECT_NE(json.find(R"(["static",96,32,)"), std::string::npos);
   EXPECT_EQ(json.find(R"(["static",512,512,)"), std::string::npos);
   auto page = Replay(json);

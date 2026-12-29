@@ -181,18 +181,14 @@ def check(bridge, build, mode):
         assert not page.ops('image')
         if mode == 'on':
             assert len(cdn.requests) == 2, cdn.requests
-            page.allowed = {'granted'}
             cdn.release.set()
             cdn.overflow_cancelled.wait()
-            page.wait(lambda: page.chunks == {'granted'} and len(page.ops('image')) == 1)
-            assert len(page.ops('protected-image')) == 9
-            assert any(op[1] == .5 for op in page.ops('layer')), page.ops('layer')
-            assert page.ops('image')[0][1:5] == [32, 0, 32, 64]
-            assert page.ops('image')[0][6:] == [0, 0, 32, 64, 1, 0, True, False]
-            print('PASS released retry, distinct authorized RGBA only, crop and stream cap')
         click(page)
         page.wait(lambda: page.state['title'].startswith('again '))
         assert page.state['title'] == 'again ' + before and before.endswith(' null')
+        assert not page.chunks and not page.ops('image')
+        assert len(page.ops('protected-image')) == 10
+        assert any(op[1] == .5 for op in page.ops('layer')), page.ops('layer')
         assert not page.errors or set(page.errors) == {'waiting'}, page.errors
         assert all(headers.get('Cookie') == 'proof=yes' for _, headers in cdn.originals)
         if mode == 'off':
@@ -203,7 +199,7 @@ def check(bridge, build, mode):
             for _, headers in cdn.requests:
                 assert headers['Origin'] == site.url and headers['Sec-Fetch-Dest'] == 'image'
                 assert not any(key in headers for key in ('Cookie', 'Authorization', 'Referer'))
-            print('PASS omit, no referrer, deny, redirect, duplicate, query and resource timing')
+            print('PASS retry remains protected, omit, no referrer, deny, redirect, duplicate, query and resource timing')
             for path in ('/replace', '/navigate'):
                 navigate(path)
                 cdn.started[path].wait()

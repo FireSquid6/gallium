@@ -10,6 +10,7 @@
 #include "base/no_destructor.h"
 #include "base/strings/string_number_conversions.h"
 #include "content/public/browser/render_frame_host.h"
+#include "gallium/server/image_receipt.h"
 #include "gallium/server/segment_receipts.h"
 #include "mojo/public/cpp/bindings/remote.h"
 #include "mojo/public/cpp/bindings/self_owned_receiver.h"
@@ -41,7 +42,7 @@ struct Loads {
     int player = -1;
     bool audio = false;
   };
-  std::map<int, Load> entries;
+  std::map<int, ImageReceipt> entries;
   std::map<int, Load> media;
   SegmentReceipts segments;
   ~Loads() { Pages().erase(key); }
@@ -76,12 +77,48 @@ bool CompleteMedia(const URLResponseHead& head, bool audio) {
                  base::NumberToString(size);
 }
 
+mojom::ImageInput ReadableInput(const URLResponseHead& head,
+                                FetchResponseType expected) {
+  using Input = mojom::ImageInput;
+  const bool cors = expected == FetchResponseType::kCors;
+  const auto& headers = *head.headers;
+  if ((!cors && expected != FetchResponseType::kBasic) ||
+      head.response_type != expected ||
+      (cors && head.request_include_credentials) ||
+      headers.response_code() != 200 || !head.network_accessed ||
+      head.was_fetched_via_service_worker || head.was_fetched_via_cache ||
+      head.is_validated || head.async_revalidation_requested ||
+      head.was_in_prefetch_cache || head.is_signed_exchange_inner_response ||
+      head.is_web_bundle_inner_response || head.did_use_shared_dictionary ||
+      !head.client_side_content_decoding_types.empty() ||
+      headers.HasHeader("Content-Range") ||
+      headers.HasHeader("Content-Encoding") ||
+      headers.HasHeader("Transfer-Encoding") || head.content_length <= 0 ||
+      head.content_length > 4 * 1024 * 1024 ||
+      headers.GetNormalizedHeader("Content-Length") !=
+          base::NumberToString(head.content_length) ||
+      headers.GetNormalizedHeader("Content-Type") != head.mime_type) {
+    return Input::kInline;
+  }
+  if (head.mime_type == "image/png") {
+    return cors ? Input::kCorsPng : Input::kBasicPng;
+  }
+  if (head.mime_type == "image/jpeg") {
+    return cors ? Input::kCorsJpeg : Input::kBasicJpeg;
+  }
+  if (head.mime_type == "image/webp") {
+    return cors ? Input::kCorsWebp : Input::kBasicWebp;
+  }
+  return Input::kInline;
+}
+
 class Response final : public URLLoaderClient {
  public:
   Response(std::shared_ptr<Loads> loads,
            int request,
            RequestDestination destination,
            bool segment,
+           FetchResponseType expected,
            mojo::PendingRemote<URLLoaderClient> client)
       : loads_(std::move(loads)),
         request_(request),
@@ -89,6 +126,7 @@ class Response final : public URLLoaderClient {
                destination == RequestDestination::kAudio),
         audio_(destination == RequestDestination::kAudio),
         segment_(segment),
+        expected_(expected),
         client_(std::move(client)) {}
 
  private:
@@ -105,6 +143,13 @@ class Response final : public URLLoaderClient {
           (!segment_ || headers->response_code() == 200)) {
         length_ = head->content_length;
       }
+    } else if (expected_ != FetchResponseType::kOpaque) {
+      if (!redirected_ && body && headers) {
+        input_ = ReadableInput(*head, expected_);
+        if (input_ != mojom::ImageInput::kInline) {
+          length_ = head->content_length;
+        }
+      }
     } else if (!redirected_ && body && headers &&
                headers->response_code() == 200 &&
                head->response_type == FetchResponseType::kOpaque &&
@@ -120,7 +165,8 @@ class Response final : public URLLoaderClient {
                !headers->HasHeaderValue("Cache-Control", "private") &&
                head->content_length > 0 && head->content_length <= 512 * 1024) {
       length_ = head->content_length;
-      webp_ = head->mime_type == "image/webp";
+      input_ = head->mime_type == "image/webp" ? mojom::ImageInput::kOpaqueWebp
+                                               : mojom::ImageInput::kOpaqueJpeg;
     }
     client_->OnReceiveResponse(std::move(head), std::move(body),
                                std::move(metadata));
@@ -152,14 +198,19 @@ class Response final : public URLLoaderClient {
       }
       VLOG(1) << "gallium segment request=" << request_ << " bytes="
               << (complete ? length_ : 0);
-    } else {
-      auto& entry = (media_ ? loads_->media : loads_->entries).at(request_);
+    } else if (media_) {
+      auto& entry = loads_->media.at(request_);
       if (!entry.bytes && complete) {
-        entry = {length_, webp_, -1, audio_};
+        entry = {length_, false, -1, audio_};
       }
-      if (media_) {
-        VLOG(1) << "gallium direct request=" << request_ << " bytes=" << entry.bytes;
-      }
+      VLOG(1) << "gallium direct request=" << request_
+              << " bytes=" << entry.bytes;
+    } else if (complete && !redirected_ &&
+               (expected_ == FetchResponseType::kOpaque ||
+                !status.exists_in_cache)) {
+      loads_->entries.at(request_).Complete(length_, input_);
+      VLOG(1) << "gallium image request=" << request_ << " bytes=" << length_
+              << " input=" << static_cast<int>(input_);
     }
     client_->OnComplete(status);
   }
@@ -168,10 +219,11 @@ class Response final : public URLLoaderClient {
   const bool media_;
   const bool audio_;
   const bool segment_;
+  const FetchResponseType expected_;
   mojo::Remote<URLLoaderClient> client_;
   bool redirected_ = false;
   int length_ = 0;
-  bool webp_ = false;
+  mojom::ImageInput input_ = mojom::ImageInput::kInline;
 };
 
 class Factory final : public network::SelfDeletingURLLoaderFactory {
@@ -211,26 +263,39 @@ class Factory final : public network::SelfDeletingURLLoaderFactory {
         (request.load_flags & net::LOAD_DISABLE_CACHE) &&
         request.url.SchemeIs("https") && !request.IsRevalidating() &&
         !request.request_body && !request.headers.HasHeader("Range");
+    const bool same = loads_->origin.IsSameOriginWith(request.url);
+    const bool anonymous =
+        request.mode == RequestMode::kCors &&
+        request.credentials_mode == CredentialsMode::kSameOrigin;
     const bool image = request.destination == RequestDestination::kImage &&
-                       request.mode == RequestMode::kNoCors &&
+                       (request.mode == RequestMode::kNoCors || anonymous) &&
+                       !request.request_body && !request.IsRevalidating() &&
                        !request.headers.HasHeader("Range");
-    auto& entries = media ? loads_->media : loads_->entries;
+    const auto expected = same        ? FetchResponseType::kBasic
+                          : anonymous ? FetchResponseType::kCors
+                                      : FetchResponseType::kOpaque;
     if (loads_->media.contains(id)) {
       loads_->media[id].bytes = -1;
     } else if (loads_->entries.contains(id)) {
-      loads_->entries[id].bytes = -1;
+      loads_->entries.at(id).Revoke();
     } else if (!loads_->segments.InvalidateDuplicate(id) && id >= 0 &&
-               (segment || ((media || image) && entries.size() < 256)) &&
+               (segment || (media && loads_->media.size() < 256) ||
+                (image && loads_->entries.size() < 256)) &&
                request.method == "GET" &&
                request.request_initiator == loads_->origin &&
-               request.url.SchemeIsHTTPOrHTTPS() &&
-               !loads_->origin.IsSameOriginWith(request.url) &&
+               request.url.SchemeIsHTTPOrHTTPS() && (image || !same) &&
                !request.url.has_username() && !request.url.has_password() &&
                !request.headers.HasHeader("Authorization") &&
                (!segment || loads_->segments.Start(id))) {
-      if (!segment) entries.try_emplace(id);
-      auto response = std::make_unique<Response>(
-          loads_, id, request.destination, segment, std::move(client));
+      if (image) {
+        loads_->entries.try_emplace(id, id);
+      }
+      if (media) {
+        loads_->media.try_emplace(id);
+      }
+      auto response =
+          std::make_unique<Response>(loads_, id, request.destination, segment,
+                                     expected, std::move(client));
       mojo::MakeSelfOwnedReceiver(std::move(response),
                                   client.InitWithNewPipeAndPassReceiver());
     }
@@ -320,22 +385,22 @@ bool ApprovedMediaLoad(content::RenderFrameHost& host,
   return entry.player == player;
 }
 
-bool ApprovedImageLoad(content::RenderFrameHost& host,
-                       int request,
-                       int bytes,
-                       bool webp) {
-  if (!host.IsInPrimaryMainFrame() || !host.IsActive() || bytes <= 0) {
-    return false;
+std::shared_ptr<const base::AtomicFlag> ApprovedImageLoad(
+    content::RenderFrameHost& host,
+    const mojom::DisplayDraw& draw) {
+  if (!host.IsInPrimaryMainFrame() || !host.IsActive()) {
+    return nullptr;
   }
   auto it =
       Pages().find({host.GetFrameToken().value(), host.GetPageUkmSourceId()});
   if (it == Pages().end()) {
-    return false;
+    return nullptr;
   }
   auto loads = it->second.lock();
-  return loads && loads->origin == host.GetLastCommittedOrigin() &&
-         loads->entries.contains(request) &&
-         loads->entries.at(request).bytes == bytes &&
-         loads->entries.at(request).webp == webp;
+  if (!loads || loads->origin != host.GetLastCommittedOrigin() ||
+      !loads->entries.contains(draw.request)) {
+    return nullptr;
+  }
+  return loads->entries.at(draw.request).Approve(draw);
 }
 }  // namespace gallium

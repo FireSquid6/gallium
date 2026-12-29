@@ -19,11 +19,25 @@
 #include "gallium/protocol/session.h"
 #include "gallium/server/command_turn.h"
 #include "gallium/server/image_grants.h"
+#include "gallium/server/image_receipt.h"
 #include "media/base/clear_media_export.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace gallium {
 namespace {
+using Input = mojom::ImageInput;
+std::shared_ptr<const base::AtomicFlag> Approve(
+    const mojom::DisplayDraw& draw) {
+  return draw.request == 7 && draw.bytes == 123
+             ? std::make_shared<base::AtomicFlag>()
+             : nullptr;
+}
+
+std::shared_ptr<const base::AtomicFlag> UnexpectedLoad(
+    const mojom::DisplayDraw&) {
+  ADD_FAILURE();
+  return nullptr;
+}
 TEST(CommandTurnTest, QueuedInputYieldsToPaintAndNeverWaitsForPartialBody) {
   std::array<int, 2> sockets;
   ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets.data()), 0);
@@ -393,8 +407,8 @@ TEST_F(ComposeTest, BudgetPlaceholderOnlyDeniesOverlappingReadableDraws) {
         ops.Append(ops.front().Clone());
         ops.back().GetList()[1] = base::Value(x);
       }
-      draws.push_back(mojom::DisplayDraw::New(x, -1, 0, 19, 400, 400, 0, 0, 400,
-                                              400, false, nullptr));
+      draws.push_back(mojom::DisplayDraw::New(
+          x, 7, 123, 19, 400, 400, 0, 0, 400, 400, Input::kBasicPng, nullptr));
     }
     ops.Append(base::ListValue()
                    .Append("budget-image")
@@ -403,7 +417,7 @@ TEST_F(ComposeTest, BudgetPlaceholderOnlyDeniesOverlappingReadableDraws) {
                    .Append(1)
                    .Append(1));
     ASSERT_TRUE(ValidCapture(frame.state, 0));
-    ASSERT_TRUE(frame.AdmitDraws(draws, [](int, int, bool) { return false; }));
+    ASSERT_TRUE(frame.AdmitDraws(draws, Approve));
     EXPECT_TRUE(frame.images.contains(id));
     EXPECT_EQ(frame.state.FindDict("assets")->size(), 1u);
     EXPECT_EQ(ops[0].GetList()[0], "image");
@@ -435,10 +449,11 @@ TEST_F(ComposeTest, ReadableCoverageIsFinalAndPerDraw) {
   ASSERT_TRUE(ValidCapture(root.state, 0));
   std::vector<mojom::DisplayDrawPtr> draws;
   for (int index : {3, 5}) {
-    draws.push_back(mojom::DisplayDraw::New(
-        index, -1, 0, 19, 8, 4, index == 3 ? 0 : 4, 0, 4, 4, false, nullptr));
+    draws.push_back(mojom::DisplayDraw::New(index, 7, 123, 19, 8, 4,
+                                            index == 3 ? 0 : 4, 0, 4, 4,
+                                            Input::kBasicPng, nullptr));
   }
-  ASSERT_TRUE(root.AdmitDraws(draws, [](int, int, bool) { return false; }));
+  ASSERT_TRUE(root.AdmitDraws(draws, Approve));
   const auto& masked = ops[3].GetList()[5].GetString();
   EXPECT_NE(masked, original);
   EXPECT_EQ(ops[5].GetList()[5], original);
@@ -490,9 +505,9 @@ TEST_F(ComposeTest, ReadableClipThenOpaqueLinearRect) {
     }
     ASSERT_TRUE(ValidCapture(frame.state, 0));
     std::vector<mojom::DisplayDrawPtr> draws;
-    draws.push_back(mojom::DisplayDraw::New(3, -1, 0, 19, 4, 4, 0, 0, 4, 4,
-                                            false, nullptr));
-    ASSERT_TRUE(frame.AdmitDraws(draws, [](int, int, bool) { return false; }));
+    draws.push_back(mojom::DisplayDraw::New(3, 7, 123, 19, 4, 4, 0, 0, 4, 4,
+                                            Input::kCorsPng, nullptr));
+    ASSERT_TRUE(frame.AdmitDraws(draws, Approve));
     const auto& assets = *frame.state.FindDict("assets");
     EXPECT_FALSE(assets.contains(original));
     EXPECT_FALSE(frame.images.contains(original));
@@ -564,13 +579,11 @@ TEST_F(ComposeTest, InlineCoverageIsPerDrawAndNeverGranted) {
   ASSERT_TRUE(ValidCapture(root.state, 0));
   std::vector<mojom::DisplayDrawPtr> draws;
   draws.push_back(mojom::DisplayDraw::New(2, mojom::kCanvasDraw, 0, 0, 4, 1, 0,
-                                          0, 4, 1, false, nullptr));
+                                          0, 4, 1, Input::kInline, nullptr));
   draws.push_back(mojom::DisplayDraw::New(11, mojom::kAnimationDraw, 0, 19, 8,
-                                          1, 4, 0, 4, 1, false, nullptr));
-  ASSERT_TRUE(root.AdmitDraws(draws, [](int, int, bool) {
-    ADD_FAILURE();
-    return false;
-  }));
+                                          1, 4, 0, 4, 1, Input::kInline,
+                                          nullptr));
+  ASSERT_TRUE(root.AdmitDraws(draws, UnexpectedLoad));
   EXPECT_TRUE(root.images.empty());
   EXPECT_TRUE(root.has_inline_draw);
   auto* assets = root.state.FindDict("assets");
@@ -607,17 +620,11 @@ TEST_F(ComposeTest, BitmapGlyphNeedsExactNativePlacementAndFinalCoverage) {
     std::vector<mojom::DisplayDrawPtr> draws;
     if (version) {
       draws.push_back(mojom::DisplayDraw::New(
-          1, mojom::kBitmapGlyphDraw, 0, version, 7, 1, 0, 0, 4, 1, false,
+          1, mojom::kBitmapGlyphDraw, 0, version, 7, 1, 0, 0, 4, 1,
+          Input::kInline,
           mojom::BitmapGlyphMetrics::New(0.25f, 0.75f, 0, 1, 1, 2)));
     }
-    ASSERT_EQ(frame.AdmitDraws(
-                  draws,
-                  [](int, int, bool) {
-                    ADD_FAILURE();
-                    return false;
-                  },
-                  standalone),
-              valid);
+    ASSERT_EQ(frame.AdmitDraws(draws, UnexpectedLoad, standalone), valid);
     if (!valid) {
       return;
     }
@@ -673,11 +680,9 @@ TEST_F(ComposeTest, InlineDeniedWithoutCanonicalRootProof) {
     std::vector<mojom::DisplayDrawPtr> draws;
     if (purpose) {
       draws.push_back(mojom::DisplayDraw::New(0, purpose, 0, 0, 1, 1, 0, 0, 1,
-                                              1, false, nullptr));
+                                              1, Input::kInline, nullptr));
     }
-    ASSERT_EQ(frame.AdmitDraws(
-                  draws, [](int, int, bool) { return true; }, standalone),
-              valid);
+    ASSERT_EQ(frame.AdmitDraws(draws, UnexpectedLoad, standalone), valid);
     if (valid) {
       EXPECT_FALSE(frame.has_inline_draw);
       EXPECT_TRUE(frame.state.FindDict("assets")->empty());
@@ -692,6 +697,55 @@ TEST_F(ComposeTest, InlineDeniedWithoutCanonicalRootProof) {
   run(mojom::kAnimationDraw, true, R"(["matrix",2,0,0,2,0,0])", 0, true);
 }
 
+TEST_F(ComposeTest, ReadableRequiresExactLiveReceiptThroughHandoff) {
+  ImageReceipt receipt(7);
+  auto admit = [&](int request, int bytes, Input input, bool expected) {
+    auto frame = std::make_shared<Frame>(Example());
+    AddStatic(*frame, main, 'a', 1);
+    std::vector<mojom::DisplayDrawPtr> draws;
+    draws.push_back(mojom::DisplayDraw::New(0, request, bytes, 19, 1, 1, 0, 0,
+                                            1, 1, input, nullptr));
+    EXPECT_TRUE(frame->AdmitDraws(draws, [&](const mojom::DisplayDraw& draw) {
+      return receipt.Approve(draw);
+    }));
+    EXPECT_EQ(frame->images.size(), expected ? 1u : 0u);
+    EXPECT_EQ(frame->state.FindDict("assets")->size(), expected ? 1u : 0u);
+    return frame;
+  };
+  admit(7, 123, Input::kBasicPng, false);
+  receipt.Complete(123, Input::kBasicPng);
+  admit(8, 123, Input::kBasicPng, false);
+  admit(7, 122, Input::kBasicPng, false);
+  admit(7, 123, Input::kCorsPng, false);
+  admit(7, 123, Input::kBasicJpeg, false);
+  admit(7, 123, Input::kOpaqueJpeg, false);
+  auto frame = admit(7, 123, Input::kBasicPng, true);
+  auto live = ImagePublication::Publish(frame, 1, 2, 10, nullptr);
+  auto current = [&](const ImagePublication::Ptr& candidate) {
+    return candidate == live;
+  };
+  ImageGrants grants;
+  ImageGrants::Offers offers;
+  ASSERT_FALSE(frame->images.empty());
+  const auto& id = frame->images.begin()->first;
+  ASSERT_TRUE(grants.Pending(offers, id, 1, 1));
+  ASSERT_EQ(grants.Introduce(
+                live, true, "paint", current,
+                [](std::string_view) { return true; }, offers),
+            ImageGrants::Result::kSent);
+  ASSERT_TRUE(grants.Need(*ImageNeed{1, 10, {offers.at(id)}}.Encode(), live));
+  receipt.Revoke();
+  EXPECT_EQ(grants.SendImages(current,
+                              [](std::string_view) {
+                                ADD_FAILURE();
+                                return false;
+                              }),
+            ImageGrants::Result::kCancelled);
+  EXPECT_FALSE(grants.Ready());
+  receipt.Complete(123, Input::kBasicPng);
+  admit(7, 123, Input::kBasicPng, false);
+}
+
 TEST_F(ComposeTest, NoReadableFallbackWithoutProof) {
   auto run = [&](const char* after, bool standalone, bool stamped) {
     auto frame = Example();
@@ -703,12 +757,10 @@ TEST_F(ComposeTest, NoReadableFallbackWithoutProof) {
     ASSERT_TRUE(ValidCapture(frame.state, 0));
     std::vector<mojom::DisplayDrawPtr> draws;
     if (stamped) {
-      draws.push_back(mojom::DisplayDraw::New(0, -1, 0, 1, 1, 1, 0, 0, 1, 1,
-                                              false, nullptr));
+      draws.push_back(mojom::DisplayDraw::New(0, 7, 123, 1, 1, 1, 0, 0, 1, 1,
+                                              Input::kBasicPng, nullptr));
     }
-    ASSERT_EQ(frame.AdmitDraws(
-                  draws, [](int, int, bool) { return true; }, standalone),
-              stamped);
+    ASSERT_EQ(frame.AdmitDraws(draws, Approve, standalone), stamped);
     if (stamped) {
       EXPECT_TRUE(frame.images.empty());
       EXPECT_TRUE(frame.state.FindDict("assets")->empty());
@@ -733,13 +785,15 @@ TEST_F(ComposeTest, DisplayRequiresLiveLoadAndUnoccludedExactCrop) {
     auto id = AddStatic(frame, main, 'a', 1);
     std::vector<mojom::DisplayDrawPtr> draws;
     draws.push_back(mojom::DisplayDraw::New(before ? 1 : 0, 7, 123, 9, 2, 1, 1,
-                                            0, 1, 1, false, nullptr));
+                                            0, 1, 1, Input::kOpaqueJpeg,
+                                            nullptr));
     if (after) {
       ops->Append(*base::JSONReader::Read(after, base::JSON_PARSE_RFC));
     }
     ASSERT_TRUE(ValidCapture(frame.state, 0));
-    ASSERT_TRUE(frame.AdmitDraws(draws, [&](int request, int bytes, bool webp) {
-      return !webp && approved && request == 7 && bytes == 123;
+    ASSERT_TRUE(frame.AdmitDraws(draws, [&](const mojom::DisplayDraw& draw) {
+      return draw.input == Input::kOpaqueJpeg && approved ? Approve(draw)
+                                                          : nullptr;
     }));
     EXPECT_EQ(frame.state.FindDict("assets")->contains(id), visible);
     EXPECT_EQ(frame.images.contains(id), visible);
@@ -791,8 +845,8 @@ TEST_F(ComposeTest, DisplayChecksTranslatedPathHullAndRestoredClips) {
     ASSERT_TRUE(ValidCapture(frame.state, 0));
     std::vector<mojom::DisplayDrawPtr> draws;
     draws.push_back(mojom::DisplayDraw::New(index, 7, 123, 9, 1, 1, 0, 0, 1, 1,
-                                            false, nullptr));
-    ASSERT_TRUE(frame.AdmitDraws(draws, [](int, int, bool) { return true; }));
+                                            Input::kOpaqueJpeg, nullptr));
+    ASSERT_TRUE(frame.AdmitDraws(draws, Approve));
     EXPECT_EQ(frame.images.contains(id), visible);
   };
   run(10, true, true);
@@ -831,8 +885,8 @@ TEST_F(ComposeTest, DisplayRejectsInfluenceAfterDraw) {
     ASSERT_TRUE(ValidCapture(frame.state, 0));
     std::vector<mojom::DisplayDrawPtr> draws;
     draws.push_back(mojom::DisplayDraw::New(0, 7, 123, 9, 1, 1, 0, 0, 1, 1,
-                                            false, nullptr));
-    ASSERT_TRUE(frame.AdmitDraws(draws, [](int, int, bool) { return true; }));
+                                            Input::kOpaqueJpeg, nullptr));
+    ASSERT_TRUE(frame.AdmitDraws(draws, Approve));
     EXPECT_EQ(frame.images.contains(id), visible);
   };
   run(R"([["layer",1,3],["rect",10,0,1,1,"FF000000",true],["layer",1,6],
@@ -889,12 +943,12 @@ TEST_F(ComposeTest, ReflowChecksEveryLaterBannerDraw) {
     }
     ASSERT_TRUE(ValidCapture(frame.state, 0));
     std::vector<mojom::DisplayDrawPtr> draws;
-    draws.push_back(
-        mojom::DisplayDraw::New(0, 7, 123, 9, 6, 6, 0, 0, 6, 6, true, nullptr));
+    draws.push_back(mojom::DisplayDraw::New(0, 7, 123, 9, 6, 6, 0, 0, 6, 6,
+                                            Input::kOpaqueWebp, nullptr));
     bool approved = false;
-    ASSERT_TRUE(frame.AdmitDraws(draws, [&](int request, int bytes, bool webp) {
-      approved = request == 7 && bytes == 123 && webp;
-      return approved;
+    ASSERT_TRUE(frame.AdmitDraws(draws, [&](const mojom::DisplayDraw& draw) {
+      approved = draw.input == Input::kOpaqueWebp;
+      return approved ? Approve(draw) : nullptr;
     }));
     EXPECT_TRUE(approved);
     EXPECT_EQ(frame.images.contains(id), visible);
@@ -950,9 +1004,9 @@ TEST_F(ComposeTest, WebpRequiresFullAspectPreservingReduction) {
     ASSERT_TRUE(ValidCapture(frame.state, 0));
     std::vector<mojom::DisplayDrawPtr> draws;
     draws.push_back(mojom::DisplayDraw::New(0, 7, 123, 9, width, height, 0, 0,
-                                            crop, height, true, nullptr));
-    EXPECT_EQ(frame.AdmitDraws(draws, [](int, int, bool webp) { return webp; }),
-              valid);
+                                            crop, height, Input::kOpaqueWebp,
+                                            nullptr));
+    EXPECT_EQ(frame.AdmitDraws(draws, Approve), valid);
   };
   run(6, 6, 6, true);
   run(7, 6, 6, false);
@@ -1558,7 +1612,7 @@ TEST_F(ComposeTest, SharedRawVideoNeedsIndependentDrawProof) {
   EXPECT_TRUE(composed->state.FindDict("assets")->contains(id));
   auto* ops = layers->FindDict("1")->FindList("ops");
   ops->Append(std::move(draw));
-  auto deny = [](int, int, bool) { return false; };
+  auto deny = UnexpectedLoad;
   ASSERT_TRUE(frame = parse({1, 0}));
   EXPECT_FALSE(frame->AdmitDraws({}, deny));
   auto& geometry = *layers->FindListByDottedPath("2.geometry");
@@ -1575,7 +1629,7 @@ TEST_F(ComposeTest, SharedRawVideoNeedsIndependentDrawProof) {
   canvas.Append(false);
   std::vector<mojom::DisplayDrawPtr> draws;
   draws.push_back(mojom::DisplayDraw::New(0, mojom::kCanvasDraw, 0, 0, 1, 1, 0,
-                                          0, 1, 1, false, nullptr));
+                                          0, 1, 1, Input::kInline, nullptr));
   ASSERT_TRUE(frame = parse({1, 0}));
   ASSERT_TRUE(frame->AdmitDraws(draws, deny));
   EXPECT_TRUE(frame->state.FindDict("assets")->contains(id));

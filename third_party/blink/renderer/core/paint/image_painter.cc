@@ -42,6 +42,7 @@
 #include "third_party/blink/renderer/platform/graphics/paint/display_item_cache_skipper.h"
 #include "third_party/blink/renderer/platform/graphics/paint/drawing_recorder.h"
 #include "third_party/blink/renderer/platform/graphics/scoped_image_rendering_settings.h"
+#include "third_party/blink/renderer/platform/loader/fetch/resource_fetcher.h"
 #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 #include "third_party/blink/renderer/platform/weborigin/security_origin.h"
 #include "ui/gfx/geometry/rect_conversions.h"
@@ -205,6 +206,81 @@ void ObserveImage(const ImagePainter::StaticDraw& draw) {
   }
 }
 }  // namespace
+
+void ImagePainter::ObserveReadable(Node& node,
+                                   ImageResourceContent* content,
+                                   Image& image,
+                                   const gfx::RectF& src,
+                                   const gfx::RectF& dst,
+                                   ImageNodeAnimationInfo& animation) {
+  if (!cc::GetLayerTreeExport() || animation.gallium_hint || !content ||
+      !content->IsCorsSameOrigin() || !content->IsLoaded() ||
+      content->ErrorOccurred() || content->GetImage() != &image ||
+      !node.isConnected() || !node.GetLayoutObject()) {
+    return;
+  }
+  auto& document = node.GetDocument();
+  auto* bitmap = DynamicTo<BitmapImage>(image);
+  if (!document.IsActive() || !document.IsInOutermostMainFrame() || !bitmap ||
+      !bitmap->IsAllDataReceived() || !bitmap->FirstFrameIsComplete() ||
+      bitmap->MaybeAnimated() || !bitmap->HasDefaultOrientation() ||
+      bitmap->Size() != bitmap->DensityCorrectedSize()) {
+    return;
+  }
+
+  // The fetcher indexes by URL, but only the exact selected content can bind.
+  const auto& url = content->Url();
+  auto* resource =
+      DynamicTo<ImageResource>(document.Fetcher()->CachedResource(url));
+  if (!resource || resource->GetContent() != content || !resource->IsLoaded() ||
+      resource->ErrorOccurred() || resource->RedirectChainSize() ||
+      resource->IsCacheValidator() || resource->HasSuccessfulRevalidation() ||
+      !resource->EncodedSize() || resource->EncodedSize() > 4 * 1024 * 1024 ||
+      !url.ProtocolIsInHttpFamily() || content->IsAutomaticUpgrade()) {
+    return;
+  }
+  const auto& request = resource->GetResourceRequest();
+  const auto& response = resource->GetResponse();
+  const bool cors =
+      response.GetType() == network::mojom::FetchResponseType::kCors;
+  const auto* origin = document.GetExecutionContext()->GetSecurityOrigin();
+  if ((!cors &&
+       response.GetType() != network::mojom::FetchResponseType::kBasic) ||
+      origin->IsOpaque() || origin->CanRequest(url) == cors ||
+      !request.RequestorOrigin() ||
+      !request.RequestorOrigin()->IsSameOriginWith(origin) ||
+      request.GetRequestDestination() !=
+          network::mojom::RequestDestination::kImage ||
+      request.GetWebBundleTokenParams() || response.RequestId() < 0 ||
+      response.HttpStatusCode() != 200 ||
+      response.WasFetchedViaServiceWorker() ||
+      response.FromSyntheticResponse() || !response.NetworkAccessed() ||
+      response.WasCached() || response.ResponseUrl() != url) {
+    return;
+  }
+  auto current = bitmap->PaintImageForCurrentFrame();
+  if (!current || current.gallium_hint || current.is_read_back_disallowed() ||
+      !current.IsLazyGenerated() || !current.GetImageHeaderMetadata() ||
+      current.animation_type() != cc::PaintImage::AnimationType::kStatic ||
+      current.completion_state() != cc::PaintImage::CompletionState::kDone ||
+      current.FrameCount() != 1) {
+    return;
+  }
+  const auto type = current.GetImageHeaderMetadata()->image_type;
+  if (!((type == cc::ImageType::kPNG && response.MimeType() == "image/png") ||
+        (type == cc::ImageType::kJPEG && response.MimeType() == "image/jpeg") ||
+        (type == cc::ImageType::kWEBP &&
+         response.MimeType() == "image/webp"))) {
+    return;
+  }
+  animation.gallium_hint =
+      base::MakeRefCounted<cc::GalliumImageHint>(cc::PaintImage());
+  cc::BindGalliumDraw(*animation.gallium_hint,
+                      {document.Token().value(), response.RequestId(),
+                       static_cast<int>(resource->EncodedSize()),
+                       current.GetKeyForFrame(0), gfx::RectFToSkRect(src),
+                       gfx::RectFToSkRect(dst), std::move(current), cors});
+}
 
 void ImagePainter::ObserveBackground(Node& node,
                                      GraphicsContext& context,
@@ -578,6 +654,11 @@ void ImagePainter::PaintIntoRect(GraphicsContext& context,
       image_element->GetLayoutObject() == &layout_image_) {
     image_animation.gallium_hint = GalliumHintForDraw(
         *image_element, *image_content, src_rect, pixel_snapped_dest_rect);
+    if (image_element->CachedImage() == image_content &&
+        image_element->complete()) {
+      ObserveReadable(*image_element, image_content, *image, src_rect,
+                      gfx::RectF(pixel_snapped_dest_rect), image_animation);
+    }
     if (cc::GetLayerTreeExport() && !image_animation.gallium_hint &&
         !image_content->IsCorsSameOrigin()) {
       image_animation.gallium_hint =

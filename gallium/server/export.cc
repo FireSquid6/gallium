@@ -883,7 +883,8 @@ class Encoder {
     }
     draws_.push_back(mojom::DisplayDraw::New(
         index, purpose, 0, version, source.width(), source.height(), crop.x(),
-        crop.y(), crop.width(), crop.height(), false, nullptr));
+        crop.y(), crop.width(), crop.height(), mojom::ImageInput::kInline,
+        nullptr));
     return true;
   }
 
@@ -1051,7 +1052,9 @@ class Encoder {
     draws_.push_back(mojom::DisplayDraw::New(
         index, witness->request, witness->bytes, witness->frame.content_id(),
         image.width(), image.height(), crop.x(), crop.y(), crop.width(),
-        crop.height(), webp, nullptr));
+        crop.height(),
+        webp ? mojom::ImageInput::kOpaqueWebp : mojom::ImageInput::kOpaqueJpeg,
+        nullptr));
     return true;
   }
 
@@ -1095,26 +1098,8 @@ class Encoder {
     // Without a generator header a lazy image could be a paint record.
     // Only a complete static backing needs no decoder metadata to redact.
     const bool generator = image.GetImageHeaderMetadata() != nullptr;
-    const auto* source_image = &image;
+    // A retry generator is not the selected resource, even at equal size.
     if (image.is_read_back_disallowed()) {
-      const auto& hint = image.gallium_hint;
-      if (hint && hint->image && !hint->revoked.IsSet() && generator &&
-          is_static && !mask_depth_ && !image.is_multipart() &&
-          image.completion_state() == cc::PaintImage::CompletionState::kDone &&
-          !hint->image.is_read_back_disallowed() &&
-          !hint->image.IsTextureBacked() &&
-          !hint->image.IsDeferredPaintRecord() && !hint->image.is_multipart() &&
-          hint->image.GetImageHeaderMetadata() &&
-          hint->image.animation_type() ==
-              cc::PaintImage::AnimationType::kStatic &&
-          hint->image.completion_state() ==
-              cc::PaintImage::CompletionState::kDone &&
-          hint->image.width() == image.width() &&
-          hint->image.height() == image.height()) {
-        source_image = &hint->image;
-      }
-    }
-    if (source_image->is_read_back_disallowed()) {
       VLOG(1) << "gallium protected image generator=" << generator
               << " size=" << image.width() << "x" << image.height();
       return is_static && !image.is_multipart() &&
@@ -1127,11 +1112,18 @@ class Encoder {
       return false;
     }
     if (is_static) {
-      const auto& readable = *source_image;
-      if (mask_depth_ || readable.is_multipart() || readable.HasGainmapInfo() ||
-          readable.completion_state() !=
-              cc::PaintImage::CompletionState::kDone ||
-          readable.FrameCount() != 1 || draws_.size() + failed_decodes_ >= 32 ||
+      const auto& hint = image.gallium_hint;
+      auto witness =
+          hint && !hint->image ? cc::FindGalliumDraw(*hint) : std::nullopt;
+      if (!witness || document_.is_empty() || witness->document != document_ ||
+          !witness->original ||
+          witness->original.stable_id() != image.stable_id() ||
+          witness->original.GetImageHeaderMetadata() !=
+              image.GetImageHeaderMetadata() ||
+          witness->src != src || witness->dst != dst || hint->revoked.IsSet() ||
+          mask_depth_ || image.is_multipart() || image.HasGainmapInfo() ||
+          image.completion_state() != cc::PaintImage::CompletionState::kDone ||
+          image.FrameCount() != 1 || draws_.size() + failed_decodes_ >= 32 ||
           alpha != 1 || draw.flags.useDarkModeForImage() ||
           draw.flags.isDither() || src != SkRect::Make(src.round()) ||
           dst != SkRect::Make(dst.round()) ||
@@ -1140,7 +1132,25 @@ class Encoder {
         return Placeholder("protected-image", dst, alpha, true);
       }
       const auto crop = src.round();
-      const auto key = readable.GetKeyForFrame(0);
+      const auto key = image.GetKeyForFrame(0);
+      if (witness->frame != key) {
+        return Placeholder("protected-image", dst, alpha, true);
+      }
+      using Input = mojom::ImageInput;
+      Input input;
+      switch (image.GetImageHeaderMetadata()->image_type) {
+        case cc::ImageType::kPNG:
+          input = witness->cors ? Input::kCorsPng : Input::kBasicPng;
+          break;
+        case cc::ImageType::kJPEG:
+          input = witness->cors ? Input::kCorsJpeg : Input::kBasicJpeg;
+          break;
+        case cc::ImageType::kWEBP:
+          input = witness->cors ? Input::kCorsWebp : Input::kBasicWebp;
+          break;
+        default:
+          return Placeholder("protected-image", dst, alpha, true);
+      }
       const auto source = SkImageInfo::Make(
           image.width(), image.height(), kRGBA_8888_SkColorType,
           kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
@@ -1159,10 +1169,9 @@ class Encoder {
       std::vector<uint8_t> pixels(source.computeMinByteSize());
       SkPixmap decoded(source, pixels.data(), source.minRowBytes()), subset;
       if (key.content_id() == cc::PaintImage::kInvalidContentId ||
-          !readable.Decode(decoded, 0, cc::AuxImage::kDefault,
-                           cc::PaintImage::kDefaultGeneratorClientId) ||
-          key != readable.GetKeyForFrame(0) ||
-          (source_image != &image && image.gallium_hint->revoked.IsSet()) ||
+          !image.Decode(decoded, 0, cc::AuxImage::kDefault,
+                        cc::PaintImage::kDefaultGeneratorClientId) ||
+          key != image.GetKeyForFrame(0) || hint->revoked.IsSet() ||
           !decoded.extractSubset(&subset, crop)) {
         return Placeholder("protected-image", dst, alpha, true);
       }
@@ -1177,9 +1186,9 @@ class Encoder {
       }
       --failed_decodes_;
       draws_.push_back(mojom::DisplayDraw::New(
-          op_count_ + ops_.size(), -1, 0, key.content_id(), image.width(),
-          image.height(), crop.x(), crop.y(), crop.width(), crop.height(),
-          false, nullptr));
+          op_count_ + ops_.size(), witness->request, witness->bytes,
+          key.content_id(), image.width(), image.height(), crop.x(), crop.y(),
+          crop.width(), crop.height(), input, nullptr));
       return PackRendition(subset, target, filter, dst, alpha);
     }
     if (alpha != 1 || image.HasGainmapInfo() ||
@@ -2380,12 +2389,17 @@ std::string EncodePictureForTesting(const cc::DisplayItemList& display,
                                     const SkRRect* mask,
                                     std::optional<gfx::Rect> footprint,
                                     const cc::PaintImage* animation,
-                                    size_t index) {
+                                    size_t index,
+                                    const base::UnguessableToken* document) {
   const gfx::Rect bounds(96, 96);
   if (footprint && (mask || !bounds.Contains(*footprint))) {
     return R"({"error":"unsupported"})";
   }
   Commit commit{{}, 1, bounds, SK_ColorWHITE, {}};
+  if (document) {
+    commit.display = true;
+    commit.paint.document = *document;
+  }
   Layer picture{1,
                 1,
                 gfx::Transform(),

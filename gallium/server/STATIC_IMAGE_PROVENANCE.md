@@ -1,4 +1,4 @@
-# Static JPEG and WebP thumbnail display grants
+# Static image display grants
 
 Gallium trusts Chromium's native Blink and cc code to attest a real selected
 resource, generator version, sampled rectangle and complete ordered root capture.
@@ -9,19 +9,33 @@ opaque response, untaint a canvas, or extract a backing image. The separate
 
 ## Readable static images
 
-Readable does not mean exportable in full. For a completed, single-frame,
-CPU-backed ordinary generator, `Encoder::Image` relies on Chromium's native
-readback decision (or the existing separately authorized readable retry),
-not on a URL supplied by JS. This is **not** an independent network ledger for
-same-origin or CORS loads. A readable redirect may qualify. Require a stable
-native frame key across decode, integer source and destination, normal opaque
+The browser observes the original image GET through the same document factory
+as opaque images. Require a same-origin `basic` response or a cross-origin
+anonymous CORS request with `same-origin` credentials mode and a `cors`
+response without credentials. Require fresh network 200, explicit MIME and
+length (PNG/JPEG/WebP, 1–4194304 bytes), no redirect, service worker, cache
+response, revalidation, range or encoding, and successful completion with
+matching encoded and decoded lengths. No-store is allowed for these readable
+responses. The browser never reads the body. Data/blob URLs and the separate
+opt-in retry generator cannot supply this approval.
+
+`ImagePainter::ObserveReadable` checks the selected HTML, simple CSS background
+or SVG bitmap against the document fetcher's exact `ImageResource` content,
+not merely the URL. A previously completed resource can be reused only with
+its own live receipt in that document. The local marker retains the generator
+and frame key, document, request ID, encoded size and source/destination.
+`Encoder::Image` checks the active op against this generator's owned metadata
+and key, not just its size or stable image ID. Require a stable native frame
+key across decode, integer source and destination, normal opaque
 paint, and strict sampling for a subrect. Extract the native premultiplied
 subset **before** scaling; strict crops clamp without mipmaps, full draws
 use the existing replay filter. `PackRendition` emits the draw's output size,
 not the backing resolution. Only a single asset is processed; no page raster.
 
-`DisplayDraw` request −1, bytes 0, non-WebP flag denotes this native readable
-attestation (not an opaque load). Browser admission requires a stamp for every
+`DisplayDraw` carries a nonnegative request ID, byte count and typed input.
+Browser admission joins all three to the current ledger. A duplicate request
+or ledger destruction revokes the receipt even for queued chunks. The browser
+rechecks revocation before handoff. Browser admission requires a stamp for every
 static op, bounded original dimensions/crop, identical output and replay size,
 and the current primary document and surface with no child slots, scroll band
 or video. The ordered proof below also handles integral clipping and up to 32
@@ -45,7 +59,7 @@ Opaque JPEG/WebP grants retain the stricter requirements below.
   is the same ID exposed by `ResourceResponse::RequestId`. It is not a URL,
   inspector ID or capability. Duplicate IDs poison the entry. No entry beyond
   256 candidates per page. The last factory/response releases the ledger.
-* Only ordinary cross-origin no-CORS image GET, matching initiator, fresh
+* For opaque draws only: ordinary cross-origin no-CORS image GET, matching initiator, fresh
   opaque HTTP(S) 200 JPEG or WebP with known positive length up to 512 KiB.
   The ledger checks the completed MIME kind as well as the byte count against
   the native decoder type in the browser-only draw stamp. No redirect,

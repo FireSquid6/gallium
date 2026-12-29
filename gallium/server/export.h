@@ -17,6 +17,10 @@
 #include "third_party/skia/include/core/SkRect.h"
 #include "ui/gfx/geometry/rect.h"
 
+namespace base {
+class UnguessableToken;
+}
+
 class SkRRect;
 class SkPixmap;
 
@@ -88,7 +92,8 @@ std::string EncodePictureForTesting(
     const SkRRect* mask = nullptr,
     std::optional<gfx::Rect> footprint = std::nullopt,
     const cc::PaintImage* animation = nullptr,
-    size_t index = 0);
+    size_t index = 0,
+    const base::UnguessableToken* document = nullptr);
 }  // namespace gallium
 
 #endif  // GALLIUM_SERVER_EXPORT_H_

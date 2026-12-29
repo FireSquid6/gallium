@@ -719,7 +719,7 @@ std::string MaskedAsset(Dict& assets, const List& asset, Coverage& coverage) {
 }  // namespace
 
 bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
-                       base::FunctionRef<bool(int, int, bool)> approved,
+                       ImageApproval approved,
                        bool standalone) {
   if (state.contains("error")) {
     return draws.empty() && images.empty();
@@ -755,7 +755,10 @@ bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
         return false;
       }
       const auto& draw = *draws[next++];
-      const bool readable = draw.request == -1 && draw.bytes == 0 && !draw.webp;
+      const bool webp = draw.input == mojom::ImageInput::kOpaqueWebp;
+      const bool readable = !webp &&
+                            draw.input != mojom::ImageInput::kOpaqueJpeg &&
+                            draw.input != mojom::ImageInput::kInline;
       const bool glyph = draw.request == mojom::kBitmapGlyphDraw;
       if (glyph != !!draw.glyph) {
         return false;
@@ -773,13 +776,15 @@ bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
       const bool inline_draw = glyph || draw.request == mojom::kCanvasDraw ||
                                draw.request == mojom::kAnimationDraw;
       if (inline_draw) {
-        if (asset[0] != "image" || draw.bytes || draw.webp ||
+        if (asset[0] != "image" || draw.bytes ||
+            draw.input != mojom::ImageInput::kInline ||
             draw.w != asset[1].GetInt() || draw.h != asset[2].GetInt() ||
             (draw.request == mojom::kCanvasDraw &&
              (draw.version || draw.width != draw.w || draw.height != draw.h))) {
           return false;
         }
-      } else if (asset[0] != "static" || (!readable && draw.request < 0)) {
+      } else if (asset[0] != "static" || draw.request < 0 || draw.bytes <= 0 ||
+                 draw.input == mojom::ImageInput::kInline) {
         return false;
       }
       const int limit = readable || inline_draw ? 1024 : 512;
@@ -788,14 +793,14 @@ bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
           draw.h <= 0 || draw.width < draw.w || draw.height < draw.h ||
           draw.x > draw.width - draw.w || draw.y > draw.height - draw.h ||
           !(readable ||
-            (draw.webp ? (draw.w == draw.width && draw.h == draw.height &&
-                          WebpThumbnail(
-                              gfx::Size(draw.w, draw.h),
-                              gfx::Size(asset[1].GetInt(), asset[2].GetInt())))
-                       : ((asset[1].GetInt() == draw.w &&
-                           asset[2].GetInt() == draw.h) ||
-                          (2 * asset[1].GetInt() == draw.w &&
-                           2 * asset[2].GetInt() == draw.h)))) ||
+            (webp ? (draw.w == draw.width && draw.h == draw.height &&
+                     WebpThumbnail(
+                         gfx::Size(draw.w, draw.h),
+                         gfx::Size(asset[1].GetInt(), asset[2].GetInt())))
+                  : ((asset[1].GetInt() == draw.w &&
+                      asset[2].GetInt() == draw.h) ||
+                     (2 * asset[1].GetInt() == draw.w &&
+                      2 * asset[2].GetInt() == draw.h)))) ||
           op[3].GetDouble() != asset[1].GetInt() ||
           op[4].GetDouble() != asset[2].GetInt() || op[6].GetDouble() ||
           op[7].GetDouble() || op[8].GetDouble() != asset[1].GetInt() ||
@@ -820,10 +825,11 @@ bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
           op[0] = base::Value("protected-image");
           op.resize(5);
         }
-      } else if (standalone &&
-                 (readable || approved(draw.request, draw.bytes, draw.webp)) &&
+      } else if (auto receipt = standalone ? approved(draw) : nullptr;
+                 receipt && !receipt->IsSet() &&
                  Visible(state, index, readable ? &coverage : nullptr)) {
         auto grant = origin;
+        grant.revoked = std::move(receipt);
         grant.request = draw.request;
         grant.version = draw.version;
         grant.crop = gfx::Rect(draw.x, draw.y, draw.w, draw.h);

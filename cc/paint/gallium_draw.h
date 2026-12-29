@@ -18,6 +18,9 @@ struct GalliumDraw {
   int bytes;
   PaintImage::FrameKey frame;
   SkRect src, dst;
+  // Keep the original generator alive for an identity check at active paint.
+  PaintImage original = {};
+  bool cors = false;
 };
 CC_PAINT_EXPORT void BindGalliumDraw(const GalliumImageHint& marker,
                                      GalliumDraw draw);

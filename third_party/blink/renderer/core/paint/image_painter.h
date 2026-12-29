@@ -25,6 +25,8 @@ class Document;
 class GraphicsContext;
 class HTMLImageElement;
 class ImageResource;
+class ImageResourceContent;
+struct ImageNodeAnimationInfo;
 class Image;
 class Node;
 class StyleImage;
@@ -63,6 +65,12 @@ class ImagePainter {
                const ImageResource&,
                const cc::DrawImageRectOp&);
   };
+  static void ObserveReadable(Node&,
+                              ImageResourceContent*,
+                              Image&,
+                              const gfx::RectF& src,
+                              const gfx::RectF& dst,
+                              ImageNodeAnimationInfo&);
   static void ObserveBackground(Node&,
                                 GraphicsContext&,
                                 StyleImage&,

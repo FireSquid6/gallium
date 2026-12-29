@@ -5,7 +5,9 @@ The server switch `--gallium-image-retry` enables extra network requests. It is
 reveal another visit, IP address and the page's `Origin` to an image host. A
 query-free path can still identify a visitor. The anonymous rendition can differ
 from the original even at the same dimensions. Do not enable this when those
-tradeoffs are unacceptable.
+tradeoffs are unacceptable. **Retry pixels are not exportable.** The decoded
+substitute does not have the selected original generator's browser receipt;
+even a successful, equally sized retry remains protected.
 
 Only already painted, complete ordinary opaque HTML images in the outermost
 active document qualify. The backing resource must still match the element,
@@ -37,7 +39,7 @@ network service must deliver a real `kCors` response, not an opaque response
 with a promising header. No permission, DOM attribute, original resource or
 readback bit changes. The independently decoded result is never assigned to a
 page image. A matching repaint attaches a revocable hint to one local draw copy;
-only Gallium export consults it. Replacement, removal and document teardown
+Gallium export rejects it as a substitute. Replacement, removal and document teardown
 cancel work. Unsafe or ineligible draws retain the normal redaction/failure
 behavior. There is no wire or client change.
 
