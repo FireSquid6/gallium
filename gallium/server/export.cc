@@ -4,8 +4,6 @@
 
 #include "gallium/server/export.h"
 
-#include "media/base/segment_input.h"
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -53,6 +51,7 @@
 #include "gallium/client/snapshot.h"
 #include "gallium/protocol/session.h"
 #include "gallium/server/export.mojom.h"
+#include "media/base/segment_input.h"
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/bindings/shared_remote.h"
 #include "third_party/skia/include/codec/SkPngRustDecoder.h"
@@ -811,8 +810,31 @@ class Encoder {
         compressed.resize(size);
         return ImageAsset(info, dst, compressed, "video-zlib");
       }
+      return ImageAsset(info, dst, pixels, "image");
     }
-    return ImageAsset(info, dst, pixels, "image");
+    return InlineDraw(mojom::kCanvasDraw, 0, info,
+                      SkIRect::MakeWH(info.width(), info.height()), dst,
+                      pixels);
+  }
+
+  bool InlineDraw(int purpose,
+                  int64_t version,
+                  const SkImageInfo& source,
+                  SkIRect crop,
+                  SkRect dst,
+                  const std::vector<uint8_t>& pixels) {
+    // The browser also requires integral device translation. At unit scale
+    // sample centers coincide (LOD zero); nearest cannot mix in masked pixels.
+    if (draws_.size() >= 32 || dst != SkRect::Make(dst.round()) ||
+        dst.round().size() != crop.size()) {
+      return false;
+    }
+    draws_.push_back(
+        mojom::DisplayDraw::New(op_count_ + ops_.size(), purpose, 0, version,
+                                source.width(), source.height(), crop.x(),
+                                crop.y(), crop.width(), crop.height(), false));
+    return ImageAsset(source.makeDimensions(crop.size()), dst, pixels, "image",
+                      0, 0, crop.width(), crop.height(), 1, 0, true, false);
   }
 
   // Only the identity test picture calls this. A consumer must bind the fresh
@@ -1104,6 +1126,13 @@ class Encoder {
           false));
       return PackRendition(subset, target, filter, dst, alpha);
     }
+    if (alpha != 1 || image.HasGainmapInfo() ||
+        draw.flags.useDarkModeForImage() || draw.flags.isDither() ||
+        src != SkRect::Make(src.round()) ||
+        (src != SkRect::MakeWH(image.width(), image.height()) &&
+         constraint != SkCanvas::kStrict_SrcRectConstraint)) {
+      return false;
+    }
     size_t frame = 0;
     std::optional<SelectedFrame> selected;
     {
@@ -1137,27 +1166,17 @@ class Encoder {
     if (selected && ReadableFrame(image, frame) != selected) {
       return false;
     }
-    if (!pixmap.computeIsOpaque()) {
-      std::vector<uint8_t> rgba(pixels.size());
-      if (!pixmap.readPixels(info.makeAlphaType(kUnpremul_SkAlphaType),
-                             rgba.data(), info.minRowBytes())) {
-        LOG(ERROR) << "gallium unsupported image alpha conversion";
-        return false;
-      }
-      pixels.swap(rgba);
+    const auto crop = src.round();
+    const auto target =
+        info.makeDimensions(crop.size()).makeAlphaType(kUnpremul_SkAlphaType);
+    SkPixmap subset;
+    std::vector<uint8_t> rgba(target.computeMinByteSize());
+    if (!pixmap.extractSubset(&subset, crop) ||
+        !subset.readPixels(target, rgba.data(), target.minRowBytes())) {
+      return false;
     }
-    int mode = sampling.filter == SkFilterMode::kNearest ? 0 : 1;
-    if (sampling.mipmap != SkMipmapMode::kNone) {
-      // cc promotes medium quality to trilinear for DrawImageRect playback.
-      mode = Draw::kType == cc::PaintOpType::kDrawImageRect ||
-                     sampling.mipmap == SkMipmapMode::kLinear
-                 ? 3
-                 : 2;
-    }
-    return ImageAsset(info, dst, pixels, "image", src.left(), src.top(),
-                      src.right(), src.bottom(), alpha, mode,
-                      constraint == SkCanvas::kStrict_SrcRectConstraint,
-                      draw.flags.isAntiAlias());
+    return InlineDraw(mojom::kAnimationDraw, selected->key.content_id(), info,
+                      crop, dst, rgba);
   }
 
   template <typename... Args>

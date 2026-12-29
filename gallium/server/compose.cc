@@ -494,13 +494,14 @@ bool DisjointPath(const Dict& state,
   return left || right || above || below;
 }
 
-// Readable static draws alone may subtract exact rectangular coverage.
+// Readable static and inline draws may subtract exact rectangular coverage.
 // Opaque-resource and video grants still require full, unobstructed replay.
 struct Coverage {
   gfx::Point origin;
   SkRegion visible;
   int rectangles = 0;
   bool translucent = false;
+  bool inline_draw = false;
 };
 
 bool Visible(const Dict& state, uint32_t index, Coverage* coverage = nullptr) {
@@ -557,6 +558,13 @@ bool Visible(const Dict& state, uint32_t index, Coverage* coverage = nullptr) {
         }
         current.clip = gfx::Rect();
       } else if (op[0] == "path" || op[0] == "shape" || op[0] == "shadow") {
+        // Even AA text cannot escape the hard device clip. A later SrcOver
+        // path cannot reveal canvas pixels removed by an opaque rect.
+        if (later && coverage && coverage->inline_draw && op[0] == "path" &&
+            !current.later_group &&
+            !coverage->visible.intersects(gfx::RectToSkIRect(current.clip))) {
+          continue;
+        }
         if (!footprint.IsEmpty() &&
             !DisjointPath(state, op, current.offset, footprint)) {
           return false;
@@ -656,8 +664,19 @@ std::string MaskedAsset(Dict& assets, const List& asset, Coverage& coverage) {
           .copy_from(base::span(*pixels).subspan(offset, bytes));
     }
   }
-  auto body = List().Append("static").Append(width).Append(height).Append(
-      base::Base64Encode(output));
+  if (coverage.inline_draw) {
+    // Unpremultiplied WebGL can store arbitrary RGB behind zero alpha.
+    for (size_t pixel = 0; pixel < output.size(); pixel += 4) {
+      if (!output[pixel + 3]) {
+        output[pixel] = output[pixel + 1] = output[pixel + 2] = 0;
+      }
+    }
+  }
+  auto body = List()
+                  .Append(asset[0].GetString())
+                  .Append(width)
+                  .Append(height)
+                  .Append(base::Base64Encode(output));
   auto json = base::WriteJson(body);
   if (!json) {
     return {};
@@ -673,10 +692,10 @@ std::string MaskedAsset(Dict& assets, const List& asset, Coverage& coverage) {
 bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
                        base::FunctionRef<bool(int, int, bool)> approved,
                        bool standalone) {
-  if (draws.empty()) {
-    return images.empty();
+  if (state.contains("error")) {
+    return draws.empty() && images.empty();
   }
-  if (draws.size() > 32 || state.contains("error")) {
+  if (draws.size() > 32) {
     return false;
   }
   auto* assets = state.FindDict("assets");
@@ -694,7 +713,9 @@ bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
       }
       const auto hash = op[5].GetString();
       const auto& asset = *assets->FindList(hash);
-      if (asset[0] != "static") {
+      if (asset[0] != "static" && op.size() == 6) {
+        // Glyphs and video retain their own checks. They may share an ID.
+        retained.insert(hash);
         continue;
       }
       if (next == draws.size() || draws[next]->index != index) {
@@ -702,7 +723,19 @@ bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
       }
       const auto& draw = *draws[next++];
       const bool readable = draw.request == -1 && draw.bytes == 0 && !draw.webp;
-      const int limit = readable ? 1024 : 512;
+      const bool inline_draw = draw.request == mojom::kCanvasDraw ||
+                               draw.request == mojom::kAnimationDraw;
+      if (inline_draw) {
+        if (asset[0] != "image" || draw.bytes || draw.webp ||
+            draw.w != asset[1].GetInt() || draw.h != asset[2].GetInt() ||
+            (draw.request == mojom::kCanvasDraw &&
+             (draw.version || draw.width != draw.w || draw.height != draw.h))) {
+          return false;
+        }
+      } else if (asset[0] != "static" || (!readable && draw.request < 0)) {
+        return false;
+      }
+      const int limit = readable || inline_draw ? 1024 : 512;
       if (op.size() != 14 || draw.version < 0 || draw.width > limit ||
           draw.height > limit || draw.x < 0 || draw.y < 0 || draw.w <= 0 ||
           draw.h <= 0 || draw.width < draw.w || draw.height < draw.h ||
@@ -724,9 +757,24 @@ bool Frame::AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
         return false;
       }
       Coverage coverage;
-      if (standalone &&
-          (readable || approved(draw.request, draw.bytes, draw.webp)) &&
-          Visible(state, index, readable ? &coverage : nullptr)) {
+      if (inline_draw) {
+        coverage.inline_draw = true;
+        removed.insert(hash);
+        if (standalone && Visible(state, index, &coverage)) {
+          auto result = MaskedAsset(*assets, asset, coverage);
+          if (result.empty()) {
+            return false;
+          }
+          retained.insert(result);
+          op[5] = base::Value(std::move(result));
+          has_inline_draw = true;
+        } else {
+          op[0] = base::Value("protected-image");
+          op.resize(5);
+        }
+      } else if (standalone &&
+                 (readable || approved(draw.request, draw.bytes, draw.webp)) &&
+                 Visible(state, index, readable ? &coverage : nullptr)) {
         auto grant = origin;
         grant.request = draw.request;
         grant.version = draw.version;

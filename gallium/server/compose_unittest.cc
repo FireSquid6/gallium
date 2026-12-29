@@ -422,6 +422,126 @@ TEST_F(ComposeTest, ReadableCoverageIsFinalAndPerDraw) {
   EXPECT_EQ(body[3], base::Base64Encode(row + row + row + row));
 }
 
+TEST_F(ComposeTest, InlineCoverageIsPerDrawAndNeverGranted) {
+  const std::string row("cliphidemildrgb\0", 16);
+  auto original = AddAsset(
+      root, base::ListValue().Append("image").Append(4).Append(1).Append(
+                base::Base64Encode(row)));
+  auto& ops = *root.state.FindListByDottedPath("layers.1.ops");
+  auto append = [&](const char* command) {
+    ops.Append(*base::JSONReader::Read(command, base::JSON_PARSE_RFC));
+  };
+  auto draw = base::ListValue()
+                  .Append("image")
+                  .Append(0)
+                  .Append(0)
+                  .Append(4)
+                  .Append(1)
+                  .Append(original)
+                  .Append(0)
+                  .Append(0)
+                  .Append(4)
+                  .Append(1)
+                  .Append(1)
+                  .Append(0)
+                  .Append(true)
+                  .Append(false);
+  append(R"(["save"])");
+  append(R"(["clip",1,0,3,1,false])");
+  ops.Append(draw.Clone());
+  append(R"(["restore"])");
+  append(R"(["rect",2,0,1,1,"80000000",false])");
+  append(R"(["save"])");
+  append(R"(["clip",1,0,1,1,false])");
+  append(R"(["rect",1,0,1,1,"FFFFFFFF",true])");
+  auto path =
+      AddAsset(root, std::move(*base::JSONReader::ReadList(
+                         R"(["path",[["M",0,0],["L",4,0],["L",4,1],["Z"]]])",
+                         base::JSON_PARSE_RFC)));
+  ops.Append(base::ListValue()
+                 .Append("path")
+                 .Append(0)
+                 .Append(0)
+                 .Append("FF000000")
+                 .Append(path));
+  append(R"(["restore"])");
+  append(R"(["clip",11,0,2,1,false])");
+  draw[1] = base::Value(10);
+  ops.Append(std::move(draw));
+  ASSERT_TRUE(ValidCapture(root.state, 0));
+  std::vector<mojom::DisplayDrawPtr> draws;
+  draws.push_back(mojom::DisplayDraw::New(2, mojom::kCanvasDraw, 0, 0, 4, 1, 0,
+                                          0, 4, 1, false));
+  draws.push_back(mojom::DisplayDraw::New(11, mojom::kAnimationDraw, 0, 19, 8,
+                                          1, 4, 0, 4, 1, false));
+  ASSERT_TRUE(root.AdmitDraws(draws, [](int, int, bool) {
+    ADD_FAILURE();
+    return false;
+  }));
+  EXPECT_TRUE(root.images.empty());
+  EXPECT_TRUE(root.has_inline_draw);
+  auto* assets = root.state.FindDict("assets");
+  EXPECT_FALSE(assets->contains(original));
+  auto body = [&](size_t index) {
+    return assets->FindList(ops[index].GetList()[5].GetString())
+        ->back()
+        .GetString();
+  };
+  EXPECT_EQ(body(2), base::Base64Encode(std::string(8, '\0') + "mild" +
+                                        std::string(4, '\0')));
+  EXPECT_EQ(body(11), base::Base64Encode(std::string(4, '\0') + "hidemild" +
+                                         std::string(4, '\0')));
+}
+
+TEST_F(ComposeTest, InlineDeniedWithoutCanonicalRootProof) {
+  auto run = [&](int purpose, bool standalone, const char* after, int mode,
+                 bool valid) {
+    auto frame = Example();
+    auto id = AddAsset(
+        frame, base::ListValue().Append("image").Append(1).Append(1).Append(
+                   "AQID/w=="));
+    auto& ops = *frame.state.FindListByDottedPath("layers.1.ops");
+    ops.Append(base::ListValue()
+                   .Append("image")
+                   .Append(0)
+                   .Append(0)
+                   .Append(1)
+                   .Append(1)
+                   .Append(id)
+                   .Append(0)
+                   .Append(0)
+                   .Append(1)
+                   .Append(1)
+                   .Append(1)
+                   .Append(mode)
+                   .Append(true)
+                   .Append(false));
+    if (after) {
+      ops.Append(*base::JSONReader::Read(after, base::JSON_PARSE_RFC));
+    }
+    ASSERT_TRUE(ValidCapture(frame.state, 0));
+    std::vector<mojom::DisplayDrawPtr> draws;
+    if (purpose) {
+      draws.push_back(
+          mojom::DisplayDraw::New(0, purpose, 0, 0, 1, 1, 0, 0, 1, 1, false));
+    }
+    ASSERT_EQ(frame.AdmitDraws(
+                  draws, [](int, int, bool) { return true; }, standalone),
+              valid);
+    if (valid) {
+      EXPECT_FALSE(frame.has_inline_draw);
+      EXPECT_TRUE(frame.state.FindDict("assets")->empty());
+      EXPECT_EQ(ops.front().GetList()[0], "protected-image");
+    }
+  };
+  run(0, true, nullptr, 0, false);
+  run(-1, true, nullptr, 0, false);
+  run(mojom::kAnimationDraw, true, nullptr, 3, false);
+  run(mojom::kCanvasDraw, false, nullptr, 0, true);
+  run(mojom::kCanvasDraw, true, R"(["rect",0,0,1,1,"FFFFFFFF",true])", 0, true);
+  run(mojom::kAnimationDraw, true, R"(["matrix",2,0,0,2,0,0])", 0, true);
+}
+
 TEST_F(ComposeTest, NoReadableFallbackWithoutProof) {
   auto run = [&](const char* after, bool standalone, bool stamped) {
     auto frame = Example();

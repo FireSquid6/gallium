@@ -390,6 +390,13 @@ class SignalGenerator final : public NoDecodeGenerator {
     if (lose_frame) {
       return false;
     }
+    if (markers) {
+      const auto left = SkIRect::MakeXYWH(32, 40, 1, 1);
+      const auto right = SkIRect::MakeXYWH(33, 40, 1, 1);
+      return pixels.erase(SkColors::kMagenta) &&
+             pixels.erase(SkColors::kRed, &left) &&
+             pixels.erase(SkColors::kBlue, &right);
+    }
     SkCodec::Options options;
     options.fFrameIndex = index;
     return codec_->getPixels(pixels, &options) == SkCodec::kSuccess;
@@ -402,6 +409,7 @@ class SignalGenerator final : public NoDecodeGenerator {
     return PaintImageGenerator::GetContentIdForFrame(index);
   }
 
+  bool markers = false;
   bool lose_frame = false;
   bool invalidate_on_decode = false;
   std::vector<size_t> decoded;
@@ -465,6 +473,60 @@ TEST(ExportTest, InlineAnimationBindsOnlySelectedReadableFrame) {
     EXPECT_EQ(result->bitmap.getColor(48, 48), colors[index]);
   }
   EXPECT_EQ(signal->decoded, (std::vector<size_t>{0, 1, 2}));
+  signal->markers = true;
+  auto reference = base::JSONReader::ReadDict(encode(image, &image, 1),
+                                              base::JSON_PARSE_RFC);
+  ASSERT_TRUE(reference);
+  auto& op = reference->FindListByDottedPath("layers.2.ops")->back().GetList();
+  ASSERT_EQ(op[0], "image");
+  ASSERT_EQ(op[11], 0);
+  op[11] = base::Value(3);
+  op[13] = base::Value(true);
+  for (bool cropped : {false, true}) {
+    auto list = base::MakeRefCounted<cc::DisplayItemList>();
+    list->StartPaint();
+    cc::PaintFlags flags;
+    flags.setAntiAlias(true);
+    const auto rect =
+        cropped ? SkRect::MakeXYWH(32, 40, 2, 1) : SkRect::MakeWH(96, 96);
+    list->push<cc::DrawImageRectOp>(
+        image, rect, rect,
+        SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear), &flags,
+        SkCanvas::kStrict_SrcRectConstraint);
+    list->EndPaintOfUnpaired(gfx::Rect(96, 96));
+    list->Finalize();
+    auto json =
+        EncodePictureForTesting(*list, nullptr, std::nullopt, &image, 1);
+    auto page = Replay(json);
+    ASSERT_TRUE(page.has_value());
+    EXPECT_EQ(page->bitmap.getColor(32, 40), SK_ColorRED);
+    EXPECT_EQ(page->bitmap.getColor(33, 40), SK_ColorBLUE);
+    auto capture = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
+    ASSERT_TRUE(capture);
+    if (cropped) {
+      ASSERT_EQ(capture->FindDict("assets")->size(), 1u);
+      for (auto [key, value] : *capture->FindDict("assets")) {
+        EXPECT_EQ(value.GetList()[3], "/wAA/wAA//8=");
+      }
+      op[1] = base::Value(32);
+      op[2] = base::Value(40);
+      op[6] = base::Value(32);
+      op[7] = base::Value(40);
+      op[3] = base::Value(2);
+      op[4] = base::Value(1);
+      op[8] = base::Value(34);
+      op[9] = base::Value(41);
+    }
+    auto native_sampling = Replay(*base::WriteJson(*reference));
+    ASSERT_TRUE(native_sampling.has_value());
+    for (int y = 0; y < 96; ++y) {
+      for (int x = 0; x < 96; ++x) {
+        ASSERT_EQ(page->bitmap.getColor(x, y),
+                  native_sampling->bitmap.getColor(x, y));
+      }
+    }
+  }
+  signal->markers = false;
   auto mask = SkRRect::MakeRectXY(SkRect::MakeWH(96, 96), 20, 20);
   auto clipped = Replay(encode(image, &image, 2, 1, &mask));
   ASSERT_TRUE(clipped.has_value());

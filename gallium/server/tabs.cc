@@ -767,11 +767,21 @@ void Tab::Render(const Client& client, bool reset) {
   if (UpdateTicket(client) || previous_ticket != ticket_) {
     State(client);
   }
+  auto frame = latest_;
+  if (frame && frame->has_inline_draw) {
+    auto* main = web_contents()->GetPrimaryMainFrame();
+    if (!slots_.empty() || !navigating_.empty() || !main->IsActive() ||
+        Live(root_) != main ||
+        frame->origin != ImageOrigin{root_, main->GetFrameToken().value(),
+                                     main->GetDocumentToken().value()}) {
+      frame = Unsupported();
+      reset = true;
+    }
+  }
   if (reset && !Issue(g_sequence)) {
     CloseAttachments();
     return;
   }
-  auto frame = latest_;
   if (frame && frame->video.layer &&
       (controller.lock() != client || client->view != view || !claim ||
        !CurrentVideo(false))) {
@@ -931,6 +941,9 @@ Host* Tab::Live(const viz::SurfaceId& surface) {
       return nullptr;
     }
     auto* widget_view = Widget::From(host->GetRenderWidgetHost())->GetView();
+    if (!widget_view) {
+      return nullptr;
+    }
     auto size = widget_view->GetCompositorViewportPixelSize();
     if (widget_view->GetDeviceScaleFactor() != 1 ||
         capture.frame->state.FindInt("width") != size.width() ||

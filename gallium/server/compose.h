@@ -72,6 +72,7 @@ struct Frame {
   ImageOrigin origin = {};
   ImageRefs images = {};
   Video video = {};
+  bool has_inline_draw = false;
   void PinImages(ImageOrigin source_frame);
   bool AdmitDraws(const std::vector<mojom::DisplayDrawPtr>& draws,
                   base::FunctionRef<bool(int, int, bool)> approved,

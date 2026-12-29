@@ -9,6 +9,10 @@ import "services/viz/public/mojom/compositing/surface_id.mojom";
 
 import "mojo/public/mojom/base/unguessable_token.mojom";
 
+// DisplayDraw.request tags for inline renditions, never network grants.
+const int32 kCanvasDraw = -2;
+const int32 kAnimationDraw = -3;
+
 // Browser-only join against the exact op in the ordered root capture.
 struct DisplayDraw {
   uint32 index;
