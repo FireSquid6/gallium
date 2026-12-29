@@ -2,9 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Check the four native captures and their complete protocol-14 trace."""
+"""Check the four native captures and their complete protocol-15 trace."""
 
 import base64
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -45,7 +46,17 @@ def check_asset(events):
     assert delivery['commit'] == frame['commit'] and ack['receipt'] == delivery['receipt']
     data = base64.b64decode(delivery['chunks'][token], validate=True)
     assert len(data) == 16384 <= 64 * 1024
-    assert data == bytes.fromhex('e03040ff' * 2048 + '16b66aff' * 2048)
+    expected = bytearray(len(data))
+    for y in range(20, 60):
+        for x in range(24, 72):
+            if x >= 40 and 32 <= y < 48:
+                continue
+            offset = ((y - 8) * 64 + x - 16) * 4
+            expected[offset:offset + 4] = bytes.fromhex(reference(x, y, False) + 'ff')
+    assert data == expected and data[3::4].count(255) == 1408
+    body = ['static', 64, 64, delivery['chunks'][token]]
+    canonical = json.dumps(body, separators=(',', ':')).encode()
+    assert hashlib.sha256(canonical).hexdigest() == digest
     return digest
 
 
@@ -98,7 +109,7 @@ def check_trace():
             assert frames[-1]['error'] == 'unsupported', name
     check_draw(pages['opaque'], ['protected-image', 16, 8, 64, 64])
     digest = check_asset(pages['clean'])
-    check_draw(pages['clean'], ['image', 16, 8, 64, 64, digest, 0, 0, 64, 64, 1, 3, True, True])
+    check_draw(pages['clean'], ['image', 16, 8, 64, 64, digest, 0, 0, 64, 64, 1, 0, True, False])
 
 
 if __name__ == '__main__':

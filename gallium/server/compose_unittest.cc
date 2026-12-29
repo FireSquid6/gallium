@@ -422,6 +422,68 @@ TEST_F(ComposeTest, ReadableCoverageIsFinalAndPerDraw) {
   EXPECT_EQ(body[3], base::Base64Encode(row + row + row + row));
 }
 
+TEST_F(ComposeTest, ReadableClipThenOpaqueLinearRect) {
+  for (const char* variant : {"opaque", "stop", "alpha", "tile", "group"}) {
+    SCOPED_TRACE(variant);
+    const std::string_view mode = variant;
+    auto frame = Example();
+    const auto original = AddStatic(frame, main, 'a', 4);
+    auto& ops = *frame.state.FindListByDottedPath("layers.1.ops");
+    auto image = ops.front().Clone();
+    image.GetList()[3] = base::Value(4);
+    image.GetList()[4] = base::Value(4);
+    ops.clear();
+    auto append = [&](const char* command) {
+      ops.Append(*base::JSONReader::Read(command, base::JSON_PARSE_RFC));
+    };
+    append(R"(["matrix",1,0,0,1,2,3])");
+    append(R"(["save"])");
+    append(R"(["clip",1,1,3,2,true])");
+    ops.Append(std::move(image));
+    append(R"(["restore"])");
+    if (mode == "group") {
+      append(R"(["layer",0.5,3])");
+    }
+    append(R"(["linear",2,1,3,1,0,0,1,0,0,false,
+              [[0,1,0,0,1],[0.5,1,0,0,1],[0.5,0,0,1,1],[1,0,0,1,1]],
+              1,true,true,[3,0,0,1,2,1]])");
+    auto& gradient = ops.back().GetList();
+    if (mode == "stop") {
+      gradient[11].GetList()[1].GetList().back() = base::Value(0.5);
+    } else if (mode == "alpha") {
+      gradient[12] = base::Value(0.5);
+    } else if (mode == "tile") {
+      gradient[9] = base::Value(3);
+    } else if (mode == "group") {
+      append(R"(["restore"])");
+    }
+    ASSERT_TRUE(ValidCapture(frame.state, 0));
+    std::vector<mojom::DisplayDrawPtr> draws;
+    draws.push_back(
+        mojom::DisplayDraw::New(3, -1, 0, 19, 4, 4, 0, 0, 4, 4, false));
+    ASSERT_TRUE(frame.AdmitDraws(draws, [](int, int, bool) { return false; }));
+    const auto& assets = *frame.state.FindDict("assets");
+    EXPECT_FALSE(assets.contains(original));
+    EXPECT_FALSE(frame.images.contains(original));
+    if (mode != "opaque") {
+      EXPECT_EQ(ops[3].GetList()[0], "protected-image");
+      EXPECT_TRUE(assets.empty());
+      EXPECT_TRUE(frame.images.empty());
+      continue;
+    }
+    const auto& id = ops[3].GetList()[5].GetString();
+    ASSERT_EQ(assets.size(), 1u);
+    EXPECT_TRUE(frame.images.contains(id));
+    const auto& body = *assets.FindList(id);
+    std::string expected(64, '\0');
+    expected.replace(20, 4, 4, 'a');
+    expected.replace(36, 12, 12, 'a');
+    EXPECT_EQ(body[3], base::Base64Encode(expected));
+    EXPECT_EQ(
+        id, base::HexEncodeLower(crypto::hash::Sha256(*base::WriteJson(body))));
+  }
+}
+
 TEST_F(ComposeTest, InlineCoverageIsPerDrawAndNeverGranted) {
   const std::string row("cliphidemildrgb\0", 16);
   auto original = AddAsset(

@@ -495,6 +495,28 @@ bool DisjointPath(const Dict& state,
 }
 
 // Readable static and inline draws may subtract exact rectangular coverage.
+// ValidCapture checked the shader and stops. Only admit the horizontal unit
+// ramp mapped to the fill rect; clamp and opaque stops preserve alpha
+// everywhere.
+bool OpaqueLinearRect(const List& op) {
+  const auto& matrix = op.back().GetList();
+  if (op[5].GetDouble() != 0 || op[6].GetDouble() != 0 ||
+      op[7].GetDouble() != 1 || op[8].GetDouble() != 0 || op[9] != 0 ||
+      op[12].GetDouble() != 1 || matrix[0].GetDouble() != op[3].GetDouble() ||
+      matrix[1].GetDouble() != 0 || matrix[2].GetDouble() != 0 ||
+      matrix[3].GetDouble() != op[4].GetDouble() ||
+      matrix[4].GetDouble() != op[1].GetDouble() ||
+      matrix[5].GetDouble() != op[2].GetDouble()) {
+    return false;
+  }
+  for (const auto& stop : op[11].GetList()) {
+    if (stop.GetList().back().GetDouble() != 1) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Opaque-resource and video grants still require full, unobstructed replay.
 struct Coverage {
   gfx::Point origin;
@@ -587,7 +609,9 @@ bool Visible(const Dict& state, uint32_t index, Coverage* coverage = nullptr) {
           return false;
         }
       } else if ((op[0] == "clip" || op[0] == "rect" || op[0] == "image" ||
-                  op[0] == "protected-image") &&
+                  op[0] == "protected-image" ||
+                  (later && coverage && !coverage->inline_draw &&
+                   op[0] == "linear" && OpaqueLinearRect(op))) &&
                  Integral(op, 1, 5)) {
         auto bounds = Bounds(op, 1) + current.offset;
         if (op[0] == "clip") {
@@ -612,12 +636,13 @@ bool Visible(const Dict& state, uint32_t index, Coverage* coverage = nullptr) {
           if (!footprint.Intersects(bounds)) {
             continue;
           }
-          if (op[0] != "rect" || current.later_group ||
+          if ((op[0] != "rect" && op[0] != "linear") || current.later_group ||
               ++coverage->rectangles > 32) {
             return false;
           }
-          unsigned color;
-          if (!base::HexStringToUInt(op[5].GetString(), &color)) {
+          unsigned color = 0xff000000;
+          if (op[0] == "rect" &&
+              !base::HexStringToUInt(op[5].GetString(), &color)) {
             return false;
           }
           if ((color >> 24) == 255) {

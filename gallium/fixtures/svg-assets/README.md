@@ -1,4 +1,4 @@
-# Inline SVG with a static PNG — protocol 14
+# Inline SVG with a static PNG — protocol 15
 
 Serve this directory twice on the disposable server, with `python3 -m http.server
 --bind 127.0.0.1 PORT` on ports 38783 and 38784, without CORS headers. Both PNGs
@@ -23,11 +23,12 @@ Run `python3 /path/to/svg-assets/verify.py` in the capture directory (ImageMagic
 It compares all 7,680 pixels per SVG against integer rectangles, checks painter order
 including retained suffixes, and requires exactly one 64×64 pending asset, demand,
 16,384-byte RGBA chunk and acknowledgment. No other page may send image assets or
-chunks. This checks **wire emission**, not decoder internals. The clean source is
-readable in full; the clip applies to drawing, not to the authorized transfer.
+chunks. The canonical static ID must match the masked body: only 1,408 pixels
+survive the 48×40 clip and 32×16 opaque overlap. All other samples must be
+transparent black. This checks **wire emission**, not decoder internals.
 A plain white circle mask is already supported and is not the negative case.
 
-## Desktop evidence — b84ce53c51
+## Historical protocol 14 evidence — b84ce53c51 (before masking)
 
 ```sh
 cd /data/gallium/svg-assets.UkvSvvtX
